@@ -1,0 +1,454 @@
+/**
+ * Browser half of `dsh-external-agent-providers`.
+ *
+ * Registers an icon-only runtime engine trigger + quick-switch menu in
+ * `conversation.input.right` (composer bottom bar, directly to the left of the
+ * model picker), styled natively to match DSH's 28px toolbar controls and using
+ * each product's official brand mark (DeepSeek whale, OpenAI blossom for Codex,
+ * Claude sunburst, Antigravity mark).
+ */
+window.__ModuleLoader__.load({
+  id: 'dsh-external-agent-providers',
+  factory(require) {
+    const React = require('react');
+    const h = React.createElement;
+
+    let Tooltip = null;
+    let Menu = null;
+    let ChevronDownIcon = null;
+    let FishLogo = null;
+    try {
+      const primitives = require('@deepseek-ai/dsh-client-ui-primitives');
+      if (primitives && typeof primitives.Tooltip === 'function') Tooltip = primitives.Tooltip;
+      if (primitives && typeof primitives.Menu === 'function') Menu = primitives.Menu;
+      if (primitives && typeof primitives.IconChevronDownOutlineRegular === 'function') {
+        ChevronDownIcon = primitives.IconChevronDownOutlineRegular;
+      }
+      if (primitives && typeof primitives.FishLogo === 'function') FishLogo = primitives.FishLogo;
+    } catch {}
+
+    const STYLE_TAG_ID = 'dsh-external-agent-providers/EngineIndicator.css';
+    const LOCALE_NS = 'dsh-external-agent-providers';
+    const EXTERNAL_PROVIDER_IDS = ['local-codex', 'local-claude', 'local-antigravity'];
+
+    const DICTIONARIES = {
+      zh: {
+        'engine.native': 'Harness',
+        'engine.codex': 'Codex',
+        'engine.claude': 'Claude',
+        'engine.antigravity': 'Antigravity',
+        'tooltip.current': '当前执行引擎：{engine}（点击切换）',
+        'tooltip.currentSingle': '当前执行引擎：{engine}',
+        'menu.title': '执行引擎',
+        'aria.trigger': '执行引擎，当前 {engine}',
+      },
+      en: {
+        'engine.native': 'Harness',
+        'engine.codex': 'Codex',
+        'engine.claude': 'Claude',
+        'engine.antigravity': 'Antigravity',
+        'tooltip.current': 'Active runtime engine: {engine} (click to switch)',
+        'tooltip.currentSingle': 'Active runtime engine: {engine}',
+        'menu.title': 'Runtime Engine',
+        'aria.trigger': 'Runtime engine, current {engine}',
+      },
+    };
+
+    // Official product marks (DeepSeek whale from dsh-web-frontend favicon,
+    // OpenAI Blossom monochrome mark, Claude sunburst, Antigravity A-mark).
+    const DEEPSEEK_PATH =
+      'M48.8354 10.0479C48.3232 9.79199 48.1025 10.2798 47.8032 10.5278C47.7007 10.6079 47.6143 10.7119 47.5273 10.8076C46.7793 11.624 45.9048 12.1597 44.7622 12.0957C43.0923 12 41.666 12.5356 40.4058 13.8398C40.1377 12.2319 39.2476 11.272 37.8926 10.6558C37.1836 10.3359 36.4668 10.0156 35.9702 9.31982C35.6235 8.82373 35.5293 8.27197 35.356 7.72754C35.2456 7.3999 35.1353 7.06396 34.7651 7.00781C34.3633 6.94385 34.2056 7.2876 34.0479 7.57568C33.418 8.75195 33.1733 10.0479 33.1973 11.3599C33.2524 14.312 34.4736 16.6641 36.8999 18.3359C37.1758 18.5278 37.2466 18.7197 37.1597 19C36.9946 19.5757 36.7974 20.1357 36.624 20.7119C36.5137 21.0801 36.3486 21.1597 35.9624 21C34.6309 20.4321 33.481 19.5918 32.4644 18.5757C30.7393 16.8721 29.1792 14.9917 27.2334 13.52C26.7764 13.1758 26.3193 12.856 25.8467 12.5518C23.8618 10.584 26.1069 8.96777 26.627 8.77588C27.1704 8.57568 26.8159 7.8877 25.0591 7.896C23.3022 7.90381 21.6953 8.50391 19.647 9.30371C19.3477 9.42383 19.0322 9.51172 18.7095 9.58398C16.8501 9.22363 14.9199 9.14355 12.9033 9.37598C9.10596 9.80762 6.07275 11.6396 3.84326 14.7681C1.16455 18.5278 0.53418 22.7998 1.30664 27.2559C2.11768 31.9521 4.46582 35.8398 8.07373 38.8799C11.8159 42.0322 16.1255 43.5762 21.041 43.2803C24.0269 43.104 27.3516 42.6963 31.1016 39.4561C32.0469 39.936 33.0396 40.1279 34.686 40.272C35.9546 40.3921 37.1758 40.208 38.1211 40.0078C39.6021 39.688 39.4995 38.2881 38.9639 38.0322C34.623 35.9678 35.5762 36.8081 34.71 36.1279C36.9155 33.4639 40.2402 30.6958 41.54 21.728C41.6426 21.0161 41.5557 20.5679 41.54 19.9917C41.5322 19.6396 41.6108 19.5039 42.0049 19.4639C43.0923 19.3359 44.1479 19.0317 45.1167 18.4878C47.9292 16.9199 49.064 14.3438 49.3315 11.2559C49.3711 10.7837 49.3237 10.2959 48.8354 10.0479ZM24.3262 37.8398C20.1196 34.4639 18.0791 33.3521 17.2358 33.3999C16.4482 33.4482 16.5898 34.3682 16.7632 34.9678C16.9443 35.5601 17.1812 35.9683 17.5117 36.4878C17.7402 36.832 17.8979 37.3442 17.2832 37.728C15.9282 38.584 13.5728 37.4399 13.4624 37.3838C10.7207 35.7358 8.42822 33.5601 6.81348 30.584C5.25342 27.7197 4.34766 24.6479 4.19775 21.3677C4.1582 20.5757 4.38672 20.2959 5.15869 20.1519C6.17529 19.96 7.22314 19.9199 8.23926 20.0718C12.5327 20.7119 16.1885 22.6719 19.2529 25.7759C21.002 27.5439 22.3252 29.6558 23.6885 31.7202C25.1377 33.9121 26.6978 36 28.6831 37.7119C29.3843 38.312 29.9434 38.7681 30.479 39.104C28.8643 39.2881 26.1699 39.3281 24.3262 37.8398ZM26.3433 24.6001C26.3433 24.248 26.6191 23.9678 26.9658 23.9678C27.0444 23.9678 27.1152 23.9839 27.1782 24.0078C27.2651 24.04 27.3438 24.0879 27.4067 24.1602C27.5171 24.272 27.5801 24.4321 27.5801 24.6001C27.5801 24.9521 27.3042 25.2319 26.9575 25.2319C26.6108 25.2319 26.3433 24.9521 26.3433 24.6001ZM32.6064 27.8799C32.2046 28.0479 31.8027 28.1919 31.4165 28.208C30.8179 28.2397 30.1641 27.9922 29.8096 27.688C29.2583 27.2158 28.8643 26.9521 28.6987 26.1279C28.6279 25.7759 28.6675 25.2319 28.7305 24.9199C28.8721 24.248 28.7144 23.8159 28.2495 23.4238C27.8716 23.104 27.3911 23.0161 26.8633 23.0161C26.666 23.0161 26.4849 22.9277 26.3511 22.856C26.1304 22.7441 25.9492 22.4639 26.1226 22.1201C26.1777 22.0078 26.4458 21.7358 26.5088 21.688C27.2256 21.272 28.0527 21.4077 28.8169 21.7197C29.5259 22.0161 30.0615 22.5601 30.834 23.3281C31.6216 24.2559 31.7632 24.5117 32.2124 25.208C32.5669 25.752 32.8901 26.312 33.1104 26.9521C33.2446 27.3521 33.0713 27.6802 32.6064 27.8799Z';
+
+    const OPENAI_BLOSSOM_PATH =
+      'M508.749 317.399C516.777 287.314 508.991 253.884 485.389 230.282C461.788 206.681 428.36 198.895 398.273 206.923C376.231 184.928 343.39 174.956 311.148 183.596C278.906 192.234 255.45 217.292 247.36 247.361C217.291 255.451 192.233 278.91 183.595 311.149C174.957 343.391 184.927 376.232 206.924 398.274C198.896 428.359 206.683 461.789 230.284 485.391C253.885 508.992 287.313 516.779 317.401 508.75C339.442 530.745 372.286 540.717 404.525 532.079C436.767 523.441 460.223 498.384 468.313 468.315C498.383 460.224 523.44 436.766 532.078 404.526C540.716 372.285 530.747 339.443 508.749 317.402V317.399ZM470.899 244.776C486.892 260.77 493.488 282.601 490.687 303.412L415.577 260.046C412.411 258.218 408.509 258.218 405.345 260.046L317.401 310.82V277.526C317.401 275.191 318.652 273.005 320.676 271.837L387.644 233.174C414.178 218.353 448.346 222.223 470.901 244.776H470.899ZM357.837 311.144L398.275 334.491V381.185L357.837 404.532L317.398 381.185V334.491L357.837 311.144ZM264.776 269.693C265.207 239.305 285.644 211.649 316.453 203.393C338.3 197.54 360.505 202.744 377.127 215.573L302.014 258.937C298.848 260.764 296.898 264.144 296.898 267.798V369.346L268.065 352.699C266.043 351.531 264.776 349.353 264.776 347.017V269.691V269.693ZM203.391 316.454C209.244 294.608 224.854 277.978 244.276 269.999V356.73C244.276 360.384 246.226 363.763 249.392 365.591L337.337 416.365L308.503 433.013C306.481 434.181 303.961 434.188 301.939 433.02L234.971 394.357C208.868 378.789 195.138 347.261 203.391 316.454ZM244.775 470.9C228.781 454.906 222.186 433.075 224.986 412.264L300.096 455.63C303.263 457.457 307.164 457.457 310.328 455.63L398.273 404.856V438.149C398.273 440.485 397.022 442.671 394.997 443.839L328.029 482.502C301.495 497.322 267.327 493.452 244.772 470.9H244.775ZM450.897 445.982C450.466 476.371 430.029 504.027 399.22 512.283C377.373 518.136 355.168 512.932 338.547 500.102L413.659 456.738C416.826 454.911 418.775 451.532 418.775 447.877V346.329L447.609 362.977C449.631 364.145 450.897 366.323 450.897 368.659V445.985V445.982ZM512.282 399.221C506.429 421.068 490.819 437.697 471.397 445.676V358.946C471.397 355.292 469.448 351.912 466.281 350.085L378.336 299.311L407.17 282.663C409.192 281.495 411.712 281.487 413.734 282.655L480.702 321.318C506.805 336.887 520.536 368.415 512.282 399.221Z';
+
+    const CLAUDE_PATH =
+      'M52.4285 162.873L98.7844 136.879L99.5485 134.602L98.7844 133.334H96.4921L88.7237 132.862L62.2346 132.153L39.3113 131.207L17.0249 130.026L11.4214 128.844L6.2 121.873L6.7094 118.447L11.4214 115.257L18.171 115.847L33.0711 116.911L55.485 118.447L71.6586 119.392L95.728 121.873H99.5485L100.058 120.337L98.7844 119.392L97.7656 118.447L74.5877 102.732L49.4995 86.1905L36.3823 76.62L29.3779 71.7757L25.8121 67.2858L24.2839 57.3608L30.6515 50.2716L39.3113 50.8623L41.4763 51.4531L50.2636 58.1879L68.9842 72.7209L93.4357 90.6804L97.0015 93.6343L98.4374 92.6652L98.6571 91.9801L97.0015 89.2625L83.757 65.2772L69.621 40.8192L63.2534 30.6579L61.5978 24.632C60.9565 22.1032 60.579 20.0111 60.579 17.4246L67.8381 7.49965L71.9133 6.19995L81.7193 7.49965L85.7946 11.0443L91.9074 24.9865L101.714 46.8451L116.996 76.62L121.453 85.4816L123.873 93.6343L124.764 96.1155H126.292V94.6976L127.566 77.9197L129.858 57.3608L132.15 30.8942L132.915 23.4505L136.608 14.4708L143.994 9.62643L149.725 12.344L154.437 19.0788L153.8 23.4505L150.998 41.6463L145.522 70.1215L141.957 89.2625H143.994L146.414 86.7813L156.093 74.0206L172.266 53.698L179.398 45.6635L187.803 36.802L193.152 32.5484H203.34L210.726 43.6549L207.415 55.1159L196.972 68.3492L188.312 79.5739L175.896 96.2095L168.191 109.585L168.882 110.689L170.738 110.53L198.755 104.504L213.91 101.787L231.994 98.7149L240.144 102.496L241.036 106.395L237.852 114.311L218.495 119.037L195.826 123.645L162.07 131.592L161.696 131.893L162.137 132.547L177.36 133.925L183.855 134.279H199.774L229.447 136.524L237.215 141.605L241.8 147.867L241.036 152.711L229.065 158.737L213.019 154.956L175.45 145.977L162.587 142.787H160.805V143.85L171.502 154.366L191.242 172.089L215.82 195.011L217.094 200.682L213.91 205.172L210.599 204.699L188.949 188.394L180.544 181.069L161.696 165.118H160.422V166.772L164.752 173.152L187.803 207.771L188.949 218.405L187.294 221.832L181.308 223.959L174.813 222.777L161.187 203.754L147.305 182.486L136.098 163.345L134.745 164.2L128.075 235.42L125.019 239.082L117.887 241.8L111.902 237.31L108.718 229.984L111.902 215.452L115.722 196.547L118.779 181.541L121.58 162.873L123.291 156.636L123.14 156.219L121.773 156.449L107.699 175.752L86.304 204.699L69.3663 222.777L65.291 224.431L58.2867 220.768L58.9235 214.27L62.8713 208.48L86.304 178.705L100.44 160.155L109.551 149.507L109.462 147.967L108.959 147.924L46.6977 188.512L35.6182 189.93L30.7788 185.44L31.4156 178.115L33.7079 175.752L52.4285 162.873Z';
+
+    const ANTIGRAVITY_PATH =
+      'M89.6992 93.695C94.3659 97.195 101.366 94.8617 94.9492 88.445C75.6992 69.7783 79.7825 18.445 55.8659 18.445C31.9492 18.445 36.0325 69.7783 16.7825 88.445C9.78251 95.445 17.3658 97.195 22.0325 93.695C40.1159 81.445 38.9492 59.8617 55.8659 59.8617C72.7825 59.8617 71.6159 81.445 89.6992 93.695Z';
+
+    let iconInstanceCounter = 0;
+
+    // Styled strictly with DSH design tokens (matching PermissionSelect / ModelSelect
+    // 28px toolbar chip chrome: no tinted fills or colored borders).
+    const CSS_TEXT = [
+      '.dsh-ext-engine-root{position:relative;display:inline-flex;align-items:center;flex:none}',
+      '.dsh-ext-engine-trigger{display:inline-flex;align-items:center;justify-content:center;gap:2px;height:28px;min-width:28px;padding:0 4px 0 6px;border:none;border-radius:var(--dsw-radius-sm,8px);outline:none;background:transparent;color:var(--dsw-alias-label-secondary,inherit);cursor:pointer;transition:background-color 100ms ease,color 100ms ease}',
+      '.dsh-ext-engine-trigger[data-single="true"]{padding:0 6px;cursor:default}',
+      '@media (hover:hover){.dsh-ext-engine-trigger:not([data-single="true"]):hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary,inherit)}}',
+      '.dsh-ext-engine-trigger:focus-visible{box-shadow:0 0 0 2px var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary,#4d6bfe))}',
+      '.dsh-ext-engine-trigger:disabled{color:var(--dsw-alias-label-dimmed);opacity:.5;cursor:default}',
+      '.dsh-ext-engine-icon{display:inline-flex;align-items:center;justify-content:center;flex:none;width:16px;height:16px}',
+      '.dsh-ext-engine-icon svg{max-width:16px;max-height:16px;display:block}',
+      '.dsh-ext-engine-icon-native{color:var(--dsw-alias-label-primary,currentColor)}',
+      '.dsh-ext-engine-trigger .dsh-ext-engine-icon{width:15px;height:15px}',
+      '.dsh-ext-engine-trigger .dsh-ext-engine-icon svg{max-width:15px;max-height:15px}',
+      '.dsh-ext-engine-chevron{display:inline-flex;align-items:center;flex:none;color:var(--dsw-alias-label-caption);transition:transform 120ms ease}',
+      '.dsh-ext-engine-chevron svg{width:12px;height:12px;display:block}',
+      '.dsh-ext-engine-trigger[aria-expanded="true"] .dsh-ext-engine-chevron{transform:rotate(180deg)}',
+    ].join('');
+
+    function ensureStyles() {
+      if (typeof document === 'undefined') return;
+      let style = document.querySelector(`style[data-plugin-css=${JSON.stringify(STYLE_TAG_ID)}]`);
+      if (!style) {
+        style = document.createElement('style');
+        style.dataset.plugin = 'dsh-external-agent-providers';
+        style.dataset.pluginCss = STYLE_TAG_ID;
+        document.head.appendChild(style);
+      }
+      style.textContent = CSS_TEXT;
+    }
+
+    function engineKeyForProvider(providerId) {
+      if (providerId === 'local-codex') return 'codex';
+      if (providerId === 'local-claude') return 'claude';
+      if (providerId === 'local-antigravity') return 'antigravity';
+      return 'native';
+    }
+
+    function DeepSeekIcon() {
+      if (FishLogo) {
+        return h(
+          'span',
+          { className: 'dsh-ext-engine-icon-native', style: { display: 'inline-flex', alignItems: 'center' } },
+          h(FishLogo, { size: 16 }),
+        );
+      }
+      return h(
+        'svg',
+        {
+          viewBox: '0 0 50 50',
+          fill: 'none',
+          width: 16,
+          height: 16,
+          'aria-hidden': 'true',
+        },
+        h('path', { d: DEEPSEEK_PATH, fill: 'var(--dsw-alias-label-primary, currentColor)', fillRule: 'nonzero' }),
+      );
+    }
+
+    function CodexIcon() {
+      return h(
+        'svg',
+        {
+          viewBox: '165 165 386 386',
+          fill: 'none',
+          width: 16,
+          height: 16,
+          'aria-hidden': 'true',
+        },
+        h('path', { d: OPENAI_BLOSSOM_PATH, fill: 'var(--dsw-alias-label-primary, currentColor)' }),
+      );
+    }
+
+    function ClaudeIcon() {
+      return h(
+        'svg',
+        {
+          viewBox: '0 0 248 248',
+          fill: 'none',
+          width: 16,
+          height: 16,
+          'aria-hidden': 'true',
+        },
+        h('path', { d: CLAUDE_PATH, fill: '#D97757' }),
+      );
+    }
+
+    function AntigravityIcon({ uid }) {
+      const p = `dsh_ag_${uid}_`;
+      return h(
+        'svg',
+        {
+          viewBox: '10 13 92 92',
+          fill: 'none',
+          width: 16,
+          height: 16,
+          'aria-hidden': 'true',
+        },
+        h(
+          'defs',
+          null,
+          h(
+            'linearGradient',
+            { id: `${p}g`, x1: 18, y1: 88, x2: 92, y2: 24, gradientUnits: 'userSpaceOnUse' },
+            h('stop', { offset: '0%', stopColor: '#00B95C' }),
+            h('stop', { offset: '36%', stopColor: '#FBBC04' }),
+            h('stop', { offset: '66%', stopColor: '#FC413D' }),
+            h('stop', { offset: '100%', stopColor: '#3186FF' }),
+          ),
+          h(
+            'radialGradient',
+            { id: `${p}r`, cx: 74, cy: 78, r: 44, gradientUnits: 'userSpaceOnUse' },
+            h('stop', { offset: '0%', stopColor: '#3186FF', stopOpacity: 0.95 }),
+            h('stop', { offset: '65%', stopColor: '#3186FF', stopOpacity: 0.35 }),
+            h('stop', { offset: '100%', stopColor: '#3186FF', stopOpacity: 0 }),
+          ),
+        ),
+        h('path', { d: ANTIGRAVITY_PATH, fill: `url(#${p}g)` }),
+        h('path', { d: ANTIGRAVITY_PATH, fill: `url(#${p}r)` }),
+      );
+    }
+
+    function EngineGlyph({ engineKey, uid }) {
+      if (engineKey === 'codex') return h(CodexIcon);
+      if (engineKey === 'claude') return h(ClaudeIcon);
+      if (engineKey === 'antigravity') return h(AntigravityIcon, { uid });
+      return h(DeepSeekIcon);
+    }
+
+    function FallbackChevronIcon() {
+      return h(
+        'svg',
+        {
+          viewBox: '0 0 12 12',
+          fill: 'none',
+          stroke: 'currentColor',
+          strokeWidth: '1.5',
+          strokeLinecap: 'round',
+          strokeLinejoin: 'round',
+          'aria-hidden': 'true',
+        },
+        h('path', { d: 'M3 4.5 6 7.5 9 4.5' }),
+      );
+    }
+
+    function EngineIndicator(props) {
+      const { available, directory, load, select } = props;
+      const translate =
+        typeof props.t === 'function'
+          ? props.t
+          : (key, params) => {
+              const template = DICTIONARIES.en[key] || key;
+              if (!params) return template;
+              return template.replace(/\{(\w+)\}/g, (match, name) =>
+                name in params ? String(params[name]) : match,
+              );
+            };
+
+      const state = React.useSyncExternalStore(
+        (cb) => (directory ? directory.subscribe(cb) : () => {}),
+        () => (directory ? directory.getSnapshot() : { current: null, groups: [], status: 'idle' }),
+      );
+
+      const [open, setOpen] = React.useState(false);
+      const uidRef = React.useRef(null);
+      if (uidRef.current === null) {
+        iconInstanceCounter += 1;
+        uidRef.current = String(iconInstanceCounter);
+      }
+      const lastSelectionByEngineRef = React.useRef({});
+
+      React.useEffect(() => {
+        ensureStyles();
+      }, []);
+
+      const currentProvider = state?.current?.provider || null;
+      const currentEngine = currentProvider ? engineKeyForProvider(currentProvider) : null;
+
+      React.useEffect(() => {
+        if (state?.current?.provider && state?.current?.model) {
+          const key = engineKeyForProvider(state.current.provider);
+          lastSelectionByEngineRef.current[key] = state.current;
+        }
+      }, [state?.current?.provider, state?.current?.model, state?.current?.reasoningEffort]);
+
+      if (!available || !directory || !currentEngine) return null;
+
+      const groups = Array.isArray(state.groups) ? state.groups : [];
+      const busy = state.status === 'selecting';
+
+      const engineLabel =
+        currentEngine === 'native'
+          ? translate('engine.native')
+          : translate(`engine.${currentEngine}`);
+
+      const nativeGroups = groups.filter(
+        (group) => !EXTERNAL_PROVIDER_IDS.includes(group.id) && Array.isArray(group.models) && group.models.length > 0,
+      );
+
+      const buildChoices = () => {
+        const items = [];
+        if (nativeGroups.length > 0 || currentEngine === 'native') {
+          const remembered = lastSelectionByEngineRef.current.native;
+          const fallbackGroup = nativeGroups[0];
+          const fallbackModel = fallbackGroup?.models?.[0];
+          const targetSelection =
+            remembered &&
+            nativeGroups.some(
+              (g) => g.id === remembered.provider && g.models.some((m) => m.id === remembered.model),
+            )
+              ? remembered
+              : fallbackGroup && fallbackModel
+                ? {
+                    provider: fallbackGroup.id,
+                    model: fallbackModel.id,
+                    ...(fallbackModel.reasoning?.defaultEffort
+                      ? { reasoningEffort: fallbackModel.reasoning.defaultEffort }
+                      : {}),
+                  }
+                : null;
+          if (targetSelection || currentEngine === 'native') {
+            items.push({
+              key: 'native',
+              name: translate('engine.native'),
+              selection: targetSelection,
+            });
+          }
+        }
+        for (const providerId of EXTERNAL_PROVIDER_IDS) {
+          const group = groups.find((g) => g.id === providerId && Array.isArray(g.models) && g.models.length > 0);
+          if (!group) continue;
+          const key = engineKeyForProvider(providerId);
+          const remembered = lastSelectionByEngineRef.current[key];
+          const model =
+            (remembered && group.models.find((m) => m.id === remembered.model)) || group.models[0];
+          if (!model) continue;
+          const label = translate(`engine.${key}`);
+          items.push({
+            key,
+            name: label,
+            selection: {
+              provider: group.id,
+              model: model.id,
+              ...(remembered?.model === model.id && remembered.reasoningEffort
+                ? { reasoningEffort: remembered.reasoningEffort }
+                : model.reasoning?.defaultEffort
+                  ? { reasoningEffort: model.reasoning.defaultEffort }
+                  : {}),
+            },
+          });
+        }
+        return items;
+      };
+
+      const engineChoices = buildChoices();
+      const canSwitch = Boolean(Menu) && engineChoices.length > 1 && typeof select === 'function';
+
+      const handleSelectById = async (id) => {
+        setOpen(false);
+        const item = engineChoices.find((choice) => choice.key === id);
+        if (!item?.selection || item.key === currentEngine || typeof select !== 'function') return;
+        try {
+          await select(item.selection);
+        } catch {}
+      };
+
+      const tooltipLabel = translate(canSwitch ? 'tooltip.current' : 'tooltip.currentSingle', {
+        engine: engineLabel,
+      });
+
+      const buttonEl = h(
+        'button',
+        {
+          type: 'button',
+          className: 'dsh-ext-engine-trigger',
+          'data-dsh-engine': currentEngine,
+          'data-single': canSwitch ? undefined : 'true',
+          'aria-label': translate('aria.trigger', { engine: engineLabel }),
+          'aria-haspopup': canSwitch ? 'menu' : undefined,
+          'aria-expanded': canSwitch ? open : undefined,
+          disabled: busy,
+          title: Tooltip ? undefined : tooltipLabel,
+          onClick: () => {
+            if (!canSwitch || busy) return;
+            if (!open && typeof load === 'function') load();
+            setOpen(!open);
+          },
+        },
+        h(
+          'span',
+          { className: 'dsh-ext-engine-icon', 'aria-hidden': 'true' },
+          h(EngineGlyph, { engineKey: currentEngine, uid: `${uidRef.current}_trigger` }),
+        ),
+        canSwitch
+          ? h(
+              'span',
+              { className: 'dsh-ext-engine-chevron', 'aria-hidden': 'true' },
+              ChevronDownIcon ? h(ChevronDownIcon) : h(FallbackChevronIcon),
+            )
+          : null,
+      );
+
+      const anchorEl =
+        Tooltip && !open
+          ? h(Tooltip, { label: tooltipLabel, side: 'top', portal: true }, buttonEl)
+          : buttonEl;
+
+      if (!canSwitch) {
+        return h('div', { className: 'dsh-ext-engine-root' }, anchorEl);
+      }
+
+      const hasNativeChoice = engineChoices.some((item) => item.key === 'native');
+      const hasExternalChoice = engineChoices.some((item) => item.key !== 'native');
+      const menuItems = [];
+      for (const item of engineChoices) {
+        if (item.key !== 'native' && hasNativeChoice && hasExternalChoice && menuItems.length === 1) {
+          menuItems.push({ type: 'separator', id: 'external-sep' });
+        }
+        menuItems.push({
+          id: item.key,
+          label: item.name,
+          icon: h(
+            'span',
+            { className: 'dsh-ext-engine-icon', 'aria-hidden': 'true' },
+            h(EngineGlyph, { engineKey: item.key, uid: `${uidRef.current}_m_${item.key}` }),
+          ),
+        });
+      }
+
+      return h(
+        'div',
+        { className: 'dsh-ext-engine-root' },
+        h(Menu, {
+          open,
+          items: menuItems,
+          selectedId: currentEngine,
+          onSelect: handleSelectById,
+          onClose: () => setOpen(false),
+          side: 'top',
+          portal: true,
+          anchor: anchorEl,
+        }),
+      );
+    }
+
+    return {
+      inject: ['slots', 'locale', 'sessions', 'modelDirectories'],
+      apply(ctx) {
+        ctx.effect(
+          () => ctx.locale.register(LOCALE_NS, DICTIONARIES),
+          'dsh-external-agent-providers: engine indicator dictionaries',
+        );
+        ctx.slots.inject('conversation.input.right', () =>
+          ctx.slots.register(
+            {
+              name: 'conversation.input.right',
+              id: 'dsh-external-agent-providers/engine-indicator',
+              order: 10,
+              locale: LOCALE_NS,
+              inject: (sessionId) => {
+                const models = ctx.modelDirectories;
+                const sessions = ctx.sessions;
+                const available = sessions.subagentAddress(sessionId) === undefined;
+                const directory = models.directoryFor(sessionId);
+                return {
+                  available,
+                  directory: directory.store,
+                  load: () => {
+                    if (available) directory.load().catch(() => {});
+                  },
+                  select: (selection) =>
+                    available ? directory.select(selection) : Promise.resolve(undefined),
+                };
+              },
+            },
+            EngineIndicator,
+          ),
+        );
+      },
+    };
+  },
+});
