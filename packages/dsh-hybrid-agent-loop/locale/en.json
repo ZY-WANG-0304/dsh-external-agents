@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Hybrid Agent Loop",
+    "description": "Replaces the default agent loop to route native LLM models through DSH's standard ReAct loop and external CLI routes through a Session V4 compliant driver with incremental context handoff."
+  }
+}

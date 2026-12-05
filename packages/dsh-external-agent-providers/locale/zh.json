@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "外部编码 CLI 模型源",
+    "description": "自动发现本机安装的 Codex、Claude Code 与 Antigravity CLI 及其模型与推理档位，并注册到 DSH 原生模型选择器。"
+  }
+}

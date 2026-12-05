@@ -1,9 +1,10 @@
 {
   "name": "dsh-external-agent-providers",
-  "version": "0.1.0",
+  "version": "0.1.0-alpha.1",
   "type": "module",
   "description": "Local Codex, Claude Code, and Antigravity CLI discovery, protocol runners, and virtual DSH LLM adapters",
   "license": "MIT",
+  "author": "ZY-WANG-0304 <ziyang01.wang@xg.auto>",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/ZY-WANG-0304/dsh-external-agents.git",
@@ -26,13 +27,18 @@
     ".": "./src/index.mjs",
     "./protocol": "./src/protocol.mjs",
     "./activity": "./src/activity.mjs",
+    "./locale/*.json": "./locale/*.json",
     "./package.json": "./package.json"
   },
   "files": [
     "src",
+    "locale/*.json",
     "README.md",
     "LICENSE"
   ],
+  "publishConfig": {
+    "access": "public"
+  },
   "peerDependencies": {
     "@deepseek-ai/cordis": "^4.1.0",
     "@deepseek-ai/dsh-llm": ">=0.2.2-rc.3 <1.0.0",

@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "混合智能体执行循环",
+    "description": "接管默认 agent-loop：原生模型继续走 DSH 标准 ReAct 循环，外部编码 CLI 走兼容 Session V4 协议的驱动器并支持跨引擎增量上下文交接。"
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "External Subagent MCP Bridge",
+    "description": "Exposes DSH's native ctx.subagents orchestration tools to external CLI coding agents over an authenticated per-turn local MCP stdio bridge."
+  }
+}
