@@ -1,0 +1,108 @@
+/**
+ * Process-local assistant stream attempt framing & durable stream compaction.
+ * Mirrors `@deepseek-ai/dsh-agent-loop`'s `AssistantStreamAttempt`.
+ */
+
+import { AssistantStreamAccumulator, BlockAssembler, LlmAttemptId } from '@deepseek-ai/dsh-llm';
+
+export class AssistantStreamAttempt {
+  /**
+   * @param {string} sessionId
+   * @param {number} attempt
+   * @param {() => number} nextRevision
+   * @param {number} turn
+   * @param {number} step
+   * @param {(frame: any) => void} emit
+   */
+  constructor(sessionId, attempt, nextRevision, turn, step, emit) {
+    this.accumulator = new AssistantStreamAccumulator();
+    this.assembler = new BlockAssembler();
+    this.index = 0;
+    this.terminal = false;
+    this.nextRevision = nextRevision;
+    this.turn = turn;
+    this.step = step;
+    this.emit = emit;
+    this.attemptId = LlmAttemptId(`${sessionId}:${attempt}`);
+  }
+
+  get ended() {
+    return this.terminal;
+  }
+
+  start() {
+    this.emit({
+      type: 'start',
+      attemptId: this.attemptId,
+      revision: this.nextRevision(),
+      turn: this.turn,
+      step: this.step,
+    });
+  }
+
+  push(chunk) {
+    const timed = this.accumulator.push({ time: Date.now(), chunk });
+    this.assembler.push(timed.chunk);
+    this.emit({
+      type: 'chunk',
+      attemptId: this.attemptId,
+      revision: this.nextRevision(),
+      index: this.index++,
+      time: timed.time,
+      chunk: timed.chunk,
+    });
+  }
+
+  settle(eventType, append) {
+    let seq;
+    try {
+      seq = append();
+    } catch (error) {
+      this.abandon();
+      throw error;
+    }
+    this.terminal = true;
+    this.emit({
+      type: 'end',
+      attemptId: this.attemptId,
+      revision: this.nextRevision(),
+      index: this.index,
+      outcome: { kind: 'committed', eventType, seq },
+    });
+  }
+
+  abandon() {
+    this.terminal = true;
+    this.emit({
+      type: 'end',
+      attemptId: this.attemptId,
+      revision: this.nextRevision(),
+      index: this.index,
+      outcome: { kind: 'abandoned' },
+    });
+  }
+
+  get stream() {
+    return [...this.accumulator.snapshot()];
+  }
+
+  blocks() {
+    return this.assembler.blocks();
+  }
+
+  interruptedBlocks() {
+    return this.assembler.interruptedBlocks();
+  }
+
+  get usage() {
+    return this.assembler.usage;
+  }
+
+  get finish() {
+    return this.assembler.finish;
+  }
+
+  get replayState() {
+    return this.assembler.replayState;
+  }
+}

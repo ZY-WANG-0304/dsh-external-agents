@@ -1,0 +1,32 @@
+# DSH Native External Coding Agent Bundle
+#
+# Replaces the default `agent-loop` row with `dsh-hybrid-agent-loop`
+# while preserving native LLM turns and adding local Codex, Claude Code, and
+# Antigravity CLI agents as first-class DSH providers.
+
+- id: agent-loop
+  disabled: true
+
+- insert:
+    - id: external-agent-providers
+      name: 'dsh-external-agent-providers'
+      config:
+        discoverOnStart: true
+        exposeUnavailable: false
+
+    - id: external-subagent-bridge
+      name: 'dsh-external-subagent-bridge'
+      config:
+        enabled: true
+        defaultSubagentProvider: spawn
+
+    - id: hybrid-agent-loop
+      name: 'dsh-hybrid-agent-loop'
+      config:
+        agents: []
+
+    - id: turn-rollback
+      name: 'dsh-turn-rollback'
+      config:
+        enabled: true
+        pinGitRefs: true

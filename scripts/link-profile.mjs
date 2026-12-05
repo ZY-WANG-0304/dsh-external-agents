@@ -1,0 +1,96 @@
+#!/usr/bin/env node
+/**
+ * Link the 4 `dsh-external-agents` workspace packages plus the sibling
+ * `dsh-turn-rollback` package into a target DSH profile directory
+ * (e.g. `~/.dsh/profiles/test-external-agents`) without touching any other profile.
+ *
+ * Usage:
+ *   node scripts/link-profile.mjs <profileDir> [--enable] [--rollback-dir <path>]
+ */
+
+import { existsSync, lstatSync, mkdirSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const defaultRollbackDir = resolve(repoRoot, '..', 'dsh-turn-rollback');
+
+function resolvePackages(rollbackDir = defaultRollbackDir) {
+  const packages = [
+    ['dsh-external-agent-providers', join(repoRoot, 'packages', 'dsh-external-agent-providers')],
+    ['dsh-hybrid-agent-loop', join(repoRoot, 'packages', 'dsh-hybrid-agent-loop')],
+    ['dsh-external-subagent-bridge', join(repoRoot, 'packages', 'dsh-external-subagent-bridge')],
+    ['dsh-external-agents', join(repoRoot, 'packages', 'dsh-external-agents')],
+  ];
+  if (rollbackDir && existsSync(join(rollbackDir, 'package.json'))) {
+    packages.push(['dsh-turn-rollback', resolve(rollbackDir)]);
+  }
+  return packages;
+}
+
+function linkDir(target, linkPath) {
+  mkdirSync(dirname(linkPath), { recursive: true });
+  try {
+    const stat = lstatSync(linkPath);
+    if (stat.isSymbolicLink()) unlinkSync(linkPath);
+    else throw new Error(`Refusing to overwrite non-symlink at ${linkPath}`);
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+  }
+  symlinkSync(target, linkPath, 'dir');
+}
+
+export function linkSuiteIntoProfile(
+  profileDir,
+  { enableBundle = false, rollbackDir = defaultRollbackDir } = {},
+) {
+  const absProfile = resolve(profileDir);
+  const packages = resolvePackages(rollbackDir);
+  mkdirSync(absProfile, { recursive: true });
+  const nodeModules = join(absProfile, 'node_modules');
+  for (const [pkgName, pkgPath] of packages) {
+    linkDir(pkgPath, join(nodeModules, pkgName));
+  }
+  const pkgJsonPath = join(absProfile, 'package.json');
+  const manifest = existsSync(pkgJsonPath)
+    ? JSON.parse(readFileSync(pkgJsonPath, 'utf8'))
+    : { name: 'dsh-profile-custom', private: true, dependencies: {}, dsh: { profile: { bundles: [] } } };
+  manifest.dependencies ||= {};
+  for (const [pkgName, pkgPath] of packages) {
+    manifest.dependencies[pkgName] = `link:${pkgPath}`;
+  }
+  if (enableBundle) {
+    manifest.dsh ||= {};
+    manifest.dsh.profile ||= {};
+    const bundles = Array.isArray(manifest.dsh.profile.bundles) ? manifest.dsh.profile.bundles : [];
+    if (!bundles.includes('dsh-external-agents')) {
+      bundles.push('dsh-external-agents');
+    }
+    manifest.dsh.profile.bundles = bundles;
+  }
+  writeFileSync(pkgJsonPath, JSON.stringify(manifest, null, 2) + '\n');
+  return { profileDir: absProfile, linked: packages.map(([name]) => name) };
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const args = process.argv.slice(2);
+  let target = '';
+  let enableBundle = false;
+  let rollbackDir = defaultRollbackDir;
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === '--enable') {
+      enableBundle = true;
+    } else if (arg === '--rollback-dir' && args[i + 1]) {
+      rollbackDir = args[++i];
+    } else if (!target && !arg.startsWith('-')) {
+      target = arg;
+    }
+  }
+  if (!target) {
+    console.error('Usage: node scripts/link-profile.mjs <profileDir> [--enable] [--rollback-dir <path>]');
+    process.exit(1);
+  }
+  const result = linkSuiteIntoProfile(target, { enableBundle, rollbackDir });
+  console.log(`Linked ${result.linked.length} packages (${result.linked.join(', ')}) into ${result.profileDir}`);
+}

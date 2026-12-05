@@ -1,0 +1,43 @@
+{
+  "name": "dsh-external-subagent-bridge",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Exposes DSH native ctx.subagents to external CLI coding agents (Codex/Claude/Antigravity) over an authenticated local MCP bridge",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ZY-WANG-0304/dsh-external-agents.git",
+    "directory": "packages/dsh-external-subagent-bridge"
+  },
+  "homepage": "https://github.com/ZY-WANG-0304/dsh-external-agents#readme",
+  "bugs": {
+    "url": "https://github.com/ZY-WANG-0304/dsh-external-agents/issues"
+  },
+  "keywords": [
+    "dsh",
+    "deepseek-harness",
+    "cordis",
+    "mcp",
+    "subagents"
+  ],
+  "main": "./src/index.mjs",
+  "exports": {
+    ".": "./src/index.mjs",
+    "./mcp-stdio": "./src/mcp-stdio.mjs",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "src",
+    "README.md",
+    "LICENSE"
+  ],
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "^4.1.0",
+    "@deepseek-ai/dsh-subagent": ">=0.2.2-rc.3 <1.0.0",
+    "@deepseek-ai/schemastery": "^3.19.0"
+  },
+  "engines": {
+    "node": ">=22",
+    "dsh": ">=0.2.2-rc.3"
+  }
+}

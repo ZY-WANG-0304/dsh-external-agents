@@ -1,0 +1,55 @@
+{
+  "name": "dsh-external-agents",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "DSH Native External Coding Agent Bundle: Codex, Claude Code, and Antigravity as first-class DeepSeek Harness coding agents with native approvals, incremental handoff, turn rollback, and subagent orchestration",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ZY-WANG-0304/dsh-external-agents.git",
+    "directory": "packages/dsh-external-agents"
+  },
+  "homepage": "https://github.com/ZY-WANG-0304/dsh-external-agents#readme",
+  "bugs": {
+    "url": "https://github.com/ZY-WANG-0304/dsh-external-agents/issues"
+  },
+  "keywords": [
+    "dsh",
+    "deepseek-harness",
+    "cordis",
+    "coding-agent",
+    "codex",
+    "claude-code",
+    "antigravity"
+  ],
+  "main": "./index.mjs",
+  "exports": {
+    ".": "./index.mjs",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.mjs",
+    "cordis.patch.yml",
+    "README.md",
+    "LICENSE"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "dependencies": {
+    "dsh-external-agent-providers": "workspace:^",
+    "dsh-external-subagent-bridge": "workspace:^",
+    "dsh-hybrid-agent-loop": "workspace:^",
+    "dsh-turn-rollback": "^0.1.0"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "^4.1.0"
+  },
+  "engines": {
+    "node": ">=22",
+    "dsh": ">=0.2.2-rc.3"
+  }
+}
