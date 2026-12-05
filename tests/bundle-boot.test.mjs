@@ -1,13 +1,13 @@
 /**
  * End-to-end DSH Bundle Composition & Boot test:
  * Boots DSH using `@deepseek-ai/dsh-app-boot` with an isolated temporary `DSH_HOME`
- * and profile containing `@deepseek-ai/dsh-base` + `dsh-external-agents` (and also verifies
- * composing `dsh-turn-rollback` alongside it without row collision).
+ * and profile containing `@deepseek-ai/dsh-base` + `dsh-external-agents` (standalone,
+ * without `dsh-turn-rollback`).
  *
  * Proves:
  *   1. `cordis.patch.yml` disables built-in `agent-loop` cleanly without factory collision.
- *   2. `dsh-external-agent-providers`, `dsh-external-subagent-bridge`,
- *      `dsh-hybrid-agent-loop`, and `dsh-turn-rollback` all mount via Cordis loader.
+ *   2. `dsh-external-agent-providers`, `dsh-external-subagent-bridge`, and
+ *      `dsh-hybrid-agent-loop` all mount via Cordis loader without requiring `dsh-turn-rollback`.
  *   3. Real local CLI provider registration + `ctx.llm.listProviders()` works inside a booted DSH profile.
  *   4. Native `ctx.subagents` + `codingOrchestratorBridge` delegate a real child subagent.
  */
@@ -89,7 +89,7 @@ test('DSH app-boot loads dsh-external-agents over @deepseek-ai/dsh-base without 
       assert.ok(ctx.get('codingCliProviders'), 'codingCliProviders service should be mounted');
       assert.ok(ctx.get('codingOrchestratorBridge'), 'codingOrchestratorBridge service should be mounted');
       assert.ok(ctx.get('agentLoop'), 'hybrid agentLoop service should be mounted');
-      assert.ok(ctx.get('turnRollback'), 'turnRollback service should be mounted');
+      assert.equal(ctx.get('turnRollback'), undefined, 'turnRollback should not be mounted unless installed separately');
 
       const providerIds = ctx.llm.listProviders().map((p) => p.id);
       assert.ok(providerIds.includes('local-codex'));

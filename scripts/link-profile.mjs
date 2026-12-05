@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
- * Link the 4 `dsh-external-agents` workspace packages plus the sibling
- * `dsh-turn-rollback` package into a target DSH profile directory
+ * Link the 4 `dsh-external-agents` workspace packages (and optionally a standalone
+ * `dsh-turn-rollback` package when `--rollback-dir` is given) into a target DSH profile directory
  * (e.g. `~/.dsh/profiles/test-external-agents`) without touching any other profile.
  *
  * Usage:
@@ -13,9 +13,8 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const defaultRollbackDir = resolve(repoRoot, '..', 'dsh-turn-rollback');
 
-function resolvePackages(rollbackDir = defaultRollbackDir) {
+function resolvePackages(rollbackDir = '') {
   const packages = [
     ['dsh-external-agent-providers', join(repoRoot, 'packages', 'dsh-external-agent-providers')],
     ['dsh-hybrid-agent-loop', join(repoRoot, 'packages', 'dsh-hybrid-agent-loop')],
@@ -42,7 +41,7 @@ function linkDir(target, linkPath) {
 
 export function linkSuiteIntoProfile(
   profileDir,
-  { enableBundle = false, rollbackDir = defaultRollbackDir } = {},
+  { enableBundle = false, rollbackDir = '' } = {},
 ) {
   const absProfile = resolve(profileDir);
   const packages = resolvePackages(rollbackDir);
@@ -66,6 +65,9 @@ export function linkSuiteIntoProfile(
     if (!bundles.includes('dsh-external-agents')) {
       bundles.push('dsh-external-agents');
     }
+    if (rollbackDir && packages.some(([name]) => name === 'dsh-turn-rollback') && !bundles.includes('dsh-turn-rollback')) {
+      bundles.push('dsh-turn-rollback');
+    }
     manifest.dsh.profile.bundles = bundles;
   }
   writeFileSync(pkgJsonPath, JSON.stringify(manifest, null, 2) + '\n');
@@ -76,7 +78,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const args = process.argv.slice(2);
   let target = '';
   let enableBundle = false;
-  let rollbackDir = defaultRollbackDir;
+  let rollbackDir = '';
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i];
     if (arg === '--enable') {

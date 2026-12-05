@@ -4,17 +4,16 @@ A modular suite of Cordis plugins that brings locally installed **Codex (`codex 
 
 ## Packages
 
-This pnpm workspace contains 4 publishable packages (and pairs with the standalone [`dsh-turn-rollback`](../dsh-turn-rollback) package):
+This pnpm workspace contains 4 publishable packages (and optionally pairs with the standalone [`dsh-turn-rollback`](../dsh-turn-rollback) plugin when installed separately):
 
 1. **`dsh-external-agents`** (`packages/dsh-external-agents`) — Entry bundle package
-   - Declares `dsh.bundle.patch` (`cordis.patch.yml`), disabling DSH's built-in `agent-loop` row and mounting `dsh-external-agent-providers`, `dsh-external-subagent-bridge`, `dsh-hybrid-agent-loop`, and `dsh-turn-rollback`.
+   - Declares `dsh.bundle.patch` (`cordis.patch.yml`), disabling DSH's built-in `agent-loop` row and mounting `dsh-external-agent-providers`, `dsh-external-subagent-bridge`, and `dsh-hybrid-agent-loop`.
 2. **`dsh-external-agent-providers`** (`packages/dsh-external-agent-providers`)
    - Discovers locally installed `codex`, `claude`, and `agy` binaries, probes live models and reasoning efforts, and registers virtual LLM routes (`local-codex`, `local-claude`, `local-antigravity`) into `ctx.llm`.
 3. **`dsh-hybrid-agent-loop`** (`packages/dsh-hybrid-agent-loop`)
    - Drop-in replacement for `@deepseek-ai/dsh-agent-loop`:
      - Native LLM providers run the standard DSH ReAct loop.
-     - External CLI providers run `executeExternalCliTurn`, emitting strictly compliant DSH Session Format V4 timelines, live `agent/assistant-stream` frames, native `ctx.approval.request` prompts, live `ctx.sandboxPolicy` permission mapping, Codex live `turn/steer`, durable `plugin:dsh-external-agents/cli-binding` watermarks, and full/incremental `<conversation-handoff>` when switching between engines mid-session.
-     - Optional compatibility with `ctx.get('turnRollback')?.waitForSession?.(session.id)`.
+     - External CLI providers dispatch DSH's standard `agent/pre-step` waterfall hook before running `executeExternalCliTurn`, emitting strictly compliant DSH Session Format V4 timelines, live `agent/assistant-stream` frames, native `ctx.approval.request` prompts, live `ctx.sandboxPolicy` permission mapping, Codex live `turn/steer`, durable `plugin:dsh-external-agents/cli-binding` watermarks, and full/incremental `<conversation-handoff>` when switching between engines mid-session.
 4. **`dsh-external-subagent-bridge`** (`packages/dsh-external-subagent-bridge`)
    - Opens an authenticated per-turn local Unix socket / Windows named pipe IPC bridge and stdio MCP server exposing DSH's native `ctx.subagents` (`delegate_task`, `task_status`, `task_result`, `task_wait`, `task_cancel`) to external CLIs.
 
@@ -42,11 +41,11 @@ Add `dsh-external-agents` to your DSH profile's `package.json`:
 
 ### Local development / testing in an isolated DSH profile
 
-When developing locally alongside the sibling `../dsh-turn-rollback` repository, link all 5 packages into a test profile without touching your default desktop profile:
+Link the 4 `dsh-external-agents` packages into a test profile without touching your default desktop profile:
 
 ```bash
 node scripts/link-profile.mjs /tmp/dsh-test-profile --enable
-# Or specify a custom path for dsh-turn-rollback:
+# Optionally also link the standalone dsh-turn-rollback package:
 node scripts/link-profile.mjs /tmp/dsh-test-profile --enable --rollback-dir /path/to/dsh-turn-rollback
 ```
 

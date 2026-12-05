@@ -7,7 +7,8 @@ Entry bundle for DeepSeek Harness (DSH) enabling locally installed **Codex (`cod
 - `dsh-external-agent-providers`
 - `dsh-hybrid-agent-loop`
 - `dsh-external-subagent-bridge`
-- `dsh-turn-rollback`
+
+For per-turn Shadow Git checkpoints and conversation/code rewind, install the standalone `dsh-turn-rollback` plugin separately — both plugins interoperate purely through standard DSH lifecycle hooks (`agent/pre-step` and session events).
 
 ## Usage
 

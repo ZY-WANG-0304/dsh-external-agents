@@ -22,7 +22,7 @@
 
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -30,7 +30,7 @@ import { Context } from '@deepseek-ai/cordis';
 import AgentRegistry from '@deepseek-ai/dsh-agent';
 import LlmRuntime, { LlmAdapter, createUserMessage } from '@deepseek-ai/dsh-llm';
 import SandboxPolicyService, { setSandboxMode } from '@deepseek-ai/dsh-sandbox-policy';
-import SessionStore, { SessionId } from '@deepseek-ai/dsh-session';
+import SessionStore, { SessionId, SessionLogOffset, buildForkSeed } from '@deepseek-ai/dsh-session';
 import * as JsonlPersistence from '@deepseek-ai/dsh-session-persistence-jsonl';
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
 import SystemPromptRegistry from '@deepseek-ai/dsh-system-prompt';
@@ -201,7 +201,6 @@ test('DSH full Cordis runtime: external CLI turn, approval, V4 JSONL reload, pro
 
       agent.followup(userTextMessage('Update app.txt using codex'));
       await agent.whenIdle();
-      await ctx.turnRollback.waitForSession(sessionId);
 
       assert.equal(cliCalls.length, 1);
       assert.equal(cliCalls[0].engine, 'codex');
@@ -272,7 +271,6 @@ test('DSH full Cordis runtime: external CLI turn, approval, V4 JSONL reload, pro
       assert.match(cliCalls[4].text, /Done via codex/);
 
       // Test Turn Rollback of Turn 1 back to `initial\n`
-      await ctx.turnRollback.waitForSession(sessionId);
       const checkpoints = await ctx.turnRollback.listCheckpoints(sessionId);
       assert.equal(checkpoints[0].turn, 1);
       assert.equal(checkpoints[0].canRollback, true);
@@ -285,9 +283,187 @@ test('DSH full Cordis runtime: external CLI turn, approval, V4 JSONL reload, pro
       const resumedBinding = readCliBinding(resumedHandle.agent.session);
       assert.equal(resumedBinding?.engine, 'claude');
       assert.equal(resumedBinding?.externalSessionId, 'claude-thread-42');
+      assert.equal(resumedBinding?.dshSessionId, sessionId);
+      assert.equal(resumedBinding?.inheritedFromFork, false);
       assert.equal(resumedBinding?.syncedUpToTurn, 6);
       assert.equal(ctx.agents.turnBoundaryOf(resumedHandle.agent.session).lastTurn, 6);
       await resumedHandle.dispose();
+    } finally {
+      await ctx.fiber.dispose();
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('External CLI turn dispatches agent/pre-step waterfall: honors reject and syncs decoupled plugins before file edits', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-external-agents-prestep-'));
+  const workspaceDir = join(root, 'workspace');
+  const sessionsDir = join(root, 'sessions');
+  try {
+    mkdirSync(workspaceDir, { recursive: true });
+    writeFileSync(join(workspaceDir, 'doc.txt'), 'v0\n');
+
+    const { ctx } = await bootTestHarness(workspaceDir, sessionsDir);
+    try {
+      let rejectNext = true;
+      const seenPreSteps = [];
+      ctx.on('agent/pre-step', async (payload, next) => {
+        seenPreSteps.push({ turn: payload.turn, step: payload.step, provider: payload.modelSelection?.provider });
+        if (rejectNext) {
+          rejectNext = false;
+          return { kind: 'reject' };
+        }
+        return next();
+      });
+
+      let runnerCalls = 0;
+      let sawBeforeCheckpointInRunner = false;
+      ctx.codingCliProviders.setTurnRunner(async (run) => {
+        runnerCalls += 1;
+        // Verify TurnRollbackService's before-turn checkpoint is ALREADY recorded
+        // purely via `agent/pre-step` without any direct coupling in external-driver.mjs
+        const checkpoints = ctx.sessions.get(sessionId).snapshotEvents().some(
+          (ev) =>
+            ev.type === 'plugin:dsh-turn-rollback/checkpoint' &&
+            ev.data?.phase === 'before' &&
+            ev.data?.turn === 2,
+        );
+        sawBeforeCheckpointInRunner = checkpoints;
+        writeFileSync(join(workspaceDir, 'doc.txt'), 'v1-external\n');
+        run.bind('codex-prestep-1');
+        run.output('assistant', 'Edited doc.txt to v1-external.');
+      });
+
+      const sessionId = SessionId('external-agents-prestep-1');
+      const handle = await ctx.agents.create({
+        sessionId,
+        meta: { cwd: workspaceDir },
+        agentOptions: { provider: 'local-codex', model: 'default' },
+      });
+      const { agent } = handle;
+
+      // Turn 1: rejected by agent/pre-step -> external CLI must NOT run, turn ends with `blocked`
+      agent.followup(userTextMessage('Blocked turn'));
+      await agent.whenIdle();
+      assert.equal(runnerCalls, 0);
+      const turn1End = agent.session.snapshotEvents().findLast((ev) => ev.type === 'turn/end' && ev.data?.turn === 1);
+      assert.equal(turn1End?.data?.reason?.kind, 'blocked');
+
+      // Turn 2: allowed by agent/pre-step -> TurnRollbackService captured `v0\n` before CLI mutated doc.txt
+      agent.followup(userTextMessage('Allowed turn'));
+      await agent.whenIdle();
+      assert.equal(runnerCalls, 1);
+      assert.equal(sawBeforeCheckpointInRunner, true);
+      assert.equal(readFileSync(join(workspaceDir, 'doc.txt'), 'utf8'), 'v1-external\n');
+      assert.equal(seenPreSteps.length, 2);
+      assert.deepEqual(seenPreSteps[0], { turn: 1, step: 1, provider: 'local-codex' });
+      assert.deepEqual(seenPreSteps[1], { turn: 2, step: 1, provider: 'local-codex' });
+
+      // Rollback Turn 2 proves `v0\n` was captured cleanly before the CLI touched doc.txt
+      await ctx.turnRollback.rollbackTurn(sessionId, 2);
+      assert.equal(readFileSync(join(workspaceDir, 'doc.txt'), 'utf8'), 'v0\n');
+
+      await handle.dispose();
+    } finally {
+      await ctx.fiber.dispose();
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Forked/rewound session never reuses parent externalSessionId and starts a fresh CLI thread with truncated handoff', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-external-agents-fork-'));
+  const workspaceDir = join(root, 'workspace');
+  const sessionsDir = join(root, 'sessions');
+  try {
+    execFileSync('mkdir', ['-p', workspaceDir]);
+    writeFileSync(join(workspaceDir, 'note.txt'), 'v0\n');
+    const { ctx } = await bootTestHarness(workspaceDir, sessionsDir);
+    try {
+      const cliCalls = [];
+      let threadCounter = 0;
+      ctx.codingCliProviders.setTurnRunner(async (run) => {
+        cliCalls.push({
+          engine: run.engine,
+          session: run.session,
+          text: run.text,
+        });
+        const activeThread = run.session || `codex-thread-${++threadCounter}`;
+        run.bind?.(activeThread);
+        run.output('assistant', `Reply on ${activeThread} for: ${run.text.split('\n').pop()}`);
+        return { sessionId: activeThread, finalText: `Reply on ${activeThread}` };
+      });
+
+      const parentId = SessionId('external-agents-fork-parent');
+      const parentHandle = await ctx.agents.create({
+        sessionId: parentId,
+        meta: { cwd: workspaceDir },
+        agentOptions: { provider: 'local-codex', model: 'default' },
+      });
+
+      // Parent Turn 1
+      parentHandle.agent.followup(userTextMessage('Turn 1 kept message'));
+      await parentHandle.agent.whenIdle();
+      // Parent Turn 2 (will be rewound/excluded by fork)
+      parentHandle.agent.followup(userTextMessage('Turn 2 secret rolled-back message'));
+      await parentHandle.agent.whenIdle();
+
+      assert.equal(cliCalls.length, 2);
+      assert.equal(cliCalls[0].session, undefined);
+      assert.equal(cliCalls[1].session, 'codex-thread-1');
+
+      // Read Turn 2's rewind boundary (= Turn 1 turn/end seq)
+      const checkpoints = await ctx.turnRollback.listCheckpoints(parentId);
+      assert.equal(checkpoints.length, 2);
+      assert.equal(checkpoints[0].canRewindConversation, false);
+      assert.equal(checkpoints[1].canRewindConversation, true);
+      const rewindAtSeq = checkpoints[1].rewindAtSeq;
+      assert.equal(typeof rewindAtSeq, 'number');
+
+      // Fork session to before Turn 2 (exactly as DSH SessionCommandController.fork does)
+      const parentEvents = parentHandle.agent.session.snapshotEvents();
+      const forkSeed = buildForkSeed(parentEvents, rewindAtSeq);
+      const childId = SessionId('external-agents-fork-child');
+      const childHandle = await ctx.agents.create({
+        sessionId: childId,
+        seed: forkSeed,
+        inheritedEventCount: SessionLogOffset(rewindAtSeq + 1),
+        meta: { cwd: workspaceDir, isSeeded: true },
+        agentOptions: { provider: 'local-codex', model: 'default' },
+      });
+
+      // Inherited binding must be marked as inheritedFromFork
+      const inherited = readCliBinding(childHandle.agent.session);
+      assert.equal(inherited?.externalSessionId, 'codex-thread-1');
+      assert.equal(inherited?.inheritedFromFork, true);
+
+      // Child's first turn on the SAME provider/model MUST NOT resume `codex-thread-1`!
+      childHandle.agent.followup(userTextMessage('New branch question after rewind'));
+      await childHandle.agent.whenIdle();
+
+      assert.equal(cliCalls.length, 3);
+      assert.equal(cliCalls[2].session, undefined);
+      assert.match(cliCalls[2].text, /<conversation-handoff>/);
+      assert.match(cliCalls[2].text, /Turn 1 kept message/);
+      assert.doesNotMatch(cliCalls[2].text, /Turn 2 secret rolled-back message/);
+      assert.match(cliCalls[2].text, /Current user request:\nNew branch question after rewind$/);
+
+      // Child's second turn now owns `codex-thread-2` and resumes it cleanly without handoff
+      const childBinding = readCliBinding(childHandle.agent.session);
+      assert.equal(childBinding?.externalSessionId, 'codex-thread-2');
+      assert.equal(childBinding?.dshSessionId, childId);
+      assert.equal(childBinding?.inheritedFromFork, false);
+
+      childHandle.agent.followup(userTextMessage('Follow-up on forked branch'));
+      await childHandle.agent.whenIdle();
+      assert.equal(cliCalls.length, 4);
+      assert.equal(cliCalls[3].session, 'codex-thread-2');
+      assert.equal(cliCalls[3].text, 'Follow-up on forked branch');
+
+      await childHandle.dispose();
+      await parentHandle.dispose();
     } finally {
       await ctx.fiber.dispose();
     }

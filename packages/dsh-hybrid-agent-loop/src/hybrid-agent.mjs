@@ -255,7 +255,24 @@ export class HybridLoopAgent {
 
       if (this.isExternalSelection(selection)) {
         const claimed = this.inbox.claim('next-turn', turn);
-        if (claimed.length === 0) {
+        const decision = await this.dispatch.waterfall(
+          'agent/pre-step',
+          {
+            messages: claimed,
+            turn,
+            step: 1,
+            signal,
+            modelSelection: selection,
+          },
+          () => Promise.resolve({ kind: 'enter', messages: claimed }),
+        );
+        signal.throwIfAborted();
+        if (decision.kind === 'reject') {
+          turnEnds = { kind: 'blocked' };
+          return false;
+        }
+        const enteredMessages = Array.isArray(decision.messages) ? decision.messages : claimed;
+        if (enteredMessages.length === 0) {
           turnEnds = { kind: 'completed' };
           return false;
         }
@@ -266,7 +283,7 @@ export class HybridLoopAgent {
           dispatch: this.dispatch,
           turn,
           selection,
-          claimedMessages: claimed,
+          claimedMessages: enteredMessages,
           signal,
           nextAttempt: () => ++this.assistantAttemptCounter,
           nextRevision: () => ++this.assistantStreamRevision,

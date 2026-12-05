@@ -26,10 +26,18 @@ export const CLI_BINDING_RECORD_TYPE = 'plugin:dsh-external-agents/cli-binding';
 /**
  * Read the latest CLI session binding recorded on a DSH Session.
  * @param {any} session
- * @returns {{ engine: string; provider: string; model: string; reasoning: string; permission: string; externalSessionId: string; syncedUpToSeq?: number; syncedUpToTurn?: number; recordSeq: number } | undefined}
+ * @returns {{ engine: string; provider: string; model: string; reasoning: string; permission: string; externalSessionId: string; dshSessionId?: string; syncedUpToSeq?: number; syncedUpToTurn?: number; recordSeq: number; inheritedFromFork: boolean } | undefined}
  */
 export function readCliBinding(session) {
   const events = session.snapshotEvents();
+  let endSeedSeq = -1;
+  for (let idx = events.length - 1; idx >= 0; idx -= 1) {
+    const event = events[idx];
+    if (event?.type === 'session/end-seed' && event.data?.inherited === true) {
+      endSeedSeq = typeof event.seq === 'number' ? event.seq : idx;
+      break;
+    }
+  }
   for (let idx = events.length - 1; idx >= 0; idx -= 1) {
     const event = events[idx];
     const record = pluginRecordOf(event);
@@ -41,9 +49,14 @@ export function readCliBinding(session) {
       typeof data.externalSessionId === 'string' &&
       typeof data.engine === 'string'
     ) {
+      const recordSeq = typeof event.seq === 'number' ? event.seq : idx;
+      const mismatchedSessionId =
+        typeof data.dshSessionId === 'string' && data.dshSessionId !== session.id;
+      const beforeForkBoundary = endSeedSeq >= 0 && recordSeq < endSeedSeq;
       return {
         ...data,
-        recordSeq: typeof event.seq === 'number' ? event.seq : idx,
+        recordSeq,
+        inheritedFromFork: mismatchedSessionId || beforeForkBoundary,
       };
     }
   }
@@ -319,6 +332,7 @@ export async function executeExternalCliTurn(params) {
   const reasoningArg = selection.reasoningEffort || '';
   const canResumeBinding =
     Boolean(existingBinding?.externalSessionId) &&
+    !existingBinding.inheritedFromFork &&
     existingBinding.engine === engine &&
     existingBinding.model === (modelArg || '') &&
     existingBinding.reasoning === reasoningArg &&
@@ -328,7 +342,15 @@ export async function executeExternalCliTurn(params) {
     ? resolveBindingWatermarkSeq(session, existingBinding)
     : undefined;
   const priorHandoff = !canResumeBinding
-    ? buildHandoffSummary(session)
+    ? buildHandoffSummary(
+        session,
+        existingBinding?.inheritedFromFork
+          ? {
+              header:
+                'Conversation history from this rewound/forked DSH session (starting a fresh external CLI thread from the fork point):',
+            }
+          : undefined,
+      )
     : typeof resumeWatermarkSeq === 'number'
       ? buildHandoffSummary(session, {
           afterSeq: resumeWatermarkSeq,
@@ -367,6 +389,7 @@ export async function executeExternalCliTurn(params) {
         reasoning: reasoningArg,
         permission,
         externalSessionId,
+        dshSessionId: session.id,
         syncedUpToTurn: turn,
         syncedUpToSeq: latestSessionSeq(session),
       });
@@ -608,12 +631,6 @@ export async function executeExternalCliTurn(params) {
   };
 
   try {
-    // Wait for any asynchronous pre-turn hooks (such as Git checkpointing) to capture the
-    // pre-turn workspace baseline before the external CLI begins mutating files.
-    const turnRollback = ctx.get?.('turnRollback');
-    if (turnRollback?.waitForSession) {
-      await turnRollback.waitForSession(session.id);
-    }
     openStep();
     // Reserve surface head node 0 as a protected `system/message` (empty when external CLI owns
     // the first turn) so later turns switching to a native DSH LLM can safely update system prompt

@@ -24,9 +24,3 @@
       name: 'dsh-hybrid-agent-loop'
       config:
         agents: []
-
-    - id: turn-rollback
-      name: 'dsh-turn-rollback'
-      config:
-        enabled: true
-        pinGitRefs: true
