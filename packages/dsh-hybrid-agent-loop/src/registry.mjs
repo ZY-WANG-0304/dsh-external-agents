@@ -349,8 +349,6 @@ export class ExternalAgentsService extends Service {
     this.driversByProvider = new Map();
     /** @type {Set<any>} */
     this.contributors = new Set();
-    /** @type {Set<(driverId: string) => void>} */
-    this.catalogListeners = new Set();
   }
 
   async [Service.init]() {
@@ -465,9 +463,6 @@ export class ExternalAgentsService extends Service {
                 driverId,
                 providerId,
               });
-              for (const listener of this.catalogListeners) {
-                try { listener(driverId); } catch {}
-              }
             },
           });
           if (typeof stop === 'function') record.stopDiscovery = stop;
@@ -622,15 +617,6 @@ export class ExternalAgentsService extends Service {
     const record = this.driversByProvider.get(providerId);
     if (!record) return { provider: providerId, id: modelId, name: modelId };
     return record.resolveLlmModel(providerId, modelId);
-  }
-
-  /**
-   * Subscribe to driver model catalog updates (diagnostics/tests).
-   * @param {(driverId: string) => void} listener
-   */
-  onCatalogUpdated(listener) {
-    this.catalogListeners.add(listener);
-    return () => this.catalogListeners.delete(listener);
   }
 }
 
