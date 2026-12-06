@@ -28,7 +28,9 @@ export { inboxProjectionDefinition, HybridLoopInbox } from './inbox.mjs';
 export {
   DRIVERS_LIST_PATH,
   DriverVirtualLlmAdapter,
+  EXTERNAL_AGENTS_CONTRACT_VERSION,
   ExternalAgentsService,
+  SUPPORTED_CONTRACT_VERSIONS,
 } from './registry.mjs';
 export {
   CLI_BINDING_RECORD_TYPE,

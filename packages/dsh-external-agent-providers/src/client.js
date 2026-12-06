@@ -30,18 +30,10 @@ window.__ModuleLoader__.load({
     const STYLE_TAG_ID = 'dsh-external-agent-providers/EngineIndicator.css';
     const LOCALE_NS = 'dsh-external-agent-providers';
     const DRIVERS_API_PATH = '/api/dsh-external-agents/drivers';
-    const FALLBACK_EXTERNAL_DRIVERS = [
-      { id: 'codex', providerId: 'local-codex', shortLabel: 'Codex', iconKey: 'codex', order: 10 },
-      { id: 'claude', providerId: 'local-claude', shortLabel: 'Claude', iconKey: 'claude', order: 20 },
-      { id: 'antigravity', providerId: 'local-antigravity', shortLabel: 'Antigravity', iconKey: 'antigravity', order: 30 },
-    ];
 
     const DICTIONARIES = {
       zh: {
         'engine.native': 'Harness',
-        'engine.codex': 'Codex',
-        'engine.claude': 'Claude',
-        'engine.antigravity': 'Antigravity',
         'tooltip.current': '当前执行引擎：{engine}（点击切换）',
         'tooltip.currentSingle': '当前执行引擎：{engine}',
         'menu.title': '执行引擎',
@@ -49,9 +41,6 @@ window.__ModuleLoader__.load({
       },
       en: {
         'engine.native': 'Harness',
-        'engine.codex': 'Codex',
-        'engine.claude': 'Claude',
-        'engine.antigravity': 'Antigravity',
         'tooltip.current': 'Active runtime engine: {engine} (click to switch)',
         'tooltip.currentSingle': 'Active runtime engine: {engine}',
         'menu.title': 'Runtime Engine',
@@ -123,7 +112,7 @@ window.__ModuleLoader__.load({
     }
 
     function createDriversStore() {
-      let snapshot = FALLBACK_EXTERNAL_DRIVERS;
+      let snapshot = [];
       let inFlight = null;
       const listeners = new Set();
 
@@ -335,7 +324,7 @@ window.__ModuleLoader__.load({
 
       const registeredDrivers = React.useSyncExternalStore(
         (cb) => (driversStore ? driversStore.subscribe(cb) : () => {}),
-        () => (driversStore ? driversStore.getSnapshot() : FALLBACK_EXTERNAL_DRIVERS),
+        () => (driversStore ? driversStore.getSnapshot() : []),
       );
 
       const [open, setOpen] = React.useState(false);
@@ -378,10 +367,7 @@ window.__ModuleLoader__.load({
       const busy = state.status === 'selecting';
 
       const labelForDriver = (drv) => {
-        const i18nKey = `engine.${drv.id}`;
-        if (Object.prototype.hasOwnProperty.call(DICTIONARIES.en, i18nKey)) {
-          return translate(i18nKey);
-        }
+        if (!drv) return '';
         return drv.shortLabel || drv.displayName || drv.id;
       };
 

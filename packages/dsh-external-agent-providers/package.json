@@ -2,7 +2,7 @@
   "name": "dsh-external-agent-providers",
   "version": "0.1.0-alpha.1",
   "type": "module",
-  "description": "Local Codex, Claude Code, and Antigravity CLI discovery, protocol runners, and virtual DSH LLM adapters",
+  "description": "Shared external coding agent engine switcher UI, standalone Codex/Claude/Antigravity Cordis driver plugins, and zero-DSH CLI runtime-kit",
   "license": "MIT",
   "author": "ZY-WANG-0304 <ziyang01.wang@xg.auto>",
   "repository": {
@@ -25,19 +25,20 @@
   "main": "./src/index.mjs",
   "exports": {
     ".": "./src/index.mjs",
-    "./protocol": "./src/protocol.mjs",
-    "./runtime-kit": "./src/runtime-kit.mjs",
-    "./drivers/codex": "./src/drivers/codex.mjs",
-    "./drivers/claude": "./src/drivers/claude.mjs",
-    "./drivers/antigravity": "./src/drivers/antigravity.mjs",
-    "./activity": "./src/activity.mjs",
     "./client": "./src/client.js",
+    "./codex": "./src/codex-plugin.mjs",
+    "./claude": "./src/claude-plugin.mjs",
+    "./antigravity": "./src/antigravity-plugin.mjs",
+    "./runtime-kit": "./src/runtime-kit.mjs",
     "./locale/*.json": "./locale/*.json",
+    "./codex/locale/*.json": "./locale/codex/*.json",
+    "./claude/locale/*.json": "./locale/claude/*.json",
+    "./antigravity/locale/*.json": "./locale/antigravity/*.json",
     "./package.json": "./package.json"
   },
   "files": [
     "src",
-    "locale/*.json",
+    "locale",
     "README.md",
     "LICENSE"
   ],

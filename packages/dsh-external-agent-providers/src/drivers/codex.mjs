@@ -159,7 +159,7 @@ export function createCodexDriver(options = {}) {
     id: 'codex',
     provider: {
       id: 'local-codex',
-      displayName: 'Codex CLI',
+      displayName: 'Codex',
     },
     ui: {
       shortLabel: 'Codex',

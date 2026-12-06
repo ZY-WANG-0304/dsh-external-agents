@@ -37,7 +37,10 @@ import SystemPromptRegistry from '@deepseek-ai/dsh-system-prompt';
 import ToolRegistry from '@deepseek-ai/dsh-tools';
 import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native';
 import ApprovalService from '@deepseek-ai/dsh-user-approval';
-import CodingCliProvidersService from '../packages/dsh-external-agent-providers/src/index.mjs';
+import * as AntigravityDriverPlugin from '../packages/dsh-external-agent-providers/src/antigravity-plugin.mjs';
+import * as ClaudeDriverPlugin from '../packages/dsh-external-agent-providers/src/claude-plugin.mjs';
+import * as CodexDriverPlugin from '../packages/dsh-external-agent-providers/src/codex-plugin.mjs';
+import * as ExternalAgentUiPlugin from '../packages/dsh-external-agent-providers/src/index.mjs';
 import CodingOrchestratorBridgeService from '../packages/dsh-external-subagent-bridge/src/index.mjs';
 import HybridAgentLoop, {
   CLI_BINDING_RECORD_TYPE,
@@ -80,7 +83,139 @@ function userTextMessage(text) {
   });
 }
 
-async function bootTestHarness(workspaceDir, sessionsDir) {
+function createMockDriver({
+  id,
+  providerId,
+  displayName,
+  shortLabel = displayName,
+  iconKey = id,
+  order = 10,
+  capabilities = {},
+  initialModels = [{ id: 'default', name: `${displayName} Default`, reasoningEfforts: ['low', 'medium', 'high'] }],
+  onTurn,
+}) {
+  return {
+    contractVersion: 1,
+    id,
+    provider: { id: providerId, displayName },
+    ui: { shortLabel, iconKey, order },
+    capabilities: {
+      resume: true,
+      steer: false,
+      mcpServers: true,
+      reasoningEffort: true,
+      permissions: ['readOnly', 'default', 'full'],
+      inputModalities: ['text'],
+      ...capabilities,
+    },
+    initialModels,
+    isAvailable: () => true,
+    startTurn(input, sink) {
+      let steerFn = null;
+      const done = Promise.resolve(
+        onTurn({
+          engine: id,
+          cwd: input.cwd,
+          text: input.prompt,
+          model: input.model,
+          reasoning: input.reasoningEffort,
+          permission: input.permission,
+          session: input.externalSessionId,
+          mcpServers: input.mcpServers,
+          env: input.env,
+          signal: input.signal,
+          sink,
+          bind: (sessionId) => sink.emit({ type: 'session_bound', sessionId }),
+          onSteer: (fn) => { steerFn = fn; },
+          output: (role, text, info) => {
+            if (role === 'reasoning') {
+              sink.emit({ type: 'reasoning_delta', text, ...(info?.id ? { itemId: info.id } : {}) });
+              return;
+            }
+            sink.emit({
+              type: 'text_delta',
+              text,
+              ...(info?.id ? { itemId: info.id } : {}),
+              ...(info?.replace ? { replace: true } : {}),
+            });
+          },
+          activity: (activity) => sink.emit({ type: 'activity', activity }),
+          usage: (usage) => sink.emit({ type: 'usage', usage }),
+          approve: async (req) => {
+            const res = await sink.request({
+              kind: 'approval',
+              toolName: req.toolName,
+              reason: req.reason,
+              detail: req.detail,
+              rawInput: req.rawInput,
+            });
+            return Boolean(res?.allow);
+          },
+        }),
+      ).then(() => undefined);
+      return {
+        done,
+        steer: async (steerText, imagePaths) => {
+          if (!steerFn) return false;
+          await steerFn(steerText, imagePaths);
+          return true;
+        },
+      };
+    },
+  };
+}
+
+function registerMockBuiltinDrivers(ctx, onTurn) {
+  const disposers = [
+    ctx.externalAgents.registerDriver(
+      createMockDriver({
+        id: 'codex',
+        providerId: 'local-codex',
+        displayName: 'Codex',
+        shortLabel: 'Codex',
+        iconKey: 'codex',
+        order: 10,
+        capabilities: { steer: true },
+        onTurn,
+      }),
+      { discoverOnStart: false, exposeUnavailable: true },
+    ),
+    ctx.externalAgents.registerDriver(
+      createMockDriver({
+        id: 'claude',
+        providerId: 'local-claude',
+        displayName: 'Claude Code',
+        shortLabel: 'Claude',
+        iconKey: 'claude',
+        order: 20,
+        initialModels: [
+          { id: 'sonnet', name: 'Claude Sonnet', reasoningEfforts: ['low', 'medium', 'high'] },
+          { id: 'opus', name: 'Claude Opus', reasoningEfforts: ['low', 'medium', 'high', 'max'] },
+        ],
+        onTurn,
+      }),
+      { discoverOnStart: false, exposeUnavailable: true },
+    ),
+    ctx.externalAgents.registerDriver(
+      createMockDriver({
+        id: 'antigravity',
+        providerId: 'local-antigravity',
+        displayName: 'Antigravity',
+        shortLabel: 'Antigravity',
+        iconKey: 'antigravity',
+        order: 30,
+        capabilities: { permissions: ['default', 'full'] },
+        onTurn,
+      }),
+      { discoverOnStart: false, exposeUnavailable: true },
+    ),
+  ];
+  return () => {
+    for (const dispose of disposers) dispose();
+  };
+}
+
+async function bootTestHarness(workspaceDir, sessionsDir, { loadBuiltinSubpathPlugins = false } = {}) {
   const ctx = new Context();
   const fibers = [
     ctx.plugin(SessionStore),
@@ -93,14 +228,18 @@ async function bootTestHarness(workspaceDir, sessionsDir) {
     ctx.plugin(AgentRegistry),
     ctx.plugin(SandboxPolicyService, { mode: 'workspace-write', workspaceRoot: workspaceDir }),
     ctx.plugin(ApprovalService, { policy: 'ask' }),
-    ctx.plugin(CodingCliProvidersService, {
-      discoverOnStart: false,
-      exposeUnavailable: true,
-    }),
     ctx.plugin(CodingOrchestratorBridgeService, { enabled: true }),
     ctx.plugin(HybridAgentLoop, { agents: [] }),
+    ctx.plugin(ExternalAgentUiPlugin),
     ctx.plugin(TurnRollbackService, { enabled: true }),
   ];
+  if (loadBuiltinSubpathPlugins) {
+    fibers.push(
+      ctx.plugin(CodexDriverPlugin, { discoverOnStart: false, exposeUnavailable: true }),
+      ctx.plugin(ClaudeDriverPlugin, { discoverOnStart: false, exposeUnavailable: true }),
+      ctx.plugin(AntigravityDriverPlugin, { discoverOnStart: false, exposeUnavailable: true }),
+    );
+  }
 
   for (const fiber of fibers) {
     await fiber.await();
@@ -127,16 +266,6 @@ test('DSH full Cordis runtime: external CLI turn, approval, V4 JSONL reload, pro
     const { ctx, mockNative } = await bootTestHarness(workspaceDir, sessionsDir);
 
     try {
-      const providers = ctx.llm.listProviders().map((p) => p.id);
-      assert.ok(providers.includes('local-codex'));
-      assert.ok(providers.includes('local-claude'));
-      assert.ok(providers.includes('local-antigravity'));
-
-      const codexModels = await ctx.llm.listModels('local-codex');
-      assert.ok(codexModels.length >= 1);
-      const resolvedClaude = await ctx.llm.resolveModelInfo('local-claude', 'sonnet');
-      assert.ok(resolvedClaude.reasoning?.efforts?.some((e) => e.id === 'high'));
-
       const approvalsAsked = [];
       ctx.on('approval/request', async (req) => {
         approvalsAsked.push({ toolName: req.toolName, reason: req.reason });
@@ -144,7 +273,7 @@ test('DSH full Cordis runtime: external CLI turn, approval, V4 JSONL reload, pro
       });
 
       const cliCalls = [];
-      ctx.codingCliProviders.setTurnRunner(async (run) => {
+      registerMockBuiltinDrivers(ctx, async (run) => {
         cliCalls.push({
           engine: run.engine,
           text: run.text,
@@ -183,6 +312,16 @@ test('DSH full Cordis runtime: external CLI turn, approval, V4 JSONL reload, pro
         run.usage?.({ inputTokens: 120, outputTokens: 30, contextWindow: 200000 });
         run.output('assistant', `Done via ${run.engine} (${run.session ? 'resumed' : 'fresh'})`);
       });
+
+      const providers = ctx.llm.listProviders().map((p) => p.id);
+      assert.ok(providers.includes('local-codex'));
+      assert.ok(providers.includes('local-claude'));
+      assert.ok(providers.includes('local-antigravity'));
+
+      const codexModels = await ctx.llm.listModels('local-codex');
+      assert.ok(codexModels.length >= 1);
+      const resolvedClaude = await ctx.llm.resolveModelInfo('local-claude', 'sonnet');
+      assert.ok(resolvedClaude.reasoning?.efforts?.some((e) => e.id === 'high'));
 
       const sessionId = SessionId('external-agents-e2e-1');
       const handle = await ctx.agents.create({
@@ -323,7 +462,7 @@ test('External CLI turn dispatches agent/pre-step waterfall: honors reject and s
 
       let runnerCalls = 0;
       let sawTurn1AfterCheckpointInRunner = false;
-      ctx.codingCliProviders.setTurnRunner(async (run) => {
+      registerMockBuiltinDrivers(ctx, async (run) => {
         runnerCalls += 1;
         // Verify TurnRollbackService already flushed Turn 1's `after` checkpoint
         // before Turn 2's CLI runner starts, purely via `agent/pre-step` without
@@ -393,7 +532,7 @@ test('Forked/rewound session never reuses parent externalSessionId and starts a 
     try {
       const cliCalls = [];
       let threadCounter = 0;
-      ctx.codingCliProviders.setTurnRunner(async (run) => {
+      registerMockBuiltinDrivers(ctx, async (run) => {
         cliCalls.push({
           engine: run.engine,
           session: run.session,
@@ -490,7 +629,7 @@ test('DSH V4 persistence safety: cancelling mid-tool-call recovers pending tool 
     const { ctx } = await bootTestHarness(workspaceDir, sessionsDir);
     try {
       const toolStarted = new Promise((resolve) => {
-        ctx.codingCliProviders.setTurnRunner(async (run) => {
+        registerMockBuiltinDrivers(ctx, async (run) => {
           run.output('assistant', 'Starting long command...');
           run.activity?.({
             id: 'hang-1',
@@ -540,11 +679,24 @@ test('Third-party zero-@deepseek-ai driver plugin + TurnContributor LIFO cleanup
   const sessionsDir = join(root, 'sessions');
   try {
     mkdirSync(workspaceDir, { recursive: true });
-    const { ctx } = await bootTestHarness(workspaceDir, sessionsDir);
+    const { ctx } = await bootTestHarness(workspaceDir, sessionsDir, {
+      loadBuiltinSubpathPlugins: true,
+    });
     try {
       const contributorOrder = [];
       const turnInputs = [];
+      const observedTurnContexts = [];
+      const driverEvents = [];
       let discoveryStopped = false;
+      let unknownRequestResult = null;
+
+      // Verify contract metadata exposed by ctx.externalAgents
+      assert.equal(ctx.externalAgents.contractVersion, 1);
+      assert.deepEqual([...ctx.externalAgents.supportedContractVersions], [1]);
+
+      ctx.on('external-agent/driver-changed', (payload) => {
+        driverEvents.push(payload);
+      });
 
       // 1. Third-party driver plugin with ZERO @deepseek-ai/* imports (only `inject = ['externalAgents']`)
       const ThirdPartyOpencodePlugin = {
@@ -584,6 +736,9 @@ test('Third-party zero-@deepseek-ai driver plugin + TurnContributor LIFO cleanup
               startTurn(input, sink) {
                 turnInputs.push(input);
                 const done = (async () => {
+                  // Forward-compatibility checks: unknown event ignored, unknown request returns { supported: false }
+                  sink.emit({ type: 'future_event_v2', foo: 'bar' });
+                  unknownRequestResult = await sink.request({ kind: 'future_prompt_v2', question: '?' });
                   sink.emit({ type: 'session_bound', sessionId: 'opencode-sess-1' });
                   sink.emit({ type: 'text_delta', text: `OpenCode ran with env=${input.env.CUSTOM_FLAG}` });
                   sink.emit({ type: 'usage', usage: { inputTokens: 15, outputTokens: 5, contextWindow: 128000 } });
@@ -604,6 +759,7 @@ test('Third-party zero-@deepseek-ai driver plugin + TurnContributor LIFO cleanup
           pluginCtx.externalAgents.registerTurnContributor({
             id: 'extra-1',
             prepare(turnContext) {
+              observedTurnContexts.push(turnContext);
               contributorOrder.push('prepare:extra-1');
               turnContext.addEnv('CUSTOM_FLAG', 'ok-42');
               turnContext.prependPrompt('[Injected Policy: Be concise]');
@@ -645,6 +801,23 @@ test('Third-party zero-@deepseek-ai driver plugin + TurnContributor LIFO cleanup
       assert.match(turnInputs[0].prompt, /\[Injected Policy: Be concise\]/);
       assert.match(turnInputs[0].prompt, /Hello third-party driver$/);
       assert.deepEqual(contributorOrder, ['prepare:extra-1', 'cleanup:extra-1']);
+      assert.deepEqual(unknownRequestResult, { supported: false });
+
+      // Verify TurnContributor turnContext is strictly purified (no live agent/session/driver internals)
+      assert.equal(observedTurnContexts.length, 1);
+      const tc = observedTurnContexts[0];
+      assert.equal(tc.agent, undefined);
+      assert.equal(tc.session, undefined);
+      assert.equal(tc.driver, undefined);
+      assert.equal(tc.sessionId, sessionId);
+      assert.equal(tc.cwd, workspaceDir);
+      assert.equal(tc.permission, 'default');
+      assert.equal(tc.driverId, 'opencode');
+      assert.equal(tc.providerId, 'local-opencode');
+      assert.equal(Object.isFrozen(tc), true);
+      assert.equal(Object.isFrozen(tc.capabilities), true);
+      assert.equal(Object.isFrozen(tc.capabilities.permissions), true);
+      assert.deepEqual(tc.capabilities.permissions, ['default', 'full']);
 
       // Verify unsupported permission mode (`readOnly` not in opencode capabilities.permissions) is rejected cleanly
       setSandboxMode(handle.agent.session, 'read-only');
@@ -684,6 +857,11 @@ test('Third-party zero-@deepseek-ai driver plugin + TurnContributor LIFO cleanup
       assert.equal(ctx.externalAgents.isExternalProvider('local-opencode'), false);
       assert.equal(ctx.llm.listProviders().some((p) => p.id === 'local-opencode'), false);
       assert.ok(ctx.llm.listProviders().some((p) => p.id === 'local-codex'));
+      assert.deepEqual(driverEvents, [
+        { action: 'registered', driverId: 'opencode', providerId: 'local-opencode' },
+        { action: 'models-updated', driverId: 'opencode', providerId: 'local-opencode' },
+        { action: 'unregistered', driverId: 'opencode', providerId: 'local-opencode' },
+      ]);
 
       // Sending on a session still pointing at the unloaded driver yields a clear diagnostic
       let unloadedError = null;
@@ -696,6 +874,56 @@ test('Third-party zero-@deepseek-ai driver plugin + TurnContributor LIFO cleanup
 
       await contributorFiber.dispose();
       await handle.dispose();
+    } finally {
+      await ctx.fiber.dispose();
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Built-in subpath driver plugins (codex/claude/antigravity) load and unload independently with driver-changed events', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-external-agents-subpaths-'));
+  const workspaceDir = join(root, 'workspace');
+  const sessionsDir = join(root, 'sessions');
+  try {
+    mkdirSync(workspaceDir, { recursive: true });
+    const { ctx } = await bootTestHarness(workspaceDir, sessionsDir);
+    try {
+      const events = [];
+      ctx.on('external-agent/driver-changed', (payload) => events.push(payload));
+
+      const codexFiber = ctx.plugin(CodexDriverPlugin, { discoverOnStart: false, exposeUnavailable: true });
+      const claudeFiber = ctx.plugin(ClaudeDriverPlugin, { discoverOnStart: false, exposeUnavailable: true });
+      const agyFiber = ctx.plugin(AntigravityDriverPlugin, { discoverOnStart: false, exposeUnavailable: true });
+      await Promise.all([codexFiber.await(), claudeFiber.await(), agyFiber.await()]);
+
+      assert.deepEqual(
+        ctx.externalAgents.listDrivers().map((d) => d.id),
+        ['codex', 'claude', 'antigravity'],
+      );
+      assert.equal(ctx.llm.listProviders().some((p) => p.id === 'local-claude'), true);
+
+      // Disable only Claude: Codex & Antigravity stay intact
+      await claudeFiber.dispose();
+      assert.deepEqual(
+        ctx.externalAgents.listDrivers().map((d) => d.id),
+        ['codex', 'antigravity'],
+      );
+      assert.equal(ctx.llm.listProviders().some((p) => p.id === 'local-claude'), false);
+      assert.equal(ctx.llm.listProviders().some((p) => p.id === 'local-codex'), true);
+      assert.equal(ctx.llm.listProviders().some((p) => p.id === 'local-antigravity'), true);
+
+      assert.deepEqual(events, [
+        { action: 'registered', driverId: 'codex', providerId: 'local-codex' },
+        { action: 'registered', driverId: 'claude', providerId: 'local-claude' },
+        { action: 'registered', driverId: 'antigravity', providerId: 'local-antigravity' },
+        { action: 'unregistered', driverId: 'claude', providerId: 'local-claude' },
+      ]);
+
+      await codexFiber.dispose();
+      await agyFiber.dispose();
+      assert.deepEqual(ctx.externalAgents.listDrivers(), []);
     } finally {
       await ctx.fiber.dispose();
     }

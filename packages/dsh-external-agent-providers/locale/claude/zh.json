@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Claude Code",
+    "description": "接入本机 Claude Code 作为 DSH 编码代理，支持实时模型探测、工具审批与工作区沙箱映射。"
+  }
+}

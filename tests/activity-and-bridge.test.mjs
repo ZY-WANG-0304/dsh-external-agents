@@ -125,11 +125,9 @@ test('local MCP orchestrator bridge authenticates and dispatches tools over stdi
   }
 });
 import { readFileSync } from 'node:fs';
-import {
-  createAntigravityDriver,
-  createClaudeDriver,
-  createCodexDriver,
-} from '../packages/dsh-external-agent-providers/src/protocol.mjs';
+import { createAntigravityDriver } from '../packages/dsh-external-agent-providers/src/drivers/antigravity.mjs';
+import { createClaudeDriver } from '../packages/dsh-external-agent-providers/src/drivers/claude.mjs';
+import { createCodexDriver } from '../packages/dsh-external-agent-providers/src/drivers/codex.mjs';
 import { spawnJsonLineProcess } from '../packages/dsh-external-agent-providers/src/runtime-kit.mjs';
 test('zero-@deepseek-ai driver modules and runtime-kit have no DSH core imports and satisfy ExternalAgentDriver v1 contract', () => {
   const zeroDshFiles = [
@@ -236,4 +234,28 @@ test('spawnJsonLineProcess handles pre-aborted signal, ordered async onMessage, 
     /Failed to write RPC "ping"|closed/,
   );
   closedProc.stop();
+});
+
+test('dsh-external-agent-providers package.json enforces tight public exports allowlist and packs subpath locales', () => {
+  const pkg = JSON.parse(
+    readFileSync(new URL('../packages/dsh-external-agent-providers/package.json', import.meta.url), 'utf8'),
+  );
+  const exportKeys = Object.keys(pkg.exports).sort();
+  assert.deepEqual(exportKeys, [
+    '.',
+    './antigravity',
+    './antigravity/locale/*.json',
+    './claude',
+    './claude/locale/*.json',
+    './client',
+    './codex',
+    './codex/locale/*.json',
+    './locale/*.json',
+    './package.json',
+    './runtime-kit',
+  ]);
+  assert.equal(pkg.exports['./activity'], undefined);
+  assert.equal(pkg.exports['./protocol'], undefined);
+  assert.equal(pkg.exports['./drivers/codex'], undefined);
+  assert.ok(pkg.files.includes('locale'));
 });

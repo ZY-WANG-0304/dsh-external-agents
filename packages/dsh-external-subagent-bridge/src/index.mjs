@@ -48,7 +48,9 @@ export class CodingOrchestratorBridgeService extends Service {
           if (!this.config.enabled) return undefined;
           if (turnContext.permission === 'readOnly') return undefined;
           if (turnContext.capabilities?.mcpServers === false) return undefined;
-          const handle = await this.openForAgent(turnContext.agent, {
+          const parentAgent = this.hostCtx.get?.('agents')?.get?.(turnContext.sessionId);
+          if (!parentAgent) return undefined;
+          const handle = await this.openForAgent(parentAgent, {
             cwd: turnContext.cwd,
             signal: turnContext.signal,
           });

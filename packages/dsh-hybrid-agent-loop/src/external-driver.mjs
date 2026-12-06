@@ -351,8 +351,7 @@ export async function executeExternalCliTurn(params) {
         })
       : '';
   const contributions = await externalAgents.prepareTurnContributions({
-    agent,
-    session,
+    sessionId: session.id,
     driver,
     permission,
     cwd,
@@ -727,8 +726,11 @@ export async function executeExternalCliTurn(params) {
         }
       },
       async request(req) {
-        if (turnClosed || !req || req.kind !== 'approval') {
-          return { kind: 'approval', allow: false, message: 'Unsupported interaction request' };
+        if (!req || typeof req !== 'object' || req.kind !== 'approval') {
+          return { supported: false };
+        }
+        if (turnClosed) {
+          return { kind: 'approval', allow: false, message: 'Turn is already closed' };
         }
         const approvalService = ctx.get?.('approval');
         if (!approvalService) {

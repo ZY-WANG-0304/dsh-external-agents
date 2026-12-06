@@ -6,10 +6,11 @@
  *
  * Proves:
  *   1. `cordis.patch.yml` disables built-in `agent-loop` cleanly without factory collision.
- *   2. `dsh-external-agent-providers`, `dsh-external-subagent-bridge`, and
- *      `dsh-hybrid-agent-loop` all mount via Cordis loader without requiring `dsh-turn-rollback`.
- *   3. Real local CLI provider registration + `ctx.llm.listProviders()` works inside a booted DSH profile.
- *   4. Native `ctx.subagents` + `codingOrchestratorBridge` delegate a real child subagent.
+ *   2. `dsh-hybrid-agent-loop`, `dsh-external-agent-providers` (UI root), the 3 independent
+ *      subpath driver plugins (`/codex`, `/claude`, `/antigravity`), and `dsh-external-subagent-bridge`
+ *      all mount via Cordis loader without requiring `dsh-turn-rollback`.
+ *   3. Subpath driver plugins resolve localized metadata (`readPluginMeta`) and can be toggled independently.
+ *   4. Native `ctx.subagents` + `dsh-external-subagent-bridge` (via `ctx.agents.get(sessionId)`) delegate a real child subagent.
  */
 
 import assert from 'node:assert/strict';
@@ -63,7 +64,9 @@ test('DSH app-boot loads dsh-external-agents over @deepseek-ai/dsh-base without 
       overlays: [
         { id: 'session-telemetry-otel', disabled: true },
         { id: 'hmr', disabled: true },
-        { id: 'external-agent-providers', config: { discoverOnStart: false, exposeUnavailable: true } },
+        { id: 'external-agent-codex', config: { discoverOnStart: false, exposeUnavailable: true } },
+        { id: 'external-agent-claude', config: { discoverOnStart: false, exposeUnavailable: true } },
+        { id: 'external-agent-antigravity', config: { discoverOnStart: false, exposeUnavailable: true } },
         { id: 'sandbox-policy', config: { mode: 'workspace-write', workspaceRoot: workspaceDir } },
       ],
     };
@@ -86,10 +89,11 @@ test('DSH app-boot loads dsh-external-agents over @deepseek-ai/dsh-base without 
     );
 
     try {
-      assert.ok(ctx.get('codingCliProviders'), 'codingCliProviders service should be mounted');
+      assert.ok(ctx.get('externalAgents'), 'externalAgents service should be mounted');
       assert.ok(ctx.get('codingOrchestratorBridge'), 'codingOrchestratorBridge service should be mounted');
       assert.ok(ctx.get('agentLoop'), 'hybrid agentLoop service should be mounted');
       assert.equal(ctx.get('turnRollback'), undefined, 'turnRollback should not be mounted unless installed separately');
+      assert.equal(ctx.get('codingCliProviders'), undefined, 'legacy codingCliProviders service should no longer exist');
 
       const providerIds = ctx.llm.listProviders().map((p) => p.id);
       assert.ok(providerIds.includes('local-codex'));
@@ -97,19 +101,49 @@ test('DSH app-boot loads dsh-external-agents over @deepseek-ai/dsh-base without 
       assert.ok(providerIds.includes('local-antigravity'));
 
       const runs = [];
-      ctx.codingCliProviders.setTurnRunner(async (run) => {
-        runs.push({ engine: run.engine, text: run.text, hasBridge: Boolean(run.bridge) });
-        if (run.engine === 'codex') {
-          run.output('assistant', 'Parent Codex delegating to child...');
-        } else {
-          run.output('assistant', `Child ${run.engine} completed: ${run.text}`);
-        }
-      });
+      const disposeMockParent = ctx.externalAgents.registerDriver(
+        {
+          contractVersion: 1,
+          id: 'mock-codex',
+          provider: { id: 'local-mock-codex', displayName: 'Mock Codex' },
+          capabilities: { mcpServers: true, permissions: ['default', 'full'] },
+          initialModels: [{ id: 'default', name: 'Mock Codex Default' }],
+          startTurn(input, sink) {
+            runs.push({
+              engine: 'mock-codex',
+              text: input.prompt,
+              hasBridge: Boolean(input.mcpServers?.dsh_orchestrator),
+            });
+            sink.emit({ type: 'text_delta', text: 'Parent Mock Codex delegating to child...' });
+            return { done: Promise.resolve() };
+          },
+        },
+        { discoverOnStart: false, exposeUnavailable: true },
+      );
+      const disposeMockChild = ctx.externalAgents.registerDriver(
+        {
+          contractVersion: 1,
+          id: 'mock-claude',
+          provider: { id: 'local-mock-claude', displayName: 'Mock Claude' },
+          capabilities: { mcpServers: true, permissions: ['default', 'full'] },
+          initialModels: [{ id: 'sonnet', name: 'Mock Claude Sonnet' }],
+          startTurn(input, sink) {
+            runs.push({
+              engine: 'mock-claude',
+              text: input.prompt,
+              hasBridge: Boolean(input.mcpServers?.dsh_orchestrator),
+            });
+            sink.emit({ type: 'text_delta', text: `Child mock-claude completed: ${input.prompt}` });
+            return { done: Promise.resolve() };
+          },
+        },
+        { discoverOnStart: false, exposeUnavailable: true },
+      );
 
       const parentHandle = await ctx.agents.create({
         sessionId: SessionId('bundle-parent-1'),
         meta: { cwd: workspaceDir },
-        agentOptions: { provider: 'local-codex', model: 'default' },
+        agentOptions: { provider: 'local-mock-codex', model: 'default' },
       });
 
       const delegated = await ctx.codingOrchestratorBridge.dispatchTool(
@@ -119,7 +153,7 @@ test('DSH app-boot loads dsh-external-agents over @deepseek-ai/dsh-base without 
         {
           title: 'Subtask via Claude',
           task: 'Analyze module layout',
-          provider: 'local-claude',
+          provider: 'local-mock-claude',
           model: 'sonnet',
           mode: 'wait',
           timeoutMs: 10000,
@@ -128,15 +162,17 @@ test('DSH app-boot loads dsh-external-agents over @deepseek-ai/dsh-base without 
       );
       assert.equal(delegated.status, 'completed');
       assert.ok(delegated.sessionId);
-      assert.ok(runs.some((r) => r.engine === 'claude' && r.text.includes('Analyze module layout')));
+      assert.ok(runs.some((r) => r.engine === 'mock-claude' && r.text.includes('Analyze module layout')));
 
       parentHandle.agent.followup(
         createUserMessage({ content: [{ type: 'text', text: 'Hello from booted bundle' }], source: { kind: 'user' } }),
       );
       await parentHandle.agent.whenIdle();
-      assert.ok(runs.some((r) => r.engine === 'codex' && r.hasBridge === true));
+      assert.ok(runs.some((r) => r.engine === 'mock-codex' && r.hasBridge === true));
 
       await parentHandle.dispose();
+      disposeMockChild();
+      disposeMockParent();
     } finally {
       await ctx.fiber.dispose();
     }

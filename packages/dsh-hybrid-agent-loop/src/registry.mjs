@@ -19,6 +19,8 @@ import { Service } from '@deepseek-ai/cordis';
 import { LlmAdapter, LlmError, ReasoningEffortId } from '@deepseek-ai/dsh-llm';
 
 export const DRIVERS_LIST_PATH = '/api/dsh-external-agents/drivers';
+export const EXTERNAL_AGENTS_CONTRACT_VERSION = 1;
+export const SUPPORTED_CONTRACT_VERSIONS = Object.freeze([1]);
 
 const DEFAULT_CONTEXT_WINDOW = 200000;
 
@@ -60,6 +62,22 @@ function normalizeContextWindow(value, fallback = DEFAULT_CONTEXT_WINDOW) {
   return typeof value === 'number' && Number.isFinite(value) && value > 0
     ? Math.floor(value)
     : fallback;
+}
+
+function normalizeCapabilities(rawCapabilities) {
+  const cap = rawCapabilities && typeof rawCapabilities === 'object' ? rawCapabilities : {};
+  return Object.freeze({
+    resume: cap.resume !== false,
+    steer: Boolean(cap.steer),
+    mcpServers: Boolean(cap.mcpServers),
+    reasoningEffort: Boolean(cap.reasoningEffort),
+    permissions: Object.freeze(
+      Array.isArray(cap.permissions) && cap.permissions.length > 0
+        ? [...new Set(cap.permissions.filter((item) => typeof item === 'string' && item.length > 0))]
+        : ['default', 'full'],
+    ),
+    inputModalities: Object.freeze(normalizeModalities(cap.inputModalities)),
+  });
 }
 
 function normalizeDriverModels(rawModels, driver) {
@@ -284,6 +302,7 @@ class DriverRecord {
 
   toPublicSummary() {
     const ui = this.driver.ui && typeof this.driver.ui === 'object' ? this.driver.ui : {};
+    const capabilities = normalizeCapabilities(this.driver.capabilities);
     return {
       id: this.driver.id,
       providerId: this.providerId,
@@ -295,16 +314,12 @@ class DriverRecord {
       available: this.isAvailable(),
       binaryPath: this.binaryPath(),
       capabilities: {
-        resume: Boolean(this.driver.capabilities?.resume),
-        steer: Boolean(this.driver.capabilities?.steer),
-        mcpServers: Boolean(this.driver.capabilities?.mcpServers),
-        reasoningEffort: Boolean(this.driver.capabilities?.reasoningEffort),
-        permissions: Array.isArray(this.driver.capabilities?.permissions)
-          ? [...this.driver.capabilities.permissions]
-          : ['default', 'full'],
-        inputModalities: Array.isArray(this.driver.capabilities?.inputModalities)
-          ? [...this.driver.capabilities.inputModalities]
-          : ['text'],
+        resume: capabilities.resume,
+        steer: capabilities.steer,
+        mcpServers: capabilities.mcpServers,
+        reasoningEffort: capabilities.reasoningEffort,
+        permissions: [...capabilities.permissions],
+        inputModalities: [...capabilities.inputModalities],
       },
       models: this.models.map((m) => m.id),
     };
@@ -317,6 +332,8 @@ export class ExternalAgentsService extends Service {
 
   constructor(ctx) {
     super(ctx, 'externalAgents');
+    this.contractVersion = EXTERNAL_AGENTS_CONTRACT_VERSION;
+    this.supportedContractVersions = SUPPORTED_CONTRACT_VERSIONS;
     /**
      * Keep the host service's own Context explicitly separate from Cordis's
      * caller-shadowed `this.ctx` inside proxied service methods!
@@ -384,7 +401,9 @@ export class ExternalAgentsService extends Service {
     const adapter = new DriverVirtualLlmAdapter(() => (record.disposed ? null : record));
 
     const dispose = callerCtx.effect(() => {
+      let registered = false;
       const cleanupRecord = () => {
+        if (record.disposed) return;
         record.disposed = true;
         if (record.stopDiscovery) {
           try { record.stopDiscovery(); } catch {}
@@ -400,6 +419,13 @@ export class ExternalAgentsService extends Service {
         if (this.driversByProvider.get(providerId) === record) {
           this.driversByProvider.delete(providerId);
         }
+        if (registered) {
+          hostCtx.emit('external-agent/driver-changed', {
+            action: 'unregistered',
+            driverId,
+            providerId,
+          });
+        }
       };
 
       this.driversById.set(driverId, record);
@@ -414,6 +440,13 @@ export class ExternalAgentsService extends Service {
         throw error;
       }
 
+      registered = true;
+      hostCtx.emit('external-agent/driver-changed', {
+        action: 'registered',
+        driverId,
+        providerId,
+      });
+
       if (record.options.discoverOnStart && typeof driver.discoverModels === 'function') {
         try {
           const stop = driver.discoverModels({
@@ -427,6 +460,11 @@ export class ExternalAgentsService extends Service {
               } else if (record.disposeLlm) {
                 hostCtx.emit('llm/models-updated', providerId);
               }
+              hostCtx.emit('external-agent/driver-changed', {
+                action: 'models-updated',
+                driverId,
+                providerId,
+              });
               for (const listener of this.catalogListeners) {
                 try { listener(driverId); } catch {}
               }
@@ -476,7 +514,7 @@ export class ExternalAgentsService extends Service {
    * extra env vars, and prompt prefixes. If any contributor throws, previously acquired
    * cleanups are executed in reverse (LIFO) order before rethrowing.
    *
-   * @param {{ agent: any; session: any; driver: any; permission: string; cwd: string; signal: AbortSignal }} info
+   * @param {{ sessionId: string; driver: any; permission: string; cwd: string; signal: AbortSignal }} info
    */
   async prepareTurnContributions(info) {
     /** @type {Record<string, { command: string; args: string[]; env?: Record<string, string> }>} */
@@ -488,13 +526,15 @@ export class ExternalAgentsService extends Service {
     /** @type {Array<() => void | Promise<void>>} */
     const cleanups = [];
 
+    const capabilities = normalizeCapabilities(info.driver?.capabilities);
+
     const turnContext = Object.freeze({
-      agent: info.agent,
-      session: info.session,
-      driver: info.driver,
-      capabilities: info.driver.capabilities || {},
+      sessionId: String(info.sessionId),
+      cwd: String(info.cwd),
       permission: info.permission,
-      cwd: info.cwd,
+      driverId: String(info.driver?.id || ''),
+      providerId: String(info.driver?.provider?.id || ''),
+      capabilities,
       signal: info.signal,
       addMcpServer(name, serverConfig) {
         if (typeof name !== 'string' || !name) {

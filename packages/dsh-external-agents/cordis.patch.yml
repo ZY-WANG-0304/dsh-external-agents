@@ -13,8 +13,23 @@
       config:
         agents: []
 
-    - id: external-agent-providers
+    - id: external-agent-ui
       name: 'dsh-external-agent-providers'
+
+    - id: external-agent-codex
+      name: 'dsh-external-agent-providers/codex'
+      config:
+        discoverOnStart: true
+        exposeUnavailable: false
+
+    - id: external-agent-claude
+      name: 'dsh-external-agent-providers/claude'
+      config:
+        discoverOnStart: true
+        exposeUnavailable: false
+
+    - id: external-agent-antigravity
+      name: 'dsh-external-agent-providers/antigravity'
       config:
         discoverOnStart: true
         exposeUnavailable: false
