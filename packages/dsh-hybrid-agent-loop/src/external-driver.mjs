@@ -20,6 +20,7 @@ import {
   pluginRecordOf,
 } from '@deepseek-ai/dsh-session';
 import { AssistantStreamAttempt } from './assistant-stream.mjs';
+import { normalizeCapabilities } from './registry.mjs';
 
 /** Durable ignorable plugin record type for external CLI session bindings. */
 export const CLI_BINDING_RECORD_TYPE = 'plugin:dsh-external-agents/cli-binding';
@@ -306,9 +307,8 @@ export async function executeExternalCliTurn(params) {
 
   const { text: userPrompt, imagePaths } = extractPromptPayload(claimedMessages);
   const { permission, cwd } = resolveCliExecutionPolicy(ctx, session);
-  const supportedPermissions = Array.isArray(driver.capabilities?.permissions)
-    ? driver.capabilities.permissions
-    : ['default', 'full'];
+  const capabilities = normalizeCapabilities(driver.capabilities);
+  const supportedPermissions = capabilities.permissions;
   if (!supportedPermissions.includes(permission)) {
     throw new Error(
       `External coding agent "${driver.provider.displayName}" does not support permission mode "${permission}" (supported: ${supportedPermissions.join(', ')}).`,
@@ -320,7 +320,7 @@ export async function executeExternalCliTurn(params) {
 
   const modelArg = selection.model === 'default' ? undefined : selection.model;
   const reasoningArg = selection.reasoningEffort || '';
-  const supportsResume = driver.capabilities?.resume !== false;
+  const supportsResume = capabilities.resume;
   const canResumeBinding =
     supportsResume &&
     Boolean(existingBinding?.externalSessionId) &&

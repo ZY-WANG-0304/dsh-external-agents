@@ -17,6 +17,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import test from 'node:test';
 import {
   boot,
@@ -24,6 +25,7 @@ import {
   initProfile,
   loadProfileDirectory,
   PluginPackages,
+  readPluginMeta,
   readProfilePatches,
 } from '@deepseek-ai/dsh-app-boot';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
@@ -99,6 +101,20 @@ test('DSH app-boot loads dsh-external-agents over @deepseek-ai/dsh-base without 
       assert.ok(providerIds.includes('local-codex'));
       assert.ok(providerIds.includes('local-claude'));
       assert.ok(providerIds.includes('local-antigravity'));
+
+      const parentURL = pathToFileURL(join(profileDir, 'package.json')).href;
+      for (const [specifier, expectedEn, expectedZh] of [
+        ['dsh-external-agent-providers', 'External Agent Engine Switcher UI', '外部编码引擎切换 UI'],
+        ['dsh-external-agent-providers/codex', 'Codex', 'Codex'],
+        ['dsh-external-agent-providers/claude', 'Claude Code', 'Claude Code'],
+        ['dsh-external-agent-providers/antigravity', 'Antigravity', 'Antigravity'],
+      ]) {
+        const meta = readPluginMeta(specifier, parentURL);
+        assert.ok(meta && !meta.error, `readPluginMeta(${specifier}) should succeed: ${meta?.error}`);
+        assert.equal(meta.title?.en, expectedEn, `${specifier} en title`);
+        assert.equal(meta.title?.zh, expectedZh, `${specifier} zh title`);
+        assert.ok(meta.description?.en && meta.description?.zh, `${specifier} should have en/zh descriptions`);
+      }
 
       const runs = [];
       const disposeMockParent = ctx.externalAgents.registerDriver(

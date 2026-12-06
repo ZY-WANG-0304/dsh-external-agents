@@ -98,8 +98,7 @@ window.__ModuleLoader__.load({
     /**
      * Build a tiny shared store that fetches registered external drivers from
      * `/api/dsh-external-agents/drivers` and refreshes automatically on
-     * `llm/adapters-updated` (or connection reset). Falls back gracefully to
-     * built-in driver descriptors if the endpoint is unavailable.
+     * `llm/adapters-updated`, `llm/models-updated`, or `connection/reset`.
      */
     function resolveDriversApiUrl() {
       const relPath = DRIVERS_API_PATH.replace(/^\/+/, '');
@@ -112,8 +111,9 @@ window.__ModuleLoader__.load({
     }
 
     function createDriversStore() {
-      let snapshot = [];
+      let snapshot = { drivers: [], loaded: false };
       let inFlight = null;
+      let pendingRefresh = false;
       const listeners = new Set();
 
       const notify = () => {
@@ -124,22 +124,42 @@ window.__ModuleLoader__.load({
 
       const refresh = () => {
         if (typeof window === 'undefined' || typeof window.fetch !== 'function') {
+          if (!snapshot.loaded) {
+            snapshot = { drivers: snapshot.drivers, loaded: true };
+            notify();
+          }
           return Promise.resolve(snapshot);
         }
-        if (inFlight) return inFlight;
+        if (inFlight) {
+          pendingRefresh = true;
+          return inFlight;
+        }
         inFlight = window
           .fetch(resolveDriversApiUrl(), { method: 'GET', credentials: 'same-origin' })
           .then((res) => (res && res.ok ? res.json() : null))
           .then((payload) => {
             if (payload && Array.isArray(payload.drivers)) {
-              snapshot = payload.drivers;
+              snapshot = { drivers: payload.drivers, loaded: true };
+              notify();
+            } else if (!snapshot.loaded) {
+              snapshot = { drivers: snapshot.drivers, loaded: true };
               notify();
             }
             return snapshot;
           })
-          .catch(() => snapshot)
+          .catch(() => {
+            if (!snapshot.loaded) {
+              snapshot = { drivers: snapshot.drivers, loaded: true };
+              notify();
+            }
+            return snapshot;
+          })
           .finally(() => {
             inFlight = null;
+            if (pendingRefresh) {
+              pendingRefresh = false;
+              void refresh();
+            }
           });
         return inFlight;
       };
@@ -322,10 +342,12 @@ window.__ModuleLoader__.load({
         () => (directory ? directory.getSnapshot() : { current: null, groups: [], status: 'idle' }),
       );
 
-      const registeredDrivers = React.useSyncExternalStore(
+      const driversSnapshot = React.useSyncExternalStore(
         (cb) => (driversStore ? driversStore.subscribe(cb) : () => {}),
-        () => (driversStore ? driversStore.getSnapshot() : []),
+        () => (driversStore ? driversStore.getSnapshot() : { drivers: [], loaded: true }),
       );
+      const registeredDrivers = driversSnapshot.drivers;
+      const driversLoaded = driversSnapshot.loaded;
 
       const [open, setOpen] = React.useState(false);
       const uidRef = React.useRef(null);
@@ -354,14 +376,19 @@ window.__ModuleLoader__.load({
       const currentEngine = currentProvider ? (currentDriver ? currentDriver.id : 'native') : null;
 
       React.useEffect(() => {
+        if (!driversLoaded) return;
         if (state?.current?.provider && state?.current?.model) {
           const drv = driverByProvider.get(state.current.provider);
           const key = drv ? drv.id : 'native';
           lastSelectionByEngineRef.current[key] = state.current;
         }
-      }, [state?.current?.provider, state?.current?.model, state?.current?.reasoningEffort, driverByProvider]);
-
-      if (!available || !directory || !currentEngine) return null;
+      }, [
+        driversLoaded,
+        state?.current?.provider,
+        state?.current?.model,
+        state?.current?.reasoningEffort,
+        driverByProvider,
+      ]);
 
       const groups = Array.isArray(state.groups) ? state.groups : [];
       const busy = state.status === 'selecting';
@@ -440,6 +467,14 @@ window.__ModuleLoader__.load({
 
       const engineChoices = buildChoices();
       const canSwitch = Boolean(Menu) && engineChoices.length > 1 && typeof select === 'function';
+
+      React.useEffect(() => {
+        if (!canSwitch && open) {
+          setOpen(false);
+        }
+      }, [canSwitch, open]);
+
+      if (!available || !directory || !driversLoaded || !currentEngine) return null;
 
       const handleSelectById = async (id) => {
         setOpen(false);

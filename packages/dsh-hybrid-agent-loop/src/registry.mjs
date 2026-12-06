@@ -64,7 +64,7 @@ function normalizeContextWindow(value, fallback = DEFAULT_CONTEXT_WINDOW) {
     : fallback;
 }
 
-function normalizeCapabilities(rawCapabilities) {
+export function normalizeCapabilities(rawCapabilities) {
   const cap = rawCapabilities && typeof rawCapabilities === 'object' ? rawCapabilities : {};
   return Object.freeze({
     resume: cap.resume !== false,
@@ -445,7 +445,7 @@ export class ExternalAgentsService extends Service {
         providerId,
       });
 
-      if (record.options.discoverOnStart && typeof driver.discoverModels === 'function') {
+      if (!record.disposed && record.options.discoverOnStart && typeof driver.discoverModels === 'function') {
         try {
           const stop = driver.discoverModels({
             onUpdate: (nextModels) => {
@@ -454,7 +454,9 @@ export class ExternalAgentsService extends Service {
               if (!record.disposeLlm && record.shouldExposeRoute()) {
                 try {
                   record.disposeLlm = hostCtx.llm.registerAdapter([providerId], adapter);
-                } catch {}
+                } catch (error) {
+                  hostCtx.logger?.warn(`externalAgents: registerAdapter failed for "${driverId}":`, error);
+                }
               } else if (record.disposeLlm) {
                 hostCtx.emit('llm/models-updated', providerId);
               }
@@ -465,7 +467,13 @@ export class ExternalAgentsService extends Service {
               });
             },
           });
-          if (typeof stop === 'function') record.stopDiscovery = stop;
+          if (typeof stop === 'function') {
+            if (record.disposed) {
+              try { stop(); } catch {}
+            } else {
+              record.stopDiscovery = stop;
+            }
+          }
         } catch (error) {
           hostCtx.logger?.warn(`externalAgents: discoverModels failed for "${driverId}":`, error);
         }
