@@ -28,6 +28,8 @@ window.__ModuleLoader__.load({
     } catch {}
 
     const STYLE_TAG_ID = 'dsh-external-agent-providers/EngineIndicator.css';
+    const EMPTY_DIRECTORY_SNAPSHOT = Object.freeze({ current: null, groups: [], status: 'idle' });
+    const EMPTY_DRIVERS_SNAPSHOT = Object.freeze({ drivers: [], loaded: true });
     const LOCALE_NS = 'dsh-external-agent-providers';
     const DRIVERS_API_PATH = '/api/dsh-external-agents/drivers';
 
@@ -339,12 +341,12 @@ window.__ModuleLoader__.load({
 
       const state = React.useSyncExternalStore(
         (cb) => (directory ? directory.subscribe(cb) : () => {}),
-        () => (directory ? directory.getSnapshot() : { current: null, groups: [], status: 'idle' }),
+        () => (directory ? directory.getSnapshot() : EMPTY_DIRECTORY_SNAPSHOT),
       );
 
       const driversSnapshot = React.useSyncExternalStore(
         (cb) => (driversStore ? driversStore.subscribe(cb) : () => {}),
-        () => (driversStore ? driversStore.getSnapshot() : { drivers: [], loaded: true }),
+        () => (driversStore ? driversStore.getSnapshot() : EMPTY_DRIVERS_SNAPSHOT),
       );
       const registeredDrivers = driversSnapshot.drivers;
       const driversLoaded = driversSnapshot.loaded;
