@@ -748,6 +748,7 @@ test('registerDriver rolls back on LLM conflict, sanitizes model metadata, and s
             permissions: ['default', 'full'],
           },
           defaultContextWindow: 64000.9,
+          defaultReasoningEfforts: ['low', 'low', ''],
           initialModels: [
             {
               id: 'st-1',
@@ -788,6 +789,12 @@ test('registerDriver rolls back on LLM conflict, sanitizes model metadata, and s
       assert.deepEqual(
         resolved.reasoning?.efforts.map((e) => e.id),
         ['high', 'medium'],
+      );
+      const fallbackResolved = await ctx.llm.resolveModelInfo('local-steer-test', 'default');
+      assert.equal(fallbackResolved.context?.contextWindow, 64000);
+      assert.deepEqual(
+        fallbackResolved.reasoning?.efforts.map((e) => e.id),
+        ['low'],
       );
 
       // 3. Steer declined during active turn must NOT duplicate user/message in V4 session log

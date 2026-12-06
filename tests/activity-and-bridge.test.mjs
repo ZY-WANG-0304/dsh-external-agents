@@ -222,4 +222,18 @@ test('spawnJsonLineProcess handles pre-aborted signal, ordered async onMessage, 
   });
   await proc.done;
   assert.deepEqual(order, ['start:first', 'end:first', 'start:second', 'end:second']);
+
+  // 3. RPC against a process whose stdin is already closed rejects immediately instead of hanging
+  const closedProc = spawnJsonLineProcess({
+    binary: process.execPath,
+    args: ['-e', 'setTimeout(() => {}, 5000);'],
+    onMessage: () => {},
+  });
+  closedProc.done.catch(() => {});
+  closedProc.child.stdin.end();
+  await assert.rejects(
+    () => closedProc.rpc('ping', {}),
+    /Failed to write RPC "ping"|closed/,
+  );
+  closedProc.stop();
 });

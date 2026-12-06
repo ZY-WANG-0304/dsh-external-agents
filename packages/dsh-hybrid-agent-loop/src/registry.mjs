@@ -43,20 +43,29 @@ function formatEffortLabel(effort) {
  * @param {any[]} rawModels
  * @param {any} driver
  */
-function normalizeDriverModels(rawModels, driver) {
-  const defaultModalities =
-    Array.isArray(driver.capabilities?.inputModalities) && driver.capabilities.inputModalities.length > 0
-      ? [...driver.capabilities.inputModalities]
-      : ['text'];
-  const fallbackEfforts = Array.isArray(driver.defaultReasoningEfforts)
-    ? [...new Set(driver.defaultReasoningEfforts.filter((e) => typeof e === 'string' && e.length > 0))]
+function normalizeEfforts(values) {
+  return Array.isArray(values)
+    ? [...new Set(values.filter((e) => typeof e === 'string' && e.length > 0))]
     : [];
-  const defaultContextWindow =
-    typeof driver.defaultContextWindow === 'number' &&
-    Number.isFinite(driver.defaultContextWindow) &&
-    driver.defaultContextWindow > 0
-      ? Math.floor(driver.defaultContextWindow)
-      : DEFAULT_CONTEXT_WINDOW;
+}
+
+function normalizeModalities(values) {
+  const list = Array.isArray(values)
+    ? [...new Set(values.filter((m) => typeof m === 'string' && m.length > 0))]
+    : [];
+  return list.length > 0 ? list : ['text'];
+}
+
+function normalizeContextWindow(value, fallback = DEFAULT_CONTEXT_WINDOW) {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0
+    ? Math.floor(value)
+    : fallback;
+}
+
+function normalizeDriverModels(rawModels, driver) {
+  const defaultModalities = normalizeModalities(driver.capabilities?.inputModalities);
+  const fallbackEfforts = normalizeEfforts(driver.defaultReasoningEfforts);
+  const defaultContextWindow = normalizeContextWindow(driver.defaultContextWindow);
 
   if (!Array.isArray(rawModels)) return [];
   const result = [];
@@ -65,12 +74,11 @@ function normalizeDriverModels(rawModels, driver) {
     if (!item || typeof item !== 'object' || typeof item.id !== 'string' || !item.id) continue;
     if (seen.has(item.id)) continue;
     seen.add(item.id);
-    const efforts = Array.isArray(item.reasoningEfforts)
-      ? [...new Set(item.reasoningEfforts.filter((e) => typeof e === 'string' && e.length > 0))]
-      : fallbackEfforts;
-    const modalities = Array.isArray(item.inputModalities) && item.inputModalities.length > 0
-      ? [...new Set(item.inputModalities.filter((m) => typeof m === 'string'))]
-      : defaultModalities;
+    const efforts = Array.isArray(item.reasoningEfforts) ? normalizeEfforts(item.reasoningEfforts) : fallbackEfforts;
+    const modalities =
+      Array.isArray(item.inputModalities) && item.inputModalities.length > 0
+        ? normalizeModalities(item.inputModalities)
+        : defaultModalities;
     result.push({
       id: item.id,
       name: typeof item.name === 'string' && item.name ? item.name : item.id,
@@ -80,12 +88,7 @@ function normalizeDriverModels(rawModels, driver) {
         typeof item.defaultReasoningEffort === 'string' && efforts.includes(item.defaultReasoningEffort)
           ? item.defaultReasoningEffort
           : undefined,
-      contextWindow:
-        typeof item.contextWindow === 'number' &&
-        Number.isFinite(item.contextWindow) &&
-        item.contextWindow > 0
-          ? Math.floor(item.contextWindow)
-          : defaultContextWindow,
+      contextWindow: normalizeContextWindow(item.contextWindow, defaultContextWindow),
       inputModalities: modalities,
     });
   }
@@ -175,6 +178,9 @@ class DriverRecord {
     this.driver = driver;
     this.options = options;
     this.providerId = driver.provider.id;
+    this.defaultEfforts = normalizeEfforts(driver.defaultReasoningEfforts);
+    this.defaultContextWindow = normalizeContextWindow(driver.defaultContextWindow);
+    this.defaultModalities = normalizeModalities(driver.capabilities?.inputModalities);
     this.models = normalizeDriverModels(driver.initialModels || [], driver);
     this.stopDiscovery = null;
     this.disposeLlm = null;
@@ -221,12 +227,6 @@ class DriverRecord {
         : available
           ? `External CLI (${this.driver.id})`
           : `External CLI (${this.driver.id} — not installed)`;
-    const defaultModalities =
-      Array.isArray(this.driver.capabilities?.inputModalities) &&
-      this.driver.capabilities.inputModalities.length > 0
-        ? [...this.driver.capabilities.inputModalities]
-        : ['text'];
-
     if (this.models.length === 0) {
       return [
         {
@@ -234,7 +234,7 @@ class DriverRecord {
           id: 'default',
           name: fallbackName,
           description,
-          inputModalities: defaultModalities,
+          inputModalities: [...this.defaultModalities],
         },
       ];
     }
@@ -250,23 +250,11 @@ class DriverRecord {
 
   resolveLlmModel(provider, modelId) {
     const matched = this.models.find((entry) => entry.id === modelId);
-    const fallbackEfforts = Array.isArray(this.driver.defaultReasoningEfforts)
-      ? this.driver.defaultReasoningEfforts
-      : [];
     const efforts = matched
       ? matched.reasoningEfforts
-      : fallbackEfforts;
-    const contextWindow =
-      matched?.contextWindow ??
-      (typeof this.driver.defaultContextWindow === 'number' && this.driver.defaultContextWindow > 0
-        ? this.driver.defaultContextWindow
-        : DEFAULT_CONTEXT_WINDOW);
-    const inputModalities =
-      matched?.inputModalities ??
-      (Array.isArray(this.driver.capabilities?.inputModalities) &&
-      this.driver.capabilities.inputModalities.length > 0
-        ? [...this.driver.capabilities.inputModalities]
-        : ['text']);
+      : this.defaultEfforts;
+    const contextWindow = matched?.contextWindow ?? this.defaultContextWindow;
+    const inputModalities = matched?.inputModalities ?? [...this.defaultModalities];
     const name =
       modelId === 'default'
         ? `${this.driver.provider.displayName} Default`
