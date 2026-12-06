@@ -1,0 +1,250 @@
+/**
+ * Antigravity CLI (`agy acp`) ExternalAgentDriver v1.
+ * Zero `@deepseek-ai/*` imports.
+ */
+
+import { execFile } from 'node:child_process';
+import { delimiter } from 'node:path';
+import { acpActivity } from '../activity.mjs';
+import { findBinaryExecutable, searchPaths, spawnJsonLineProcess } from '../runtime-kit.mjs';
+
+const DEFAULT_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
+
+/**
+ * Probe `agy models` for available models and effort suffixes.
+ * @param {() => string | undefined} resolveBinary
+ * @param {(models: any[]) => void} onUpdate
+ */
+function probeAntigravityModels(resolveBinary, onUpdate) {
+  const binary = resolveBinary();
+  if (!binary) return () => {};
+  const abort = new AbortController();
+  execFile(
+    binary,
+    ['models'],
+    {
+      timeout: 15000,
+      windowsHide: true,
+      signal: abort.signal,
+      env: { ...process.env, PATH: searchPaths().join(delimiter) },
+    },
+    (error, stdout) => {
+      if (error) return;
+      const labels = {};
+      const reasoningMap = {};
+      for (const line of stdout.split(/\r?\n/)) {
+        if (!line.includes('\t')) continue;
+        const [rawId, rawLabel] = line.split('\t');
+        const id = rawId.trim();
+        if (!id) continue;
+        const match = /^(.*):(low|medium|high|xhigh|max)$/.exec(id);
+        const key = match?.[1] || id;
+        labels[key] =
+          rawLabel?.trim().replace(/\s*\((low|medium|high|xhigh|max)\)$/i, '') || key;
+        const efforts = (reasoningMap[key] ??= []);
+        if (match && !efforts.includes(match[2])) efforts.push(match[2]);
+      }
+      const models = Object.keys(reasoningMap).map((id) => ({
+        id,
+        name: labels[id] || id,
+        reasoningEfforts: reasoningMap[id],
+      }));
+      if (models.length > 0) onUpdate(models);
+    },
+  );
+  return () => {
+    abort.abort();
+  };
+}
+
+/**
+ * Create an Antigravity CLI (`agy acp`) `ExternalAgentDriver` v1 instance.
+ * @param {{ binaryPath?: string }} [options]
+ */
+export function createAntigravityDriver(options = {}) {
+  const resolveBinary = () => findBinaryExecutable('agy', options.binaryPath || undefined);
+
+  return {
+    contractVersion: 1,
+    id: 'antigravity',
+    provider: {
+      id: 'local-antigravity',
+      displayName: 'Antigravity',
+    },
+    ui: {
+      shortLabel: 'Antigravity',
+      iconKey: 'antigravity',
+      order: 30,
+    },
+    capabilities: {
+      resume: true,
+      steer: false,
+      mcpServers: true,
+      reasoningEffort: true,
+      permissions: ['default', 'full'],
+      inputModalities: ['text'],
+    },
+    defaultContextWindow: 200000,
+    defaultReasoningEfforts: [...DEFAULT_EFFORTS],
+    initialModels: [],
+    isAvailable: () => Boolean(resolveBinary()),
+    getBinaryPath: () => resolveBinary() ?? null,
+    describeModel: ({ available }) =>
+      available ? 'Local CLI (agy)' : 'Local CLI (agy — not installed)',
+    discoverModels({ onUpdate }) {
+      return probeAntigravityModels(resolveBinary, onUpdate);
+    },
+    startTurn(input, sink) {
+      if (input.permission === 'readOnly') {
+        return {
+          done: Promise.reject(
+            new Error(
+              'Antigravity CLI does not enforce a strict read-only sandbox mode; switch permission to workspace-write or full-access.',
+            ),
+          ),
+        };
+      }
+      const binary = resolveBinary();
+      if (!binary) {
+        return {
+          done: Promise.reject(
+            new Error('CLI binary "agy" is not installed or not executable in PATH.'),
+          ),
+        };
+      }
+
+      let loadingHistory = false;
+
+      const proc = spawnJsonLineProcess({
+        binary,
+        args: ['acp'],
+        cwd: input.cwd,
+        env: input.env,
+        signal: input.signal,
+        onMessage: async (msg, helpers) => {
+          const params = msg.params || {};
+
+          if (msg.id !== undefined && msg.method) {
+            if (msg.method === 'session/request_permission') {
+              const allowOnce = params.options?.find((option) => option?.kind === 'allow_once');
+              const toolName = String(params.toolCall?.title || 'antigravity_tool');
+              let allow = false;
+              if (allowOnce) {
+                if (input.permission === 'full') {
+                  allow = true;
+                } else {
+                  const decision = await sink.request({
+                    kind: 'approval',
+                    toolName,
+                    reason: `Antigravity requests permission for ${toolName}`,
+                    detail: `${toolName}\n${JSON.stringify(params.toolCall?.rawInput ?? {})}`,
+                    rawInput: params.toolCall?.rawInput,
+                  });
+                  allow = Boolean(decision?.allow);
+                }
+              }
+              helpers.writeLine({
+                jsonrpc: '2.0',
+                id: msg.id,
+                result: {
+                  outcome: allow
+                    ? { outcome: 'selected', optionId: allowOnce.optionId }
+                    : { outcome: 'cancelled' },
+                },
+              });
+              return;
+            }
+            helpers.writeLine({
+              jsonrpc: '2.0',
+              id: msg.id,
+              error: { code: -32601, message: 'Unsupported request' },
+            });
+            return;
+          }
+
+          if (loadingHistory && msg.method === 'session/update') return;
+          const update = params.update;
+          if (update?.sessionUpdate === 'agent_message_chunk' && update.content?.type === 'text') {
+            sink.emit({ type: 'text_delta', text: update.content.text });
+          }
+          if (update?.sessionUpdate === 'agent_thought_chunk' && update.content?.type === 'text') {
+            sink.emit({ type: 'reasoning_delta', text: update.content.text });
+          }
+          const activity = acpActivity(update);
+          if (activity) sink.emit({ type: 'activity', activity });
+        },
+      });
+
+      const bootTurn = (async () => {
+        const info = await proc.rpc('initialize', {
+          protocolVersion: 1,
+          clientCapabilities: {},
+          clientInfo: { name: 'dsh-external-agents', version: '0.1.0' },
+        });
+        const mcpServers = [];
+        if (input.mcpServers && typeof input.mcpServers === 'object') {
+          for (const [name, server] of Object.entries(input.mcpServers)) {
+            mcpServers.push({
+              name,
+              command: server.command,
+              args: server.args || [],
+              env: Object.entries(server.env || {}).map(([envName, value]) => ({
+                name: envName,
+                value: String(value),
+              })),
+            });
+          }
+        }
+        const setup = { cwd: input.cwd, mcpServers };
+        let sessionId = input.externalSessionId;
+        let metadata;
+        if (sessionId) {
+          if (!info?.agentCapabilities?.loadSession) {
+            throw new Error('Installed Antigravity CLI does not support session/load');
+          }
+          loadingHistory = true;
+          metadata = await proc.rpc('session/load', { ...setup, sessionId });
+          loadingHistory = false;
+        } else {
+          metadata = await proc.rpc('session/new', setup);
+          sessionId = metadata.sessionId;
+        }
+        sink.emit({ type: 'session_bound', sessionId });
+        if (input.model || input.reasoningEffort) {
+          const availableIds = Array.isArray(metadata?.models?.availableModels)
+            ? metadata.models.availableModels.map((entry) => entry.modelId)
+            : [];
+          const current = input.model || metadata?.models?.currentModelId || '';
+          const base = current.replace(/:(low|medium|high|xhigh|max)$/, '');
+          if (base) {
+            const targetModelId = input.reasoningEffort
+              ? `${base}:${input.reasoningEffort}`
+              : availableIds.find((id) => id === current || id.startsWith(`${current}:`)) || current;
+            if (availableIds.length > 0 && !availableIds.includes(targetModelId)) {
+              throw new Error(
+                `Antigravity does not support model/effort combination "${targetModelId}"`,
+              );
+            }
+            await proc.rpc('session/set_model', { sessionId, modelId: targetModelId });
+          }
+        }
+        const result = await proc.rpc('session/prompt', {
+          sessionId,
+          prompt: [{ type: 'text', text: input.prompt }],
+        });
+        if (result?.stopReason === 'cancelled') {
+          throw new DOMException('Antigravity cancelled turn', 'AbortError');
+        }
+        if (result?.stopReason && result.stopReason !== 'end_turn') {
+          throw new Error(`Antigravity stopped early: ${result.stopReason}`);
+        }
+        proc.complete();
+      })();
+
+      const done = Promise.all([bootTurn, proc.done]).then(() => undefined);
+      bootTurn.catch((err) => proc.fail(err));
+
+      return { done };
+    },
+  };
+}

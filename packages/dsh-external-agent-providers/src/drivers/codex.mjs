@@ -1,0 +1,388 @@
+/**
+ * Codex CLI (`codex app-server`) ExternalAgentDriver v1.
+ * Zero `@deepseek-ai/*` imports.
+ */
+
+import { spawn } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { delimiter, join } from 'node:path';
+import { createInterface } from 'node:readline';
+import { codexActivity } from '../activity.mjs';
+import {
+  findBinaryExecutable,
+  searchPaths,
+  spawnJsonLineProcess,
+  stopProcess,
+} from '../runtime-kit.mjs';
+
+const DEFAULT_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
+
+/**
+ * Format Codex `turn/start` or `turn/steer` input blocks with optional local images.
+ * @param {string} text
+ * @param {string[]} [imagePaths]
+ */
+function buildCodexInput(text, imagePaths = []) {
+  return [
+    { type: 'text', text },
+    ...imagePaths
+      .filter((filePath) => /\.(?:png|jpe?g|webp|gif)$/i.test(filePath))
+      .map((filePath) => ({ type: 'localImage', path: filePath })),
+  ];
+}
+
+/**
+ * Read Codex local models cache (`~/.codex/models_cache.json`) synchronously for warm start.
+ */
+export function readCodexModelsCache() {
+  try {
+    const cachePath = join(
+      process.env.CODEX_HOME || join(homedir(), '.codex'),
+      'models_cache.json',
+    );
+    const parsed = JSON.parse(readFileSync(cachePath, 'utf8'));
+    if (!Array.isArray(parsed?.models)) return [];
+    const entries = [];
+    for (const model of parsed.models) {
+      if (model?.visibility !== 'list' || typeof model?.slug !== 'string') continue;
+      entries.push({
+        id: model.slug,
+        name: model.display_name || model.slug,
+        reasoningEfforts: Array.isArray(model.supported_reasoning_levels)
+          ? model.supported_reasoning_levels
+              .map((entry) => entry?.effort)
+              .filter((level) => typeof level === 'string')
+          : [],
+        inputModalities: ['text', 'image'],
+      });
+    }
+    return entries;
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Probe `codex app-server` for live models via `model/list`.
+ * @param {() => string | undefined} resolveBinary
+ * @param {(models: any[]) => void} onUpdate
+ */
+function probeCodexModels(resolveBinary, onUpdate) {
+  const binary = resolveBinary();
+  if (!binary) return () => {};
+  const child = spawn(binary, ['app-server'], {
+    detached: process.platform !== 'win32',
+    windowsHide: true,
+    env: { ...process.env, PATH: searchPaths().join(delimiter) },
+  });
+  const lines = createInterface({ input: child.stdout });
+  const stop = () => {
+    clearTimeout(timer);
+    lines.close();
+    stopProcess(child);
+  };
+  const timer = setTimeout(stop, 12000);
+  timer.unref?.();
+  const writeLine = (value) => {
+    if (child.stdin.writable) child.stdin.write(JSON.stringify(value) + '\n');
+  };
+  child.on('error', stop);
+  child.stdin.on('error', stop);
+  child.stderr.resume();
+  child.once('close', () => {
+    clearTimeout(timer);
+    lines.close();
+  });
+
+  const entries = [];
+  const seenModels = new Set();
+  const seenCursors = new Set();
+  let listId = 2;
+
+  lines.on('line', (line) => {
+    try {
+      const msg = JSON.parse(line);
+      if (msg.id === 1) {
+        writeLine({ method: 'initialized' });
+        writeLine({ id: listId, method: 'model/list', params: { limit: 100 } });
+        return;
+      }
+      const rows = msg.id === listId ? msg.result?.data : undefined;
+      if (!Array.isArray(rows)) return;
+      for (const row of rows) {
+        const id = row?.model;
+        if (typeof id !== 'string' || !id || row.hidden || seenModels.has(id)) continue;
+        seenModels.add(id);
+        entries.push({
+          id,
+          name: row.displayName || id,
+          reasoningEfforts: Array.isArray(row.supportedReasoningEfforts)
+            ? row.supportedReasoningEfforts
+                .map((entry) => entry?.reasoningEffort)
+                .filter((effort) => typeof effort === 'string')
+            : [],
+          inputModalities: ['text', 'image'],
+        });
+      }
+      const cursor = msg.result?.nextCursor;
+      if (typeof cursor === 'string' && cursor && !seenCursors.has(cursor)) {
+        seenCursors.add(cursor);
+        writeLine({ id: ++listId, method: 'model/list', params: { limit: 100, cursor } });
+        return;
+      }
+      if (entries.length > 0) onUpdate(entries);
+      stop();
+    } catch {
+      stop();
+    }
+  });
+
+  writeLine({
+    id: 1,
+    method: 'initialize',
+    params: { clientInfo: { name: 'dsh-external-agents', version: '0.1.0' } },
+  });
+
+  return stop;
+}
+
+/**
+ * Create a Codex CLI `ExternalAgentDriver` v1 instance.
+ * @param {{ binaryPath?: string }} [options]
+ */
+export function createCodexDriver(options = {}) {
+  const resolveBinary = () => findBinaryExecutable('codex', options.binaryPath || undefined);
+
+  return {
+    contractVersion: 1,
+    id: 'codex',
+    provider: {
+      id: 'local-codex',
+      displayName: 'Codex',
+    },
+    ui: {
+      shortLabel: 'Codex',
+      iconKey: 'codex',
+      order: 10,
+    },
+    capabilities: {
+      resume: true,
+      steer: true,
+      mcpServers: true,
+      reasoningEffort: true,
+      permissions: ['readOnly', 'default', 'full'],
+      inputModalities: ['text', 'image'],
+    },
+    defaultContextWindow: 200000,
+    defaultReasoningEfforts: [...DEFAULT_EFFORTS],
+    initialModels: [],
+    isAvailable: () => Boolean(resolveBinary()),
+    getBinaryPath: () => resolveBinary() ?? null,
+    describeModel: ({ available }) =>
+      available ? 'Local CLI (codex)' : 'Local CLI (codex — not installed)',
+    discoverModels({ onUpdate }) {
+      const cached = readCodexModelsCache();
+      if (cached.length > 0) onUpdate(cached);
+      return probeCodexModels(resolveBinary, onUpdate);
+    },
+    startTurn(input, sink) {
+      const binary = resolveBinary();
+      if (!binary) {
+        return {
+          done: Promise.reject(
+            new Error('CLI binary "codex" is not installed or not executable in PATH.'),
+          ),
+        };
+      }
+
+      const phases = new Map();
+      let activeThreadId = null;
+      let activeTurnId = null;
+      let bootFinished = false;
+      let completedBeforeBoot = false;
+
+      const proc = spawnJsonLineProcess({
+        binary,
+        args: ['app-server'],
+        cwd: input.cwd,
+        env: input.env,
+        signal: input.signal,
+        onMessage: async (msg, helpers) => {
+          const params = msg.params || {};
+
+          if (msg.id !== undefined && msg.method) {
+            let result;
+            if (msg.method === 'mcpServer/elicitation/request') {
+              const decision =
+                params.mode !== 'url'
+                  ? await sink.request({
+                      kind: 'approval',
+                      toolName: 'mcp_elicitation',
+                      reason: String(params.message || 'MCP server requests confirmation'),
+                      detail: JSON.stringify(params),
+                      rawInput: params,
+                    })
+                  : { allow: false };
+              const allow = Boolean(decision?.allow);
+              result = {
+                action: allow ? 'accept' : 'decline',
+                content: allow ? {} : null,
+                _meta: null,
+              };
+            } else if (
+              msg.method === 'item/commandExecution/requestApproval' ||
+              msg.method === 'item/fileChange/requestApproval'
+            ) {
+              const isCommand = msg.method === 'item/commandExecution/requestApproval';
+              const toolName = isCommand ? 'codex_command' : 'codex_file_change';
+              const decision = await sink.request({
+                kind: 'approval',
+                toolName,
+                reason: isCommand
+                  ? `Codex requests permission to execute command: ${params.command || '(command)'}`
+                  : 'Codex requests permission to modify workspace files',
+                detail: JSON.stringify(params),
+                rawInput: params,
+              });
+              result = { decision: decision?.allow ? 'accept' : 'decline' };
+            } else {
+              helpers.writeLine({
+                jsonrpc: '2.0',
+                id: msg.id,
+                error: { code: -32601, message: 'Unsupported request' },
+              });
+              return;
+            }
+            helpers.writeLine({ jsonrpc: '2.0', id: msg.id, result });
+            return;
+          }
+
+          const activity = codexActivity(msg.method, params);
+          if (activity) {
+            sink.emit({ type: 'activity', activity });
+          }
+
+          if (msg.method === 'thread/tokenUsage/updated') {
+            const last = params.tokenUsage?.last;
+            if (last) {
+              sink.emit({
+                type: 'usage',
+                usage: {
+                  inputTokens: last.inputTokens ?? last.totalTokens ?? 0,
+                  outputTokens: last.outputTokens ?? 0,
+                  ...(typeof params.tokenUsage?.modelContextWindow === 'number'
+                    ? { contextWindow: params.tokenUsage.modelContextWindow }
+                    : {}),
+                },
+              });
+            }
+          }
+
+          if (msg.method === 'item/reasoning/summaryTextDelta' && typeof params.delta === 'string') {
+            sink.emit({ type: 'reasoning_delta', text: params.delta, itemId: params.itemId });
+          }
+
+          const item = params.item;
+          if (item?.type === 'agentMessage' && item.id) {
+            const phase =
+              item.phase === 'commentary'
+                ? 'commentary'
+                : item.phase === 'final_answer'
+                  ? 'final'
+                  : undefined;
+            if (phase) phases.set(item.id, phase);
+            if (msg.method === 'item/completed' && typeof item.text === 'string' && item.text) {
+              sink.emit({
+                type: 'text_delta',
+                text: item.text,
+                itemId: item.id,
+                phase: phases.get(item.id),
+                replace: true,
+              });
+            }
+          }
+
+          if (msg.method === 'item/agentMessage/delta' && typeof params.delta === 'string') {
+            sink.emit({
+              type: 'text_delta',
+              text: params.delta,
+              itemId: params.itemId,
+              phase: phases.get(params.itemId),
+            });
+          }
+
+          if (msg.method === 'turn/completed') {
+            if (params.turn?.status !== 'completed') {
+              throw new Error(
+                params.turn?.error?.message || `Codex turn ended with status ${params.turn?.status}`,
+              );
+            }
+            if (bootFinished) {
+              helpers.complete();
+            } else {
+              completedBeforeBoot = true;
+            }
+          }
+        },
+      });
+
+      const bootTurn = (async () => {
+        await proc.rpc('initialize', {
+          clientInfo: { name: 'dsh-external-agents', version: '0.1.0' },
+        });
+        proc.writeLine({ method: 'initialized' });
+
+        const mcpConfig = {};
+        if (input.mcpServers && typeof input.mcpServers === 'object') {
+          for (const [name, server] of Object.entries(input.mcpServers)) {
+            mcpConfig[`mcp_servers.${name}`] = server;
+          }
+        }
+        const setup = {
+          cwd: input.cwd,
+          ...(input.model ? { model: input.model } : {}),
+          ...(Object.keys(mcpConfig).length > 0 ? { config: mcpConfig } : {}),
+          sandbox:
+            input.permission === 'readOnly'
+              ? 'read-only'
+              : input.permission === 'full'
+                ? 'danger-full-access'
+                : 'workspace-write',
+          approvalPolicy: input.permission === 'default' || !input.permission ? 'on-request' : 'never',
+        };
+        const thread = input.externalSessionId
+          ? await proc.rpc('thread/resume', { ...setup, threadId: input.externalSessionId })
+          : await proc.rpc('thread/start', setup);
+        activeThreadId = thread.thread.id;
+        sink.emit({ type: 'session_bound', sessionId: activeThreadId });
+        const started = await proc.rpc('turn/start', {
+          threadId: activeThreadId,
+          input: buildCodexInput(input.prompt, input.attachments || []),
+          ...(input.reasoningEffort ? { effort: input.reasoningEffort } : {}),
+        });
+        activeTurnId = started?.turn?.id ?? null;
+        bootFinished = true;
+        if (completedBeforeBoot) {
+          proc.complete();
+        }
+      })();
+
+      const done = Promise.all([bootTurn, proc.done]).then(() => undefined);
+      bootTurn.catch((err) => proc.fail(err));
+
+      return {
+        done,
+        steer: async (steerText, steerImagePaths = []) => {
+          if (!activeThreadId || !activeTurnId) return false;
+          await proc.rpc('turn/steer', {
+            threadId: activeThreadId,
+            expectedTurnId: activeTurnId,
+            input: buildCodexInput(steerText, steerImagePaths),
+          });
+          return true;
+        },
+      };
+    },
+  };
+}

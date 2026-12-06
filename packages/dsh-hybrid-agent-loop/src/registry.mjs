@@ -1,0 +1,631 @@
+/**
+ * ExternalAgentsService (`ctx.externalAgents`):
+ * Core driver & turn-contributor registry for DSH external coding agents.
+ *
+ * Responsibilities:
+ *   1. `registerDriver(driver)` — binds an `ExternalAgentDriver` (zero `@deepseek-ai/*`
+ *      imports required) to the caller's Cordis `ctx.effect`, registers a dedicated
+ *      virtual `LlmAdapter` route in `ctx.llm` per driver, manages background model
+ *      catalog discovery, and emits `llm/models-updated` when models change.
+ *   2. `registerTurnContributor(contributor)` — registers turn preparation hooks
+ *      (MCP server injection, extra env vars, prompt prefix) with LIFO cleanup on
+ *      turn end or partial failure.
+ *   3. Read-only inspection (`listDrivers`, `getDriver`, `getDriverByProvider`,
+ *      `isExternalProvider`) + authenticated HTTP endpoint `/api/dsh-external-agents/drivers`
+ *      so browser UI components can discover engines and icons dynamically.
+ */
+
+import { Service } from '@deepseek-ai/cordis';
+import { LlmAdapter, LlmError, ReasoningEffortId } from '@deepseek-ai/dsh-llm';
+
+export const DRIVERS_LIST_PATH = '/api/dsh-external-agents/drivers';
+export const EXTERNAL_AGENTS_CONTRACT_VERSION = 1;
+export const SUPPORTED_CONTRACT_VERSIONS = Object.freeze([1]);
+
+const DEFAULT_CONTEXT_WINDOW = 200000;
+
+/**
+ * Format a human-readable effort display name.
+ * @param {string} effort
+ */
+function formatEffortLabel(effort) {
+  const labels = {
+    low: 'Low',
+    medium: 'Medium',
+    high: 'High',
+    xhigh: 'Extra High',
+    max: 'Max',
+    ultra: 'Ultra',
+  };
+  return labels[effort] || effort;
+}
+
+/**
+ * Normalize a driver's advertised model list into immutable entries.
+ * @param {any[]} rawModels
+ * @param {any} driver
+ */
+function normalizeEfforts(values) {
+  return Array.isArray(values)
+    ? [...new Set(values.filter((e) => typeof e === 'string' && e.length > 0))]
+    : [];
+}
+
+function normalizeModalities(values) {
+  const list = Array.isArray(values)
+    ? [...new Set(values.filter((m) => typeof m === 'string' && m.length > 0))]
+    : [];
+  return list.length > 0 ? list : ['text'];
+}
+
+function normalizeContextWindow(value, fallback = DEFAULT_CONTEXT_WINDOW) {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0
+    ? Math.floor(value)
+    : fallback;
+}
+
+export function normalizeCapabilities(rawCapabilities) {
+  const cap = rawCapabilities && typeof rawCapabilities === 'object' ? rawCapabilities : {};
+  return Object.freeze({
+    resume: cap.resume !== false,
+    steer: Boolean(cap.steer),
+    mcpServers: Boolean(cap.mcpServers),
+    reasoningEffort: Boolean(cap.reasoningEffort),
+    permissions: Object.freeze(
+      Array.isArray(cap.permissions) && cap.permissions.length > 0
+        ? [...new Set(cap.permissions.filter((item) => typeof item === 'string' && item.length > 0))]
+        : ['default', 'full'],
+    ),
+    inputModalities: Object.freeze(normalizeModalities(cap.inputModalities)),
+  });
+}
+
+function normalizeDriverModels(rawModels, driver) {
+  const defaultModalities = normalizeModalities(driver.capabilities?.inputModalities);
+  const fallbackEfforts = normalizeEfforts(driver.defaultReasoningEfforts);
+  const defaultContextWindow = normalizeContextWindow(driver.defaultContextWindow);
+
+  if (!Array.isArray(rawModels)) return [];
+  const result = [];
+  const seen = new Set();
+  for (const item of rawModels) {
+    if (!item || typeof item !== 'object' || typeof item.id !== 'string' || !item.id) continue;
+    if (seen.has(item.id)) continue;
+    seen.add(item.id);
+    const efforts = Array.isArray(item.reasoningEfforts) ? normalizeEfforts(item.reasoningEfforts) : fallbackEfforts;
+    const modalities =
+      Array.isArray(item.inputModalities) && item.inputModalities.length > 0
+        ? normalizeModalities(item.inputModalities)
+        : defaultModalities;
+    result.push({
+      id: item.id,
+      name: typeof item.name === 'string' && item.name ? item.name : item.id,
+      description: typeof item.description === 'string' ? item.description : undefined,
+      reasoningEfforts: efforts,
+      defaultReasoningEffort:
+        typeof item.defaultReasoningEffort === 'string' && efforts.includes(item.defaultReasoningEffort)
+          ? item.defaultReasoningEffort
+          : undefined,
+      contextWindow: normalizeContextWindow(item.contextWindow, defaultContextWindow),
+      inputModalities: modalities,
+    });
+  }
+  return result;
+}
+
+/**
+ * Validate an `ExternalAgentDriver` v1 object at registration time.
+ * @param {any} driver
+ */
+function assertValidDriver(driver) {
+  if (!driver || typeof driver !== 'object') {
+    throw new TypeError('externalAgents.registerDriver: driver must be an object');
+  }
+  if (driver.contractVersion !== 1) {
+    throw new TypeError(
+      `externalAgents.registerDriver: unsupported contractVersion "${String(driver.contractVersion)}" (expected 1)`,
+    );
+  }
+  if (typeof driver.id !== 'string' || driver.id.trim().length === 0) {
+    throw new TypeError('externalAgents.registerDriver: driver.id must be a non-empty string');
+  }
+  if (
+    !driver.provider ||
+    typeof driver.provider.id !== 'string' ||
+    driver.provider.id.trim().length === 0 ||
+    typeof driver.provider.displayName !== 'string' ||
+    driver.provider.displayName.trim().length === 0
+  ) {
+    throw new TypeError(
+      'externalAgents.registerDriver: driver.provider must provide non-empty id and displayName',
+    );
+  }
+  if (typeof driver.startTurn !== 'function') {
+    throw new TypeError('externalAgents.registerDriver: driver.startTurn must be a function');
+  }
+}
+
+/**
+ * Per-driver virtual `LlmAdapter` registered into `ctx.llm`.
+ *
+ * Metadata methods (`providerInfo`, `listModels`, `resolveModel`) power DSH's native
+ * model picker, reasoning effort selector, and session controller. Direct `stream()`
+ * calls fail cleanly because turns on these routes execute via `executeExternalCliTurn`.
+ */
+export class DriverVirtualLlmAdapter extends LlmAdapter {
+  /** @param {() => any} getRecord */
+  constructor(getRecord) {
+    super();
+    this.getRecord = getRecord;
+  }
+
+  providerInfo(provider) {
+    const record = this.getRecord();
+    return {
+      id: provider,
+      name: record?.driver?.provider?.displayName || provider,
+    };
+  }
+
+  async listModels(provider) {
+    const record = this.getRecord();
+    if (!record) return [];
+    return record.listLlmModels(provider);
+  }
+
+  async resolveModel(provider, model) {
+    const record = this.getRecord();
+    if (!record) return { provider, id: model, name: model };
+    return record.resolveLlmModel(provider, model);
+  }
+
+  async *stream(options) {
+    throw new LlmError(
+      `Provider "${options.provider}" is an external coding agent route and must be executed by dsh-hybrid-agent-loop.`,
+      'UNSUPPORTED_OPTION',
+    );
+  }
+}
+
+class DriverRecord {
+  /**
+   * @param {any} driver
+   * @param {{ exposeUnavailable?: boolean; discoverOnStart?: boolean }} options
+   */
+  constructor(driver, options = {}) {
+    this.driver = driver;
+    this.options = options;
+    this.providerId = driver.provider.id;
+    this.defaultEfforts = normalizeEfforts(driver.defaultReasoningEfforts);
+    this.defaultContextWindow = normalizeContextWindow(driver.defaultContextWindow);
+    this.defaultModalities = normalizeModalities(driver.capabilities?.inputModalities);
+    this.models = normalizeDriverModels(driver.initialModels || [], driver);
+    this.stopDiscovery = null;
+    this.disposeLlm = null;
+    this.disposed = false;
+  }
+
+  isAvailable() {
+    if (typeof this.driver.isAvailable === 'function') {
+      try {
+        return Boolean(this.driver.isAvailable());
+      } catch {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  binaryPath() {
+    if (typeof this.driver.getBinaryPath === 'function') {
+      try {
+        return this.driver.getBinaryPath() ?? null;
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+
+  shouldExposeRoute() {
+    return Boolean(this.options.exposeUnavailable) || this.isAvailable();
+  }
+
+  updateModels(nextModels) {
+    this.models = normalizeDriverModels(nextModels, this.driver);
+  }
+
+  listLlmModels(provider) {
+    const available = this.isAvailable();
+    if (!available && !this.options.exposeUnavailable) return [];
+    const fallbackName = `${this.driver.provider.displayName} Default`;
+    const description =
+      typeof this.driver.describeModel === 'function'
+        ? this.driver.describeModel({ available })
+        : available
+          ? `External CLI (${this.driver.id})`
+          : `External CLI (${this.driver.id} — not installed)`;
+    if (this.models.length === 0) {
+      return [
+        {
+          provider,
+          id: 'default',
+          name: fallbackName,
+          description,
+          inputModalities: [...this.defaultModalities],
+        },
+      ];
+    }
+
+    return this.models.map((entry) => ({
+      provider,
+      id: entry.id,
+      name: entry.id === 'default' ? fallbackName : entry.name,
+      description: entry.description ?? description,
+      inputModalities: entry.inputModalities,
+    }));
+  }
+
+  resolveLlmModel(provider, modelId) {
+    const matched = this.models.find((entry) => entry.id === modelId);
+    const efforts = matched
+      ? matched.reasoningEfforts
+      : this.defaultEfforts;
+    const contextWindow = matched?.contextWindow ?? this.defaultContextWindow;
+    const inputModalities = matched?.inputModalities ?? [...this.defaultModalities];
+    const name =
+      modelId === 'default'
+        ? `${this.driver.provider.displayName} Default`
+        : matched?.name || modelId;
+
+    return {
+      provider,
+      id: modelId,
+      name,
+      inputModalities,
+      context: { contextWindow },
+      ...(efforts.length > 0
+        ? {
+            reasoning: {
+              efforts: efforts.map((effort) => ({
+                id: ReasoningEffortId(effort),
+                name: formatEffortLabel(effort),
+              })),
+              ...(matched?.defaultReasoningEffort
+                ? { defaultEffort: ReasoningEffortId(matched.defaultReasoningEffort) }
+                : {}),
+            },
+          }
+        : {}),
+    };
+  }
+
+  toPublicSummary() {
+    const ui = this.driver.ui && typeof this.driver.ui === 'object' ? this.driver.ui : {};
+    const capabilities = normalizeCapabilities(this.driver.capabilities);
+    return {
+      id: this.driver.id,
+      providerId: this.providerId,
+      displayName: this.driver.provider.displayName,
+      shortLabel: typeof ui.shortLabel === 'string' && ui.shortLabel ? ui.shortLabel : this.driver.provider.displayName,
+      iconKey: typeof ui.iconKey === 'string' && ui.iconKey ? ui.iconKey : undefined,
+      iconSvg: typeof ui.iconSvg === 'string' && ui.iconSvg ? ui.iconSvg : undefined,
+      order: typeof ui.order === 'number' ? ui.order : 100,
+      available: this.isAvailable(),
+      binaryPath: this.binaryPath(),
+      capabilities: {
+        resume: capabilities.resume,
+        steer: capabilities.steer,
+        mcpServers: capabilities.mcpServers,
+        reasoningEffort: capabilities.reasoningEffort,
+        permissions: [...capabilities.permissions],
+        inputModalities: [...capabilities.inputModalities],
+      },
+      models: this.models.map((m) => m.id),
+    };
+  }
+}
+
+export class ExternalAgentsService extends Service {
+  static name = 'externalAgents';
+  static inject = ['llm'];
+
+  constructor(ctx) {
+    super(ctx, 'externalAgents');
+    this.contractVersion = EXTERNAL_AGENTS_CONTRACT_VERSION;
+    this.supportedContractVersions = SUPPORTED_CONTRACT_VERSIONS;
+    /**
+     * Keep the host service's own Context explicitly separate from Cordis's
+     * caller-shadowed `this.ctx` inside proxied service methods!
+     * - `this.ctx` inside `registerDriver` / `registerTurnContributor` is the CALLER's ctx
+     *   (so `this.ctx.effect(...)` auto-cleans when the driver/contributor plugin unloads).
+     * - `this.hostCtx` is always the `ExternalAgentsService` owner ctx (for host-scoped
+     *   emissions and HTTP route registration).
+     */
+    this.hostCtx = ctx;
+    /** @type {Map<string, DriverRecord>} keyed by driver.id */
+    this.driversById = new Map();
+    /** @type {Map<string, DriverRecord>} keyed by driver.provider.id */
+    this.driversByProvider = new Map();
+    /** @type {Set<any>} */
+    this.contributors = new Set();
+  }
+
+  async [Service.init]() {
+    this.hostCtx.inject(['connection'], (connCtx) => {
+      connCtx.connection.fetch.register({
+        path: DRIVERS_LIST_PATH,
+        methods: ['GET'],
+        requestBody: 'buffered',
+        fetch: async () => {
+          return Response.json(
+            { drivers: this.listDrivers() },
+            { headers: { 'cache-control': 'no-store' } },
+          );
+        },
+      });
+    });
+  }
+
+  /**
+   * Register an external coding agent driver. Lifecycle is bound to the calling
+   * plugin's Cordis `ctx.effect`, so unloading or HMR-reloading the driver plugin
+   * automatically stops discovery, unregisters its `ctx.llm` route, and emits
+   * `llm/adapters-updated`.
+   *
+   * @param {any} driver - ExternalAgentDriver v1 object
+   * @param {{ exposeUnavailable?: boolean; discoverOnStart?: boolean }} [options]
+   * @returns {() => void} disposer function
+   */
+  registerDriver(driver, options = {}) {
+    assertValidDriver(driver);
+    const callerCtx = this.ctx;
+    const driverId = driver.id;
+    const providerId = driver.provider.id;
+
+    if (this.driversById.has(driverId)) {
+      throw new Error(`externalAgents: driver "${driverId}" is already registered`);
+    }
+    if (this.driversByProvider.has(providerId)) {
+      throw new Error(`externalAgents: provider route "${providerId}" is already registered`);
+    }
+
+    const record = new DriverRecord(driver, {
+      exposeUnavailable: Boolean(options.exposeUnavailable),
+      discoverOnStart: options.discoverOnStart !== false,
+    });
+
+    const hostCtx = this.hostCtx;
+    const adapter = new DriverVirtualLlmAdapter(() => (record.disposed ? null : record));
+
+    const dispose = callerCtx.effect(() => {
+      let registered = false;
+      const cleanupRecord = () => {
+        if (record.disposed) return;
+        record.disposed = true;
+        if (record.stopDiscovery) {
+          try { record.stopDiscovery(); } catch {}
+          record.stopDiscovery = null;
+        }
+        if (record.disposeLlm) {
+          try { record.disposeLlm(); } catch {}
+          record.disposeLlm = null;
+        }
+        if (this.driversById.get(driverId) === record) {
+          this.driversById.delete(driverId);
+        }
+        if (this.driversByProvider.get(providerId) === record) {
+          this.driversByProvider.delete(providerId);
+        }
+        if (registered) {
+          hostCtx.emit('external-agent/driver-changed', {
+            action: 'unregistered',
+            driverId,
+            providerId,
+          });
+        }
+      };
+
+      this.driversById.set(driverId, record);
+      this.driversByProvider.set(providerId, record);
+
+      try {
+        if (record.shouldExposeRoute()) {
+          record.disposeLlm = hostCtx.llm.registerAdapter([providerId], adapter);
+        }
+      } catch (error) {
+        cleanupRecord();
+        throw error;
+      }
+
+      registered = true;
+      hostCtx.emit('external-agent/driver-changed', {
+        action: 'registered',
+        driverId,
+        providerId,
+      });
+
+      if (!record.disposed && record.options.discoverOnStart && typeof driver.discoverModels === 'function') {
+        try {
+          const stop = driver.discoverModels({
+            onUpdate: (nextModels) => {
+              if (record.disposed) return;
+              record.updateModels(nextModels);
+              if (!record.disposeLlm && record.shouldExposeRoute()) {
+                try {
+                  record.disposeLlm = hostCtx.llm.registerAdapter([providerId], adapter);
+                } catch (error) {
+                  hostCtx.logger?.warn(`externalAgents: registerAdapter failed for "${driverId}":`, error);
+                }
+              } else if (record.disposeLlm) {
+                hostCtx.emit('llm/models-updated', providerId);
+              }
+              hostCtx.emit('external-agent/driver-changed', {
+                action: 'models-updated',
+                driverId,
+                providerId,
+              });
+            },
+          });
+          if (typeof stop === 'function') {
+            if (record.disposed) {
+              try { stop(); } catch {}
+            } else {
+              record.stopDiscovery = stop;
+            }
+          }
+        } catch (error) {
+          hostCtx.logger?.warn(`externalAgents: discoverModels failed for "${driverId}":`, error);
+        }
+      }
+
+      return cleanupRecord;
+    }, `externalAgents.registerDriver(${driverId})`);
+
+    return () => {
+      void dispose();
+    };
+  }
+
+  /**
+   * Register a TurnContributor that can inject MCP servers, env variables, or prompt
+   * prefixes before an external CLI turn executes, with guaranteed LIFO cleanup.
+   * Bound to the calling plugin's Cordis `ctx.effect`.
+   *
+   * @param {{ id?: string; prepare: (turnContext: any) => Promise<(() => void | Promise<void>) | void> | (() => void | Promise<void>) | void }} contributor
+   * @returns {() => void}
+   */
+  registerTurnContributor(contributor) {
+    if (!contributor || typeof contributor.prepare !== 'function') {
+      throw new TypeError('externalAgents.registerTurnContributor: contributor.prepare must be a function');
+    }
+    const callerCtx = this.ctx;
+    const label = contributor.id || 'anonymous';
+    const dispose = callerCtx.effect(() => {
+      this.contributors.add(contributor);
+      return () => {
+        this.contributors.delete(contributor);
+      };
+    }, `externalAgents.registerTurnContributor(${label})`);
+    return () => {
+      void dispose();
+    };
+  }
+
+  /**
+   * Run all registered TurnContributors in registration order, collecting MCP servers,
+   * extra env vars, and prompt prefixes. If any contributor throws, previously acquired
+   * cleanups are executed in reverse (LIFO) order before rethrowing.
+   *
+   * @param {{ sessionId: string; driver: any; permission: string; cwd: string; signal: AbortSignal }} info
+   */
+  async prepareTurnContributions(info) {
+    /** @type {Record<string, { command: string; args: string[]; env?: Record<string, string> }>} */
+    const mcpServers = {};
+    /** @type {Record<string, string>} */
+    const env = {};
+    /** @type {string[]} */
+    const promptPrefixes = [];
+    /** @type {Array<() => void | Promise<void>>} */
+    const cleanups = [];
+
+    const capabilities = normalizeCapabilities(info.driver?.capabilities);
+
+    const turnContext = Object.freeze({
+      sessionId: String(info.sessionId),
+      cwd: String(info.cwd),
+      permission: info.permission,
+      driverId: String(info.driver?.id || ''),
+      providerId: String(info.driver?.provider?.id || ''),
+      capabilities,
+      signal: info.signal,
+      addMcpServer(name, serverConfig) {
+        if (typeof name !== 'string' || !name) {
+          throw new TypeError('addMcpServer: name must be a non-empty string');
+        }
+        if (!serverConfig || typeof serverConfig.command !== 'string') {
+          throw new TypeError('addMcpServer: serverConfig.command must be a string');
+        }
+        mcpServers[name] = {
+          command: serverConfig.command,
+          args: Array.isArray(serverConfig.args) ? [...serverConfig.args] : [],
+          env: serverConfig.env && typeof serverConfig.env === 'object' ? { ...serverConfig.env } : {},
+        };
+      },
+      addEnv(key, value) {
+        if (typeof key !== 'string' || !key) return;
+        env[key] = String(value);
+      },
+      prependPrompt(text) {
+        if (typeof text === 'string' && text.trim().length > 0) {
+          promptPrefixes.push(text.trim());
+        }
+      },
+    });
+
+    const runCleanups = async () => {
+      for (let idx = cleanups.length - 1; idx >= 0; idx -= 1) {
+        try {
+          await cleanups[idx]();
+        } catch (cleanupError) {
+          this.hostCtx.logger?.warn('externalAgents: turn contributor cleanup failed:', cleanupError);
+        }
+      }
+    };
+
+    try {
+      for (const contributor of [...this.contributors]) {
+        const cleanup = await contributor.prepare(turnContext);
+        if (typeof cleanup === 'function') {
+          cleanups.push(cleanup);
+        }
+      }
+    } catch (error) {
+      await runCleanups();
+      throw error;
+    }
+
+    return {
+      mcpServers,
+      env,
+      promptPrefixes,
+      cleanup: runCleanups,
+    };
+  }
+
+  /** @returns {Array<ReturnType<DriverRecord['toPublicSummary']>>} */
+  listDrivers() {
+    return [...this.driversById.values()]
+      .map((record) => record.toPublicSummary())
+      .sort((a, b) => a.order - b.order || a.displayName.localeCompare(b.displayName));
+  }
+
+  /** @param {string} id */
+  getDriver(id) {
+    return this.driversById.get(id)?.driver;
+  }
+
+  /** @param {string | undefined} providerId */
+  getDriverByProvider(providerId) {
+    if (!providerId) return undefined;
+    return this.driversByProvider.get(providerId)?.driver;
+  }
+
+  /** @param {string | undefined} providerId */
+  isExternalProvider(providerId) {
+    return Boolean(providerId && this.driversByProvider.has(providerId));
+  }
+
+  /**
+   * Resolve model metadata for a registered external driver route.
+   * @param {string} providerId
+   * @param {string} modelId
+   */
+  resolveModel(providerId, modelId) {
+    const record = this.driversByProvider.get(providerId);
+    if (!record) return { provider: providerId, id: modelId, name: modelId };
+    return record.resolveLlmModel(providerId, modelId);
+  }
+}
+
+export default ExternalAgentsService;

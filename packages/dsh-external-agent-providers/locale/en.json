@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "External Agent CLI Providers",
-    "description": "Discovers local Codex, Claude Code, and Antigravity CLIs, probes their live models and reasoning efforts, and registers them into DSH's native model picker."
+    "title": "External Agent Engine Switcher UI",
+    "description": "Shared composer engine indicator and quick-switch menu that dynamically lists all active external coding agent drivers alongside DeepSeek Harness."
   }
 }

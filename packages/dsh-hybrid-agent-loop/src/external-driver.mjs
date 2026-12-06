@@ -1,8 +1,9 @@
 /**
- * ExternalCliDriver — drives one turn of an external CLI agent (`local-codex`,
- * `local-claude`, `local-antigravity`) while emitting a 100% DSH Session Format V4
- * compliant event timeline, live AssistantStreamFrames, native approvals,
- * durable CLI session bindings, and cross-provider handoff context.
+ * ExternalCliDriver — drives one turn of any registered `ExternalAgentDriver`
+ * (`local-codex`, `local-claude`, `local-antigravity`, or third-party drivers)
+ * while emitting a 100% DSH Session Format V4 compliant event timeline, live
+ * AssistantStreamFrames, native approvals, durable CLI session bindings,
+ * TurnContributor composition, and cross-provider handoff context.
  */
 
 import {
@@ -19,6 +20,7 @@ import {
   pluginRecordOf,
 } from '@deepseek-ai/dsh-session';
 import { AssistantStreamAttempt } from './assistant-stream.mjs';
+import { normalizeCapabilities } from './registry.mjs';
 
 /** Durable ignorable plugin record type for external CLI session bindings. */
 export const CLI_BINDING_RECORD_TYPE = 'plugin:dsh-external-agents/cli-binding';
@@ -26,10 +28,18 @@ export const CLI_BINDING_RECORD_TYPE = 'plugin:dsh-external-agents/cli-binding';
 /**
  * Read the latest CLI session binding recorded on a DSH Session.
  * @param {any} session
- * @returns {{ engine: string; provider: string; model: string; reasoning: string; permission: string; externalSessionId: string; syncedUpToSeq?: number; syncedUpToTurn?: number; recordSeq: number } | undefined}
+ * @returns {{ engine: string; provider: string; model: string; reasoning: string; permission: string; externalSessionId: string; dshSessionId?: string; syncedUpToSeq?: number; syncedUpToTurn?: number; recordSeq: number; inheritedFromFork: boolean } | undefined}
  */
 export function readCliBinding(session) {
   const events = session.snapshotEvents();
+  let endSeedSeq = -1;
+  for (let idx = events.length - 1; idx >= 0; idx -= 1) {
+    const event = events[idx];
+    if (event?.type === 'session/end-seed' && event.data?.inherited === true) {
+      endSeedSeq = typeof event.seq === 'number' ? event.seq : idx;
+      break;
+    }
+  }
   for (let idx = events.length - 1; idx >= 0; idx -= 1) {
     const event = events[idx];
     const record = pluginRecordOf(event);
@@ -41,9 +51,14 @@ export function readCliBinding(session) {
       typeof data.externalSessionId === 'string' &&
       typeof data.engine === 'string'
     ) {
+      const recordSeq = typeof event.seq === 'number' ? event.seq : idx;
+      const mismatchedSessionId =
+        typeof data.dshSessionId === 'string' && data.dshSessionId !== session.id;
+      const beforeForkBoundary = endSeedSeq >= 0 && recordSeq < endSeedSeq;
       return {
         ...data,
-        recordSeq: typeof event.seq === 'number' ? event.seq : idx,
+        recordSeq,
+        inheritedFromFork: mismatchedSessionId || beforeForkBoundary,
       };
     }
   }
@@ -262,29 +277,6 @@ function logExternalRequestEnvelope(session, selection, requestHeaderLogged, con
   return true;
 }
 
-/**
- * Run one complete external CLI turn inside an ALREADY OPEN `turn/start` boundary.
- *
- * Emits strictly valid V4 step / assistant-stream / assistant/message / tool/call / tool/result
- * / step/end sequences. Guarantees that every advertised `tool-call` is settled via `tool/result`
- * before `step/end` (using `ToolCallRecovery` on abort/error).
- *
- * @param {object} params
- * @param {any} params.ctx - loop Cordis context
- * @param {any} params.agent - live HybridLoopAgent
- * @param {any} params.session - DSH Session
- * @param {any} params.dispatch - agent event dispatcher
- * @param {number} params.turn - open turn number
- * @param {{ provider: string; model: string; reasoningEffort?: string }} params.selection
- * @param {readonly any[]} params.claimedMessages - claimed inbox UserMessages
- * @param {AbortSignal} params.signal - turn abort signal
- * @param {() => number} params.nextAttempt - attempt id generator
- * @param {() => number} params.nextRevision - stream revision generator
- * @param {(stepNumber: number) => void} params.onStepChange - updates agent phase.step
- * @param {boolean} params.requestHeaderLogged
- * @param {(send: ((text: string, imagePaths?: string[]) => Promise<void>) | null) => void} [params.onSteerReady]
- * @returns {Promise<{ turnEndReason: any; requestHeaderLogged: boolean }>}
- */
 export async function executeExternalCliTurn(params) {
   const {
     ctx,
@@ -301,24 +293,38 @@ export async function executeExternalCliTurn(params) {
     onSteerReady,
   } = params;
 
-  const cliService = ctx.get?.('codingCliProviders');
-  if (!cliService) {
-    throw new Error('codingCliProviders service is not mounted; cannot execute external CLI turn.');
+  const externalAgents = ctx.get?.('externalAgents');
+  if (!externalAgents) {
+    throw new Error('externalAgents service is not mounted; cannot execute external coding agent turn.');
   }
-  const engine = cliService.engineForProvider(selection.provider);
-  if (!engine) {
-    throw new Error(`Provider "${selection.provider}" is not a registered external CLI route.`);
+  const driver = externalAgents.getDriverByProvider(selection.provider);
+  if (!driver) {
+    throw new Error(
+      `External coding agent driver for provider "${selection.provider}" is not registered or enabled.`,
+    );
   }
+  const engine = driver.id;
 
   const { text: userPrompt, imagePaths } = extractPromptPayload(claimedMessages);
   const { permission, cwd } = resolveCliExecutionPolicy(ctx, session);
-  const resolvedModel = await cliService.resolveModelForEngine(engine, selection.model);
+  const capabilities = normalizeCapabilities(driver.capabilities);
+  const supportedPermissions = capabilities.permissions;
+  if (!supportedPermissions.includes(permission)) {
+    throw new Error(
+      `External coding agent "${driver.provider.displayName}" does not support permission mode "${permission}" (supported: ${supportedPermissions.join(', ')}).`,
+    );
+  }
+
+  const resolvedModel = externalAgents.resolveModel(selection.provider, selection.model);
   const existingBinding = readCliBinding(session);
 
   const modelArg = selection.model === 'default' ? undefined : selection.model;
   const reasoningArg = selection.reasoningEffort || '';
+  const supportsResume = capabilities.resume;
   const canResumeBinding =
+    supportsResume &&
     Boolean(existingBinding?.externalSessionId) &&
+    !existingBinding.inheritedFromFork &&
     existingBinding.engine === engine &&
     existingBinding.model === (modelArg || '') &&
     existingBinding.reasoning === reasoningArg &&
@@ -328,7 +334,15 @@ export async function executeExternalCliTurn(params) {
     ? resolveBindingWatermarkSeq(session, existingBinding)
     : undefined;
   const priorHandoff = !canResumeBinding
-    ? buildHandoffSummary(session)
+    ? buildHandoffSummary(
+        session,
+        existingBinding?.inheritedFromFork
+          ? {
+              header:
+                'Conversation history from this rewound/forked DSH session (starting a fresh external CLI thread from the fork point):',
+            }
+          : undefined,
+      )
     : typeof resumeWatermarkSeq === 'number'
       ? buildHandoffSummary(session, {
           afterSeq: resumeWatermarkSeq,
@@ -336,18 +350,29 @@ export async function executeExternalCliTurn(params) {
             'Incremental conversation update since your last turn in this DSH session (handled by another model / native DSH):',
         })
       : '';
-  const effectivePrompt = priorHandoff
-    ? `${priorHandoff}\n\nCurrent user request:\n${userPrompt}`
-    : userPrompt;
+  const contributions = await externalAgents.prepareTurnContributions({
+    sessionId: session.id,
+    driver,
+    permission,
+    cwd,
+    signal,
+  });
 
-  const bridgeService = ctx.get?.('codingOrchestratorBridge');
-  const bridgeHandle =
-    bridgeService && permission !== 'readOnly'
-      ? await bridgeService.openForAgent(agent, { cwd, signal })
-      : null;
+  const promptSections = [];
+  if (contributions.promptPrefixes.length > 0) {
+    promptSections.push(contributions.promptPrefixes.join('\n\n'));
+  }
+  if (priorHandoff) {
+    promptSections.push(priorHandoff);
+  }
+  const effectivePrompt =
+    promptSections.length > 0
+      ? `${promptSections.join('\n\n')}\n\nCurrent user request:\n${userPrompt}`
+      : userPrompt;
 
   let stepNumber = 1;
   let stepOpen = false;
+  let turnClosed = false;
   let requestHeaderLogged = params.requestHeaderLogged;
   /** @type {AssistantStreamAttempt | null} */
   let activeStream = null;
@@ -367,6 +392,7 @@ export async function executeExternalCliTurn(params) {
         reasoning: reasoningArg,
         permission,
         externalSessionId,
+        dshSessionId: session.id,
         syncedUpToTurn: turn,
         syncedUpToSeq: latestSessionSeq(session),
       });
@@ -608,12 +634,6 @@ export async function executeExternalCliTurn(params) {
   };
 
   try {
-    // Wait for any asynchronous pre-turn hooks (such as Git checkpointing) to capture the
-    // pre-turn workspace baseline before the external CLI begins mutating files.
-    const turnRollback = ctx.get?.('turnRollback');
-    if (turnRollback?.waitForSession) {
-      await turnRollback.waitForSession(session.id);
-    }
     openStep();
     // Reserve surface head node 0 as a protected `system/message` (empty when external CLI owns
     // the first turn) so later turns switching to a native DSH LLM can safely update system prompt
@@ -629,85 +649,136 @@ export async function executeExternalCliTurn(params) {
       session.append('user/message', userMessage, { surfaceOp: 'append' });
     }
 
-    await cliService.runTurn({
-      engine,
-      cwd,
-      text: effectivePrompt,
-      model: modelArg,
-      reasoning: reasoningArg || undefined,
-      permission,
-      session: canResumeBinding ? existingBinding.externalSessionId : undefined,
-      attachmentPaths: imagePaths,
-      bridge: bridgeHandle?.config,
-      signal,
-      bind: (externalSessionId) => {
-        if (!externalSessionId) return;
-        const changed = externalSessionId !== boundSessionId;
-        boundSessionId = externalSessionId;
-        if (changed) {
-          persistCliBinding(externalSessionId);
-        }
-      },
-      onSteer: (steerFn) => {
-        onSteerReady?.(steerFn);
-      },
-      output: (role, text, info) => {
-        if (!text) return;
-        if (role === 'reasoning') {
-          pushStreamText('reasoning', text);
-          return;
-        }
-        if (info?.id) {
-          const prev = textAccumulatorByItem.get(info.id) || '';
-          if (info.replace) {
-            if (text === prev) return;
-            const delta = text.startsWith(prev) ? text.slice(prev.length) : `\n${text}`;
-            textAccumulatorByItem.set(info.id, text);
-            pushStreamText('text', delta);
+    const sink = {
+      emit(event) {
+        if (turnClosed || !event || typeof event !== 'object') return;
+        switch (event.type) {
+          case 'session_bound': {
+            const externalSessionId = event.sessionId;
+            if (!externalSessionId) return;
+            const changed = externalSessionId !== boundSessionId;
+            boundSessionId = externalSessionId;
+            if (changed) persistCliBinding(externalSessionId);
             return;
           }
-          textAccumulatorByItem.set(info.id, prev + text);
-        }
-        pushStreamText('text', text);
-      },
-      activity: (event) => {
-        if (!event || !event.id) return;
-        if (event.activityStatus === 'running') {
-          recordToolStart(event);
-        } else if (
-          event.activityStatus === 'completed' ||
-          event.activityStatus === 'failed' ||
-          event.activityStatus === 'declined' ||
-          event.activityStatus === 'interrupted'
-        ) {
-          recordToolCompletion(event);
-        }
-      },
-      usage: (usage) => {
-        latestUsage = usage;
-        if (typeof usage.contextWindow === 'number') {
-          const prev = session.requestContext();
-          if (!prev || prev.contextWindow !== usage.contextWindow) {
-            session.append('request/context', {
-              provider: selection.provider,
-              model: selection.model,
-              contextWindow: usage.contextWindow,
-            });
+          case 'reasoning_delta': {
+            if (typeof event.text === 'string' && event.text) {
+              pushStreamText('reasoning', event.text);
+            }
+            return;
           }
+          case 'text_delta': {
+            if (typeof event.text !== 'string' || !event.text) return;
+            if (event.itemId) {
+              const prev = textAccumulatorByItem.get(event.itemId) || '';
+              if (event.replace) {
+                if (event.text === prev) return;
+                const delta = event.text.startsWith(prev)
+                  ? event.text.slice(prev.length)
+                  : `\n${event.text}`;
+                textAccumulatorByItem.set(event.itemId, event.text);
+                pushStreamText('text', delta);
+                return;
+              }
+              textAccumulatorByItem.set(event.itemId, prev + event.text);
+            }
+            pushStreamText('text', event.text);
+            return;
+          }
+          case 'activity': {
+            const activity = event.activity ?? event;
+            if (!activity || !activity.id) return;
+            if (activity.activityStatus === 'running') {
+              recordToolStart(activity);
+            } else if (
+              activity.activityStatus === 'completed' ||
+              activity.activityStatus === 'failed' ||
+              activity.activityStatus === 'declined' ||
+              activity.activityStatus === 'interrupted'
+            ) {
+              recordToolCompletion(activity);
+            }
+            return;
+          }
+          case 'usage': {
+            const usage = event.usage ?? event;
+            latestUsage = usage;
+            if (typeof usage.contextWindow === 'number') {
+              const prev = session.requestContext();
+              if (!prev || prev.contextWindow !== usage.contextWindow) {
+                session.append('request/context', {
+                  provider: selection.provider,
+                  model: selection.model,
+                  contextWindow: usage.contextWindow,
+                });
+              }
+            }
+            return;
+          }
+          case 'notice': {
+            if (typeof event.text === 'string' && event.text) {
+              pushStreamText('reasoning', event.text);
+            }
+            return;
+          }
+          default:
+            return;
         }
       },
-      approve: async (request) => {
+      async request(req) {
+        if (!req || typeof req !== 'object' || req.kind !== 'approval') {
+          return { supported: false };
+        }
+        if (turnClosed) {
+          return { kind: 'approval', allow: false, message: 'Turn is already closed' };
+        }
         const approvalService = ctx.get?.('approval');
-        if (!approvalService) return permission === 'full';
+        if (!approvalService) {
+          return { kind: 'approval', allow: permission === 'full' };
+        }
         const outcome = await approvalService.request({
           agent,
-          toolName: request.toolName,
-          reason: request.reason,
+          toolName: String(req.toolName || 'external_tool'),
+          reason: String(req.reason || `External agent requests approval for ${req.toolName || 'tool'}`),
           signal,
         });
-        return outcome === 'allowed-once';
+        const allow = outcome === 'allowed-once';
+        return {
+          kind: 'approval',
+          allow,
+          ...(allow && req.rawInput !== undefined ? { updatedInput: req.rawInput } : {}),
+          ...(allow ? {} : { message: outcome === 'cancelled' ? 'Approval cancelled' : 'User rejected approval' }),
+        };
       },
-    });
+    };
+
+    const turnHandle = driver.startTurn(
+      {
+        cwd,
+        model: modelArg,
+        reasoningEffort: reasoningArg || undefined,
+        permission,
+        prompt: effectivePrompt,
+        attachments: imagePaths,
+        externalSessionId: canResumeBinding ? existingBinding.externalSessionId : undefined,
+        mcpServers: contributions.mcpServers,
+        env: contributions.env,
+        signal,
+      },
+      sink,
+    );
+
+    if (turnHandle && typeof turnHandle.steer === 'function') {
+      onSteerReady?.(async (steerText, steerImagePaths) => {
+        const accepted = await turnHandle.steer(steerText, steerImagePaths);
+        if (accepted === false) {
+          throw new Error('Driver declined live steer');
+        }
+      });
+    }
+
+    await (turnHandle?.done ?? turnHandle);
+    turnClosed = true;
 
     for (const [activityId, entry] of activeTools.entries()) {
       if (!entry.completed) {
@@ -738,6 +809,7 @@ export async function executeExternalCliTurn(params) {
       requestHeaderLogged,
     };
   } catch (error) {
+    turnClosed = true;
     if (activeStream) {
       try {
         commitAssistantStep({ interrupted: signal.aborted });
@@ -753,9 +825,8 @@ export async function executeExternalCliTurn(params) {
     }
     throw error;
   } finally {
+    turnClosed = true;
     onSteerReady?.(null);
-    if (bridgeHandle) {
-      try { bridgeHandle.close(); } catch {}
-    }
+    await contributions.cleanup();
   }
 }

@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "External Coding Agents",
-    "description": "Enables locally installed Codex, Claude Code, and Antigravity CLIs as first-class DSH coding agents with native approvals, incremental handoff, subagent delegation, and per-turn Git rollback."
+    "description": "Enables locally installed Codex, Claude Code, and Antigravity CLIs as first-class DSH coding agents with native approvals, incremental handoff, and subagent delegation."
   }
 }

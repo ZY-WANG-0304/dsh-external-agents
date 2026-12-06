@@ -2,7 +2,7 @@
   "name": "dsh-external-subagent-bridge",
   "version": "0.1.0-alpha.1",
   "type": "module",
-  "description": "Exposes DSH native ctx.subagents to external CLI coding agents (Codex/Claude/Antigravity) over an authenticated local MCP bridge",
+  "description": "Exposes DSH native ctx.subagents to registered ExternalAgentDriver plugins supporting MCP servers over an authenticated local MCP bridge",
   "license": "MIT",
   "author": "ZY-WANG-0304 <ziyang01.wang@xg.auto>",
   "repository": {
