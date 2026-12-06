@@ -236,7 +236,7 @@ test('spawnJsonLineProcess handles pre-aborted signal, ordered async onMessage, 
   closedProc.stop();
 });
 
-test('dsh-external-agent-providers package.json enforces tight public exports allowlist and packs subpath locales', () => {
+test('packages enforce tight public exports allowlists and pack subpath locales', () => {
   const pkg = JSON.parse(
     readFileSync(new URL('../packages/dsh-external-agent-providers/package.json', import.meta.url), 'utf8'),
   );
@@ -258,4 +258,9 @@ test('dsh-external-agent-providers package.json enforces tight public exports al
   assert.equal(pkg.exports['./protocol'], undefined);
   assert.equal(pkg.exports['./drivers/codex'], undefined);
   assert.ok(pkg.files.includes('locale'));
+
+  const hybridPkg = JSON.parse(
+    readFileSync(new URL('../packages/dsh-hybrid-agent-loop/package.json', import.meta.url), 'utf8'),
+  );
+  assert.deepEqual(Object.keys(hybridPkg.exports).sort(), ['.', './locale/*.json', './package.json']);
 });

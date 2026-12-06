@@ -2,7 +2,7 @@
   "name": "dsh-hybrid-agent-loop",
   "version": "0.1.0-alpha.1",
   "type": "module",
-  "description": "Hybrid DSH AgentLoop: native ReAct turns for LLM routes + V4-compliant ExternalCliDriver for local Codex, Claude Code, and Antigravity CLIs",
+  "description": "Hybrid DSH AgentLoop and ctx.externalAgents registry: native ReAct turns for LLM routes + Session V4 compliant execution for any registered ExternalAgentDriver",
   "license": "MIT",
   "author": "ZY-WANG-0304 <ziyang01.wang@xg.auto>",
   "repository": {
@@ -24,9 +24,6 @@
   "main": "./src/index.mjs",
   "exports": {
     ".": "./src/index.mjs",
-    "./registry": "./src/registry.mjs",
-    "./external-driver": "./src/external-driver.mjs",
-    "./inbox": "./src/inbox.mjs",
     "./locale/*.json": "./locale/*.json",
     "./package.json": "./package.json"
   },

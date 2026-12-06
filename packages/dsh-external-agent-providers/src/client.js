@@ -488,8 +488,8 @@ window.__ModuleLoader__.load({
       );
 
       const anchorEl =
-        Tooltip && !open
-          ? h(Tooltip, { label: tooltipLabel, side: 'top', portal: true }, buttonEl)
+        Tooltip
+          ? h(Tooltip, { label: tooltipLabel, side: 'top', portal: true, disabled: open }, buttonEl)
           : buttonEl;
 
       if (!canSwitch) {
