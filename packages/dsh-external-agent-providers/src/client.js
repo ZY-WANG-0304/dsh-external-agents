@@ -29,7 +29,12 @@ window.__ModuleLoader__.load({
 
     const STYLE_TAG_ID = 'dsh-external-agent-providers/EngineIndicator.css';
     const LOCALE_NS = 'dsh-external-agent-providers';
-    const EXTERNAL_PROVIDER_IDS = ['local-codex', 'local-claude', 'local-antigravity'];
+    const DRIVERS_API_PATH = '/api/dsh-external-agents/drivers';
+    const FALLBACK_EXTERNAL_DRIVERS = [
+      { id: 'codex', providerId: 'local-codex', shortLabel: 'Codex', iconKey: 'codex', order: 10 },
+      { id: 'claude', providerId: 'local-claude', shortLabel: 'Claude', iconKey: 'claude', order: 20 },
+      { id: 'antigravity', providerId: 'local-antigravity', shortLabel: 'Antigravity', iconKey: 'antigravity', order: 30 },
+    ];
 
     const DICTIONARIES = {
       zh: {
@@ -101,11 +106,103 @@ window.__ModuleLoader__.load({
       style.textContent = CSS_TEXT;
     }
 
-    function engineKeyForProvider(providerId) {
-      if (providerId === 'local-codex') return 'codex';
-      if (providerId === 'local-claude') return 'claude';
-      if (providerId === 'local-antigravity') return 'antigravity';
-      return 'native';
+    /**
+     * Build a tiny shared store that fetches registered external drivers from
+     * `/api/dsh-external-agents/drivers` and refreshes automatically on
+     * `llm/adapters-updated` (or connection reset). Falls back gracefully to
+     * built-in driver descriptors if the endpoint is unavailable.
+     */
+    function resolveDriversApiUrl() {
+      const relPath = DRIVERS_API_PATH.replace(/^\/+/, '');
+      if (typeof document !== 'undefined' && typeof document.baseURI === 'string' && document.baseURI) {
+        try {
+          return new URL(relPath, document.baseURI).href;
+        } catch {}
+      }
+      return DRIVERS_API_PATH;
+    }
+
+    function createDriversStore() {
+      let snapshot = FALLBACK_EXTERNAL_DRIVERS;
+      let inFlight = null;
+      const listeners = new Set();
+
+      const notify = () => {
+        for (const listener of listeners) {
+          try { listener(); } catch {}
+        }
+      };
+
+      const refresh = () => {
+        if (typeof window === 'undefined' || typeof window.fetch !== 'function') {
+          return Promise.resolve(snapshot);
+        }
+        if (inFlight) return inFlight;
+        inFlight = window
+          .fetch(resolveDriversApiUrl(), { method: 'GET', credentials: 'same-origin' })
+          .then((res) => (res && res.ok ? res.json() : null))
+          .then((payload) => {
+            if (payload && Array.isArray(payload.drivers)) {
+              snapshot = payload.drivers;
+              notify();
+            }
+            return snapshot;
+          })
+          .catch(() => snapshot)
+          .finally(() => {
+            inFlight = null;
+          });
+        return inFlight;
+      };
+
+      return {
+        getSnapshot: () => snapshot,
+        subscribe: (cb) => {
+          listeners.add(cb);
+          return () => listeners.delete(cb);
+        },
+        refresh,
+      };
+    }
+
+    function GenericTerminalIcon() {
+      return h(
+        'svg',
+        {
+          viewBox: '0 0 16 16',
+          fill: 'none',
+          stroke: 'var(--dsw-alias-label-primary, currentColor)',
+          strokeWidth: '1.5',
+          strokeLinecap: 'round',
+          strokeLinejoin: 'round',
+          width: 16,
+          height: 16,
+          'aria-hidden': 'true',
+        },
+        h('rect', { x: 2, y: 2.5, width: 12, height: 11, rx: 2 }),
+        h('path', { d: 'M5 6.5 7.2 8.5 5 10.5' }),
+        h('path', { d: 'M8.5 10.5h2.5' }),
+      );
+    }
+
+    function CustomSvgIcon({ svg }) {
+      const trimmed = typeof svg === 'string' ? svg.trim() : '';
+      if (!trimmed.startsWith('<svg') || !trimmed.endsWith('</svg>')) {
+        return h(GenericTerminalIcon);
+      }
+      const withXmlns = /\bxmlns=/.test(trimmed)
+        ? trimmed
+        : trimmed.replace('<svg', '<svg xmlns="http://www.w3.org/2000/svg"');
+      const src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(withXmlns)}`;
+      return h('img', {
+        src,
+        alt: '',
+        width: 16,
+        height: 16,
+        draggable: false,
+        'aria-hidden': 'true',
+        style: { display: 'block', width: 16, height: 16, objectFit: 'contain' },
+      });
     }
 
     function DeepSeekIcon() {
@@ -192,11 +289,14 @@ window.__ModuleLoader__.load({
       );
     }
 
-    function EngineGlyph({ engineKey, uid }) {
-      if (engineKey === 'codex') return h(CodexIcon);
-      if (engineKey === 'claude') return h(ClaudeIcon);
-      if (engineKey === 'antigravity') return h(AntigravityIcon, { uid });
-      return h(DeepSeekIcon);
+    function EngineGlyph({ engineKey, driver, uid }) {
+      if (engineKey === 'native') return h(DeepSeekIcon);
+      const iconKey = driver?.iconKey || engineKey;
+      if (iconKey === 'codex') return h(CodexIcon);
+      if (iconKey === 'claude') return h(ClaudeIcon);
+      if (iconKey === 'antigravity') return h(AntigravityIcon, { uid });
+      if (driver?.iconSvg) return h(CustomSvgIcon, { svg: driver.iconSvg });
+      return h(GenericTerminalIcon);
     }
 
     function FallbackChevronIcon() {
@@ -216,7 +316,7 @@ window.__ModuleLoader__.load({
     }
 
     function EngineIndicator(props) {
-      const { available, directory, load, select } = props;
+      const { available, directory, driversStore, load, select } = props;
       const translate =
         typeof props.t === 'function'
           ? props.t
@@ -233,6 +333,11 @@ window.__ModuleLoader__.load({
         () => (directory ? directory.getSnapshot() : { current: null, groups: [], status: 'idle' }),
       );
 
+      const registeredDrivers = React.useSyncExternalStore(
+        (cb) => (driversStore ? driversStore.subscribe(cb) : () => {}),
+        () => (driversStore ? driversStore.getSnapshot() : FALLBACK_EXTERNAL_DRIVERS),
+      );
+
       const [open, setOpen] = React.useState(false);
       const uidRef = React.useRef(null);
       if (uidRef.current === null) {
@@ -245,28 +350,48 @@ window.__ModuleLoader__.load({
         ensureStyles();
       }, []);
 
+      const driverByProvider = React.useMemo(() => {
+        const map = new Map();
+        for (const item of registeredDrivers) {
+          if (item && typeof item.providerId === 'string') {
+            map.set(item.providerId, item);
+          }
+        }
+        return map;
+      }, [registeredDrivers]);
+
       const currentProvider = state?.current?.provider || null;
-      const currentEngine = currentProvider ? engineKeyForProvider(currentProvider) : null;
+      const currentDriver = currentProvider ? driverByProvider.get(currentProvider) || null : null;
+      const currentEngine = currentProvider ? (currentDriver ? currentDriver.id : 'native') : null;
 
       React.useEffect(() => {
         if (state?.current?.provider && state?.current?.model) {
-          const key = engineKeyForProvider(state.current.provider);
+          const drv = driverByProvider.get(state.current.provider);
+          const key = drv ? drv.id : 'native';
           lastSelectionByEngineRef.current[key] = state.current;
         }
-      }, [state?.current?.provider, state?.current?.model, state?.current?.reasoningEffort]);
+      }, [state?.current?.provider, state?.current?.model, state?.current?.reasoningEffort, driverByProvider]);
 
       if (!available || !directory || !currentEngine) return null;
 
       const groups = Array.isArray(state.groups) ? state.groups : [];
       const busy = state.status === 'selecting';
 
+      const labelForDriver = (drv) => {
+        const i18nKey = `engine.${drv.id}`;
+        if (Object.prototype.hasOwnProperty.call(DICTIONARIES.en, i18nKey)) {
+          return translate(i18nKey);
+        }
+        return drv.shortLabel || drv.displayName || drv.id;
+      };
+
       const engineLabel =
         currentEngine === 'native'
           ? translate('engine.native')
-          : translate(`engine.${currentEngine}`);
+          : labelForDriver(currentDriver);
 
       const nativeGroups = groups.filter(
-        (group) => !EXTERNAL_PROVIDER_IDS.includes(group.id) && Array.isArray(group.models) && group.models.length > 0,
+        (group) => !driverByProvider.has(group.id) && Array.isArray(group.models) && group.models.length > 0,
       );
 
       const buildChoices = () => {
@@ -294,22 +419,25 @@ window.__ModuleLoader__.load({
             items.push({
               key: 'native',
               name: translate('engine.native'),
+              driver: null,
               selection: targetSelection,
             });
           }
         }
-        for (const providerId of EXTERNAL_PROVIDER_IDS) {
-          const group = groups.find((g) => g.id === providerId && Array.isArray(g.models) && g.models.length > 0);
+        for (const drv of registeredDrivers) {
+          const group = groups.find(
+            (g) => g.id === drv.providerId && Array.isArray(g.models) && g.models.length > 0,
+          );
           if (!group) continue;
-          const key = engineKeyForProvider(providerId);
+          const key = drv.id;
           const remembered = lastSelectionByEngineRef.current[key];
           const model =
             (remembered && group.models.find((m) => m.id === remembered.model)) || group.models[0];
           if (!model) continue;
-          const label = translate(`engine.${key}`);
           items.push({
             key,
-            name: label,
+            name: labelForDriver(drv),
+            driver: drv,
             selection: {
               provider: group.id,
               model: model.id,
@@ -355,13 +483,14 @@ window.__ModuleLoader__.load({
           onClick: () => {
             if (!canSwitch || busy) return;
             if (!open && typeof load === 'function') load();
+            if (!open && driversStore) driversStore.refresh();
             setOpen(!open);
           },
         },
         h(
           'span',
           { className: 'dsh-ext-engine-icon', 'aria-hidden': 'true' },
-          h(EngineGlyph, { engineKey: currentEngine, uid: `${uidRef.current}_trigger` }),
+          h(EngineGlyph, { engineKey: currentEngine, driver: currentDriver, uid: `${uidRef.current}_trigger` }),
         ),
         canSwitch
           ? h(
@@ -394,7 +523,7 @@ window.__ModuleLoader__.load({
           icon: h(
             'span',
             { className: 'dsh-ext-engine-icon', 'aria-hidden': 'true' },
-            h(EngineGlyph, { engineKey: item.key, uid: `${uidRef.current}_m_${item.key}` }),
+            h(EngineGlyph, { engineKey: item.key, driver: item.driver, uid: `${uidRef.current}_m_${item.key}` }),
           ),
         });
       }
@@ -416,8 +545,31 @@ window.__ModuleLoader__.load({
     }
 
     return {
-      inject: ['slots', 'locale', 'sessions', 'modelDirectories'],
+        inject: ['slots', 'locale', 'sessions', 'modelDirectories'],
       apply(ctx) {
+        const driversStore = createDriversStore();
+        driversStore.refresh();
+        if (typeof ctx.inject === 'function') {
+          ctx.inject(['remote'], (remoteCtx) => {
+            if (typeof remoteCtx.remote?.$on !== 'function') return;
+            remoteCtx.effect(() => {
+              const offAdapters = remoteCtx.remote.$on('llm/adapters-updated', () => {
+                driversStore.refresh();
+              });
+              const offModels = remoteCtx.remote.$on('llm/models-updated', () => {
+                driversStore.refresh();
+              });
+              return () => {
+                try { offAdapters?.(); } catch {}
+                try { offModels?.(); } catch {}
+              };
+            }, 'dsh-external-agent-providers: remote driver refresh');
+          });
+        }
+        ctx.effect(() => {
+          if (typeof ctx.on !== 'function') return;
+          return ctx.on('connection/reset', () => { driversStore.refresh(); });
+        }, 'dsh-external-agent-providers: connection reset driver refresh');
         ctx.effect(
           () => ctx.locale.register(LOCALE_NS, DICTIONARIES),
           'dsh-external-agent-providers: engine indicator dictionaries',
@@ -437,6 +589,7 @@ window.__ModuleLoader__.load({
                 return {
                   available,
                   directory: directory.store,
+                  driversStore,
                   load: () => {
                     if (available) directory.load().catch(() => {});
                   },

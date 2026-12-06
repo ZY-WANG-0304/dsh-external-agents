@@ -21,9 +21,15 @@ import {
 import { SessionPersistenceNotFoundError } from '@deepseek-ai/dsh-session-persistence';
 import { HybridLoopAgent } from './hybrid-agent.mjs';
 import { inboxProjectionDefinition } from './inbox.mjs';
+import { ExternalAgentsService } from './registry.mjs';
 
 export { HybridLoopAgent } from './hybrid-agent.mjs';
 export { inboxProjectionDefinition, HybridLoopInbox } from './inbox.mjs';
+export {
+  DRIVERS_LIST_PATH,
+  DriverVirtualLlmAdapter,
+  ExternalAgentsService,
+} from './registry.mjs';
 export {
   CLI_BINDING_RECORD_TYPE,
   buildHandoffSummary,
@@ -212,6 +218,10 @@ export class HybridAgentLoop extends Service {
     const ctx = this.runtime.ctx;
     const ownership = this.ownership;
     ctx.effect(() => () => ownership.dispose(), 'hybridAgentLoop.transactions()');
+    if (!ctx.get('externalAgents')) {
+      const registryFiber = ctx.plugin(ExternalAgentsService);
+      await registryFiber.await();
+    }
     this.modelProjectionHandle = await ctx.sessionProjections.register(
       modelSelectionProjectionDefinition,
     );

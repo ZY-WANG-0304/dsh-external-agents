@@ -24,6 +24,7 @@
   "main": "./src/index.mjs",
   "exports": {
     ".": "./src/index.mjs",
+    "./registry": "./src/registry.mjs",
     "./external-driver": "./src/external-driver.mjs",
     "./inbox": "./src/inbox.mjs",
     "./locale/*.json": "./locale/*.json",

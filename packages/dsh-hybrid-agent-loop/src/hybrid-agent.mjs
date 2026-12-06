@@ -21,7 +21,7 @@ import { renderContextSections, renderPrompt } from '@deepseek-ai/dsh-system-pro
 import { ToolActivationError, ToolBatchExecutionError } from '@deepseek-ai/dsh-tools';
 import { deepFreeze } from '@deepseek-ai/dsh-util-values';
 import { AssistantStreamAttempt } from './assistant-stream.mjs';
-import { executeExternalCliTurn, extractPromptPayload } from './external-driver.mjs';
+import { executeExternalCliTurn, extractPromptPayload, readCliBinding } from './external-driver.mjs';
 import { HybridLoopInbox } from './inbox.mjs';
 import { RuntimeContextProjection, SystemPromptProjection } from './runtime-context.mjs';
 
@@ -108,11 +108,23 @@ export class HybridLoopAgent {
       const { text, imagePaths } = extractPromptPayload([message]);
       if (text || imagePaths.length > 0) {
         const handler = this.liveSteerHandler;
-        this.session.append('user/message', message, { surfaceOp: 'append' });
-        void handler(text, imagePaths).catch(() => {
-          // Fallback: if live steer RPC fails, queue in inbox for next step/turn
-          this.inbox.splice('next-turn', Infinity, 0, [message]);
-        });
+        void Promise.resolve()
+          .then(() => handler(text, imagePaths))
+          .then(
+            () => {
+              if (!this.lifetimeSignal.aborted) {
+                this.session.append('user/message', message, { surfaceOp: 'append' });
+              }
+            },
+            () => {
+              // Fallback: if live steer RPC fails or is declined, queue in inbox for next turn
+              if (this.lifetimeSignal.aborted) return;
+              const wakingAfterAbort =
+                this.phase.kind !== 'idle' && this.phase.abort.signal.aborted;
+              this.inbox.splice('next-turn', Infinity, 0, [message]);
+              this.wakeDriver(wakingAfterAbort);
+            },
+          );
         return;
       }
     }
@@ -225,8 +237,8 @@ export class HybridLoopAgent {
   }
 
   isExternalSelection(selection) {
-    const cliService = this.loopCtx.get?.('codingCliProviders');
-    return Boolean(cliService?.isExternalProvider(selection?.provider));
+    const externalAgents = this.loopCtx.get?.('externalAgents');
+    return Boolean(externalAgents?.isExternalProvider(selection?.provider));
   }
 
   async turn() {
@@ -299,6 +311,18 @@ export class HybridLoopAgent {
         this.requestSurfaceGeneration = this.session.surface.contentGeneration;
         turnEnds = result.turnEndReason;
       } else {
+        const providerId = selection?.provider;
+        const hasNativeAdapter = this.loopCtx.llm
+          ?.listProviders?.()
+          .some((item) => item.id === providerId);
+        if (!hasNativeAdapter) {
+          const binding = readCliBinding(this.session);
+          if (binding?.provider === providerId) {
+            throw new Error(
+              `External coding agent driver for "${providerId}" is not installed or enabled. Switch models or re-enable the driver plugin.`,
+            );
+          }
+        }
         turnEnds = await this.runNativeReactTurn(phase, turn, signal);
       }
     } catch (error) {

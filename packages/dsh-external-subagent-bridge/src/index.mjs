@@ -2,6 +2,9 @@
  * Cordis service plugin `dsh-external-subagent-bridge`:
  * Opens an ephemeral, secret-authenticated local socket server per external CLI turn
  * so Codex / Claude / Antigravity can invoke DSH's native `ctx.subagents` via MCP.
+ *
+ * Registers itself as a `TurnContributor` on `ctx.externalAgents` whenever mounted,
+ * keeping the core loop completely decoupled from the subagent bridge.
  */
 
 import { Service } from '@deepseek-ai/cordis';
@@ -9,6 +12,7 @@ import z from '@deepseek-ai/schemastery';
 import { openLocalMcpBridge } from './bridge.mjs';
 
 export { openLocalMcpBridge } from './bridge.mjs';
+export const ORCHESTRATOR_MCP_SERVER_NAME = 'dsh_orchestrator';
 
 export class CodingOrchestratorBridgeService extends Service {
   static inject = [];
@@ -21,6 +25,7 @@ export class CodingOrchestratorBridgeService extends Service {
 
   constructor(ctx, config) {
     super(ctx, 'codingOrchestratorBridge');
+    this.hostCtx = ctx;
     this.config = config;
     /** @type {Map<string, { sessionId: string; title: string; status: string; resultPromise: Promise<any>; result?: any; error?: string }>} */
     this.trackedRuns = new Map();
@@ -35,6 +40,26 @@ export class CodingOrchestratorBridgeService extends Service {
       }
       this.openClosers.clear();
     }, 'codingOrchestratorBridge.cleanup');
+
+    this.ctx.inject(['externalAgents'], (extCtx) => {
+      extCtx.externalAgents.registerTurnContributor({
+        id: 'dsh-external-subagent-bridge',
+        prepare: async (turnContext) => {
+          if (!this.config.enabled) return undefined;
+          if (turnContext.permission === 'readOnly') return undefined;
+          if (turnContext.capabilities?.mcpServers === false) return undefined;
+          const handle = await this.openForAgent(turnContext.agent, {
+            cwd: turnContext.cwd,
+            signal: turnContext.signal,
+          });
+          if (!handle) return undefined;
+          turnContext.addMcpServer(ORCHESTRATOR_MCP_SERVER_NAME, handle.config);
+          return () => {
+            handle.close();
+          };
+        },
+      });
+    });
   }
 
   /**
@@ -45,7 +70,7 @@ export class CodingOrchestratorBridgeService extends Service {
    */
   async openForAgent(parentAgent, options = {}) {
     if (!this.config.enabled) return null;
-    const subagents = this.ctx.get?.('subagents');
+    const subagents = this.hostCtx.get?.('subagents');
     if (!subagents) return null;
 
     const bridge = await openLocalMcpBridge((name, args) =>

@@ -99,7 +99,7 @@ async function bootTestHarness(workspaceDir, sessionsDir) {
     }),
     ctx.plugin(CodingOrchestratorBridgeService, { enabled: true }),
     ctx.plugin(HybridAgentLoop, { agents: [] }),
-    ctx.plugin(TurnRollbackService, { enabled: true, pinGitRefs: false }),
+    ctx.plugin(TurnRollbackService, { enabled: true }),
   ];
 
   for (const fiber of fibers) {
@@ -171,6 +171,8 @@ test('DSH full Cordis runtime: external CLI turn, approval, V4 JSONL reload, pro
         assert.equal(approved, true);
         if (run.engine === 'codex' && !run.session) {
           writeFileSync(join(workspaceDir, 'app.txt'), 'modified-by-codex\n');
+        } else if (run.engine === 'claude') {
+          writeFileSync(join(workspaceDir, 'app.txt'), 'modified-by-claude\n');
         }
         run.activity?.({
           id: 'cmd-1',
@@ -270,12 +272,14 @@ test('DSH full Cordis runtime: external CLI turn, approval, V4 JSONL reload, pro
       assert.match(cliCalls[4].text, /<conversation-handoff>/);
       assert.match(cliCalls[4].text, /Done via codex/);
 
-      // Test Turn Rollback of Turn 1 back to `initial\n`
+      // Test restoring workspace back to end of Turn 1 (`modified-by-codex\n`) from Turn 6 (`modified-by-claude\n`)
       const checkpoints = await ctx.turnRollback.listCheckpoints(sessionId);
       assert.equal(checkpoints[0].turn, 1);
       assert.equal(checkpoints[0].canRollback, true);
+      assert.equal(checkpoints[5].turn, 6);
+      assert.equal(checkpoints[5].canRollback, false);
       await ctx.turnRollback.rollbackTurn(sessionId, 1);
-      assert.equal(readFileSync(join(workspaceDir, 'app.txt'), 'utf8'), 'initial\n');
+      assert.equal(readFileSync(join(workspaceDir, 'app.txt'), 'utf8'), 'modified-by-codex\n');
 
       // Dispose live agent and RESUME from JSONL persistence — proves 100% V4 compliance
       await handle.dispose();
@@ -318,18 +322,19 @@ test('External CLI turn dispatches agent/pre-step waterfall: honors reject and s
       });
 
       let runnerCalls = 0;
-      let sawBeforeCheckpointInRunner = false;
+      let sawTurn1AfterCheckpointInRunner = false;
       ctx.codingCliProviders.setTurnRunner(async (run) => {
         runnerCalls += 1;
-        // Verify TurnRollbackService's before-turn checkpoint is ALREADY recorded
-        // purely via `agent/pre-step` without any direct coupling in external-driver.mjs
+        // Verify TurnRollbackService already flushed Turn 1's `after` checkpoint
+        // before Turn 2's CLI runner starts, purely via `agent/pre-step` without
+        // any direct coupling in external-driver.mjs.
         const checkpoints = ctx.sessions.get(sessionId).snapshotEvents().some(
           (ev) =>
             ev.type === 'plugin:dsh-turn-rollback/checkpoint' &&
-            ev.data?.phase === 'before' &&
-            ev.data?.turn === 2,
+            ev.data?.phase === 'after' &&
+            ev.data?.turn === 1,
         );
-        sawBeforeCheckpointInRunner = checkpoints;
+        sawTurn1AfterCheckpointInRunner = checkpoints;
         writeFileSync(join(workspaceDir, 'doc.txt'), 'v1-external\n');
         run.bind('codex-prestep-1');
         run.output('assistant', 'Edited doc.txt to v1-external.');
@@ -354,14 +359,18 @@ test('External CLI turn dispatches agent/pre-step waterfall: honors reject and s
       agent.followup(userTextMessage('Allowed turn'));
       await agent.whenIdle();
       assert.equal(runnerCalls, 1);
-      assert.equal(sawBeforeCheckpointInRunner, true);
+      assert.equal(sawTurn1AfterCheckpointInRunner, true);
       assert.equal(readFileSync(join(workspaceDir, 'doc.txt'), 'utf8'), 'v1-external\n');
       assert.equal(seenPreSteps.length, 2);
       assert.deepEqual(seenPreSteps[0], { turn: 1, step: 1, provider: 'local-codex' });
       assert.deepEqual(seenPreSteps[1], { turn: 2, step: 1, provider: 'local-codex' });
 
-      // Rollback Turn 2 proves `v0\n` was captured cleanly before the CLI touched doc.txt
-      await ctx.turnRollback.rollbackTurn(sessionId, 2);
+      // Turn 1 (blocked, no file edit) recorded `before = v0\n` & `after = v0\n`; Turn 2 recorded `after = v1-external\n`.
+      // Restoring to after Turn 1 proves pre-step/checkpoint synchronization preserved `v0\n` cleanly.
+      const checkpoints = await ctx.turnRollback.listCheckpoints(sessionId);
+      assert.equal(checkpoints[0].canRollback, true);
+      assert.equal(checkpoints[1].canRollback, false);
+      await ctx.turnRollback.rollbackTurn(sessionId, 1);
       assert.equal(readFileSync(join(workspaceDir, 'doc.txt'), 'utf8'), 'v0\n');
 
       await handle.dispose();
@@ -414,12 +423,12 @@ test('Forked/rewound session never reuses parent externalSessionId and starts a 
       assert.equal(cliCalls[0].session, undefined);
       assert.equal(cliCalls[1].session, 'codex-thread-1');
 
-      // Read Turn 2's rewind boundary (= Turn 1 turn/end seq)
+      // Read Turn 1's restore boundary (`turn[1].after` seq, falling back to `turn/end` seq)
       const checkpoints = await ctx.turnRollback.listCheckpoints(parentId);
       assert.equal(checkpoints.length, 2);
-      assert.equal(checkpoints[0].canRewindConversation, false);
-      assert.equal(checkpoints[1].canRewindConversation, true);
-      const rewindAtSeq = checkpoints[1].rewindAtSeq;
+      assert.equal(checkpoints[0].canRewindConversation, true);
+      assert.equal(checkpoints[1].canRewindConversation, false);
+      const rewindAtSeq = checkpoints[0].rewindAtSeq;
       assert.equal(typeof rewindAtSeq, 'number');
 
       // Fork session to before Turn 2 (exactly as DSH SessionCommandController.fork does)
@@ -518,6 +527,295 @@ test('DSH V4 persistence safety: cancelling mid-tool-call recovers pending tool 
       assert.equal(toolResults.length, 1);
       assert.equal(toolResults[0].data.message.isError, true);
       await resumed.dispose();
+    } finally {
+      await ctx.fiber.dispose();
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+test('Third-party zero-@deepseek-ai driver plugin + TurnContributor LIFO cleanup + Cordis unload isolation', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-external-agents-3p-'));
+  const workspaceDir = join(root, 'workspace');
+  const sessionsDir = join(root, 'sessions');
+  try {
+    mkdirSync(workspaceDir, { recursive: true });
+    const { ctx } = await bootTestHarness(workspaceDir, sessionsDir);
+    try {
+      const contributorOrder = [];
+      const turnInputs = [];
+      let discoveryStopped = false;
+
+      // 1. Third-party driver plugin with ZERO @deepseek-ai/* imports (only `inject = ['externalAgents']`)
+      const ThirdPartyOpencodePlugin = {
+        name: 'third-party-opencode-driver',
+        inject: ['externalAgents'],
+        apply(pluginCtx) {
+          pluginCtx.externalAgents.registerDriver(
+            {
+              contractVersion: 1,
+              id: 'opencode',
+              provider: { id: 'local-opencode', displayName: 'OpenCode CLI' },
+              ui: {
+                shortLabel: 'OpenCode',
+                iconSvg: '<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="6" fill="currentColor"/></svg>',
+                order: 40,
+              },
+              capabilities: {
+                resume: true,
+                steer: true,
+                mcpServers: true,
+                reasoningEffort: true,
+                permissions: ['default', 'full'],
+                inputModalities: ['text'],
+              },
+              initialModels: [
+                { id: 'opencode-pro', name: 'OpenCode Pro', reasoningEfforts: ['medium', 'high'], contextWindow: 128000 },
+              ],
+              discoverModels({ onUpdate }) {
+                onUpdate([
+                  { id: 'opencode-pro', name: 'OpenCode Pro', reasoningEfforts: ['medium', 'high'], contextWindow: 128000 },
+                  { id: 'opencode-fast', name: 'OpenCode Fast', reasoningEfforts: ['low'], contextWindow: 64000 },
+                ]);
+                return () => {
+                  discoveryStopped = true;
+                };
+              },
+              startTurn(input, sink) {
+                turnInputs.push(input);
+                const done = (async () => {
+                  sink.emit({ type: 'session_bound', sessionId: 'opencode-sess-1' });
+                  sink.emit({ type: 'text_delta', text: `OpenCode ran with env=${input.env.CUSTOM_FLAG}` });
+                  sink.emit({ type: 'usage', usage: { inputTokens: 15, outputTokens: 5, contextWindow: 128000 } });
+                })();
+                return { done };
+              },
+            },
+            { exposeUnavailable: true, discoverOnStart: true },
+          );
+        },
+      };
+
+      // 2. Third-party TurnContributor plugin
+      const ExtraContributorPlugin = {
+        name: 'extra-contributor',
+        inject: ['externalAgents'],
+        apply(pluginCtx) {
+          pluginCtx.externalAgents.registerTurnContributor({
+            id: 'extra-1',
+            prepare(turnContext) {
+              contributorOrder.push('prepare:extra-1');
+              turnContext.addEnv('CUSTOM_FLAG', 'ok-42');
+              turnContext.prependPrompt('[Injected Policy: Be concise]');
+              turnContext.addMcpServer('custom_mcp', { command: 'node', args: ['server.mjs'], env: { K: 'V' } });
+              return () => {
+                contributorOrder.push('cleanup:extra-1');
+              };
+            },
+          });
+        },
+      };
+
+      const driverFiber = ctx.plugin(ThirdPartyOpencodePlugin);
+      const contributorFiber = ctx.plugin(ExtraContributorPlugin);
+      await Promise.all([driverFiber.await(), contributorFiber.await()]);
+
+      // Verify dynamic LLM registration, models, reasoning, and driver metadata
+      assert.ok(ctx.llm.listProviders().some((p) => p.id === 'local-opencode'));
+      const models = await ctx.llm.listModels('local-opencode');
+      assert.deepEqual(models.map((m) => m.id), ['opencode-pro', 'opencode-fast']);
+      const resolved = await ctx.llm.resolveModelInfo('local-opencode', 'opencode-pro');
+      assert.equal(resolved.context?.contextWindow, 128000);
+      const driverMeta = ctx.externalAgents.listDrivers().find((d) => d.id === 'opencode');
+      assert.equal(driverMeta?.shortLabel, 'OpenCode');
+      assert.match(driverMeta?.iconSvg || '', /^<svg/);
+
+      const sessionId = SessionId('external-agents-3p-session');
+      const handle = await ctx.agents.create({
+        sessionId,
+        meta: { cwd: workspaceDir },
+        agentOptions: { provider: 'local-opencode', model: 'opencode-pro', reasoningEffort: 'high' },
+      });
+      handle.agent.followup(userTextMessage('Hello third-party driver'));
+      await handle.agent.whenIdle();
+
+      assert.equal(turnInputs.length, 1);
+      assert.equal(turnInputs[0].env.CUSTOM_FLAG, 'ok-42');
+      assert.ok(turnInputs[0].mcpServers.custom_mcp);
+      assert.match(turnInputs[0].prompt, /\[Injected Policy: Be concise\]/);
+      assert.match(turnInputs[0].prompt, /Hello third-party driver$/);
+      assert.deepEqual(contributorOrder, ['prepare:extra-1', 'cleanup:extra-1']);
+
+      // Verify unsupported permission mode (`readOnly` not in opencode capabilities.permissions) is rejected cleanly
+      setSandboxMode(handle.agent.session, 'read-only');
+      let permissionError = null;
+      ctx.on('agent/error', ({ error }) => {
+        permissionError = error;
+      });
+      handle.agent.followup(userTextMessage('Try in read-only'));
+      await handle.agent.whenIdle();
+      assert.match(String(permissionError?.message || ''), /does not support permission mode "readOnly"/);
+
+      // Verify contributor partial-failure LIFO rollback: if 2nd contributor throws, 1st cleanup STILL runs!
+      setSandboxMode(handle.agent.session, 'workspace-write');
+      contributorOrder.length = 0;
+      const failingDisposer = ctx.externalAgents.registerTurnContributor({
+        id: 'failing-2',
+        prepare() {
+          contributorOrder.push('prepare:failing-2');
+          throw new Error('contributor boom');
+        },
+      });
+      let contributorError = null;
+      const stopErr = ctx.on('agent/error', ({ error }) => {
+        contributorError = error;
+      });
+      handle.agent.followup(userTextMessage('Trigger contributor failure'));
+      await handle.agent.whenIdle();
+      stopErr();
+      failingDisposer();
+      assert.match(String(contributorError?.message || ''), /contributor boom/);
+      assert.deepEqual(contributorOrder, ['prepare:extra-1', 'prepare:failing-2', 'cleanup:extra-1']);
+
+      // Unloading the third-party driver plugin must automatically stop discovery & remove its LLM route
+      // without tearing down built-in drivers or core services!
+      await driverFiber.dispose();
+      assert.equal(discoveryStopped, true);
+      assert.equal(ctx.externalAgents.isExternalProvider('local-opencode'), false);
+      assert.equal(ctx.llm.listProviders().some((p) => p.id === 'local-opencode'), false);
+      assert.ok(ctx.llm.listProviders().some((p) => p.id === 'local-codex'));
+
+      // Sending on a session still pointing at the unloaded driver yields a clear diagnostic
+      let unloadedError = null;
+      ctx.on('agent/error', ({ error }) => {
+        unloadedError = error;
+      });
+      handle.agent.followup(userTextMessage('Send after driver unloaded'));
+      await handle.agent.whenIdle();
+      assert.match(String(unloadedError?.message || ''), /not installed or enabled/);
+
+      await contributorFiber.dispose();
+      await handle.dispose();
+    } finally {
+      await ctx.fiber.dispose();
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('registerDriver rolls back on LLM conflict, sanitizes model metadata, and steer decline falls back without duplicate user/message', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-external-agents-steer-'));
+  const workspaceDir = join(root, 'workspace');
+  const sessionsDir = join(root, 'sessions');
+  try {
+    mkdirSync(workspaceDir, { recursive: true });
+    const { ctx } = await bootTestHarness(workspaceDir, sessionsDir);
+    try {
+      // 1. Duplicate LLM provider conflict rolls back driversById / driversByProvider cleanly
+      assert.throws(() => {
+        ctx.externalAgents.registerDriver(
+          {
+            contractVersion: 1,
+            id: 'conflict-driver',
+            provider: { id: 'mock-native', displayName: 'Conflicting Provider' },
+            capabilities: { permissions: ['default'] },
+            isAvailable: () => true,
+            initialModels: [{ id: 'm1', name: 'M1' }],
+            startTurn: () => ({ done: Promise.resolve() }),
+          },
+          { discoverOnStart: false },
+        );
+      });
+      assert.equal(ctx.externalAgents.getDriver('conflict-driver'), undefined);
+      assert.equal(ctx.externalAgents.isExternalProvider('mock-native'), false);
+
+      // 2. Duplicate reasoningEfforts & float contextWindow are normalized so DSH resolveModelInfo succeeds
+      let steerDeclinedCount = 0;
+      const promptsSeen = [];
+      let releaseFirstTurn;
+      const firstTurnStarted = Promise.withResolvers();
+      const disposeDriver = ctx.externalAgents.registerDriver(
+        {
+          contractVersion: 1,
+          id: 'steer-test',
+          provider: { id: 'local-steer-test', displayName: 'Steer Test CLI' },
+          capabilities: {
+            resume: true,
+            steer: true,
+            mcpServers: false,
+            reasoningEffort: true,
+            permissions: ['default', 'full'],
+          },
+          defaultContextWindow: 64000.9,
+          initialModels: [
+            {
+              id: 'st-1',
+              name: 'ST 1',
+              reasoningEfforts: ['high', 'high', 'medium'],
+              defaultReasoningEffort: 'high',
+              contextWindow: 128000.7,
+            },
+          ],
+          isAvailable: () => true,
+          startTurn(input, sink) {
+            promptsSeen.push(input.prompt);
+            if (promptsSeen.length === 1) {
+              const gate = Promise.withResolvers();
+              releaseFirstTurn = gate.resolve;
+              firstTurnStarted.resolve();
+              return {
+                done: (async () => {
+                  await gate.promise;
+                  sink.emit({ type: 'session_bound', sessionId: 'steer-ext-1' });
+                  sink.emit({ type: 'text_delta', text: 'First turn done.' });
+                })(),
+                steer: async () => {
+                  steerDeclinedCount += 1;
+                  return false;
+                },
+              };
+            }
+            sink.emit({ type: 'text_delta', text: 'Fallback second turn done.' });
+            return { done: Promise.resolve() };
+          },
+        },
+        { discoverOnStart: false },
+      );
+
+      const resolved = await ctx.llm.resolveModelInfo('local-steer-test', 'st-1');
+      assert.equal(resolved.context?.contextWindow, 128000);
+      assert.deepEqual(
+        resolved.reasoning?.efforts.map((e) => e.id),
+        ['high', 'medium'],
+      );
+
+      // 3. Steer declined during active turn must NOT duplicate user/message in V4 session log
+      const sessionId = SessionId('external-agents-steer-fallback');
+      const handle = await ctx.agents.create({
+        sessionId,
+        meta: { cwd: workspaceDir },
+        agentOptions: { provider: 'local-steer-test', model: 'st-1' },
+      });
+
+      handle.agent.followup(userTextMessage('Turn 1 prompt'));
+      await firstTurnStarted.promise;
+      handle.agent.steer(userTextMessage('Steer fallback message'));
+      await new Promise((r) => setTimeout(r, 30));
+      releaseFirstTurn();
+      await handle.agent.whenIdle();
+
+      assert.equal(steerDeclinedCount, 1);
+      assert.equal(promptsSeen.length, 2);
+      assert.match(promptsSeen[1], /Steer fallback message/);
+      const userMessages = handle.agent.session
+        .snapshotEvents()
+        .filter((e) => e.type === 'user/message')
+        .map((e) => e.data?.content?.[0]?.text);
+      assert.deepEqual(userMessages, ['Turn 1 prompt', 'Steer fallback message']);
+
+      disposeDriver();
+      await handle.dispose();
     } finally {
       await ctx.fiber.dispose();
     }
