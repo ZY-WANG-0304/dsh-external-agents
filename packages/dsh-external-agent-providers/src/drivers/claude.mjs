@@ -19,6 +19,23 @@ import {
 
 const DEFAULT_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 
+const HOST_MCP_TOOL_PREFIX = 'mcp__dsh_host__';
+const CLAUDE_READONLY_TOOLS = new Set([
+  'Read',
+  'Grep',
+  'Glob',
+  'LS',
+  'WebFetch',
+  'WebSearch',
+  'TodoRead',
+  'Task',
+  'Agent',
+]);
+
+function isDshHostMcpTool(toolName) {
+  return typeof toolName === 'string' && toolName.startsWith(HOST_MCP_TOOL_PREFIX);
+}
+
 const INITIAL_CLAUDE_MODELS = [
   { id: 'sonnet', name: 'Claude Sonnet', reasoningEfforts: ['low', 'medium', 'high'] },
   { id: 'opus', name: 'Claude Opus', reasoningEfforts: ['low', 'medium', 'high', 'max'] },
@@ -119,6 +136,7 @@ export function createClaudeDriver(options = {}) {
       steer: false,
       mcpServers: true,
       reasoningEffort: true,
+      systemPromptAppend: true,
       permissions: ['readOnly', 'default', 'full'],
       inputModalities: ['text'],
     },
@@ -149,8 +167,11 @@ export function createClaudeDriver(options = {}) {
       }
 
       let mcpConfigFile = null;
+      const isPlanMode = Boolean(input.planMode);
+      const isReadOnly = input.permission === 'readOnly';
       const hasMcpServers =
-        input.permission !== 'readOnly' &&
+        !isReadOnly &&
+        !isPlanMode &&
         input.mcpServers &&
         typeof input.mcpServers === 'object' &&
         Object.keys(input.mcpServers).length > 0;
@@ -179,12 +200,12 @@ export function createClaudeDriver(options = {}) {
         '--output-format',
         'stream-json',
         '--permission-mode',
-        input.permission === 'full'
-          ? 'bypassPermissions'
-          : input.permission === 'readOnly'
-            ? 'plan'
+        isReadOnly || isPlanMode
+          ? 'plan'
+          : input.permission === 'full'
+            ? 'bypassPermissions'
             : 'default',
-        ...(input.permission === 'readOnly'
+        ...(isReadOnly
           ? [
               '--tools',
               'Read,Grep,Glob',
@@ -192,6 +213,11 @@ export function createClaudeDriver(options = {}) {
               '--mcp-config',
               '{"mcpServers":{}}',
             ]
+          : isPlanMode
+            ? ['--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}']
+          : []),
+        ...(typeof input.systemPromptAppend === 'string' && input.systemPromptAppend.trim()
+          ? ['--append-system-prompt', input.systemPromptAppend.trim()]
           : []),
         ...(input.reasoningEffort ? ['--effort', input.reasoningEffort] : []),
         ...(mcpConfigFile ? ['--mcp-config', mcpConfigFile] : []),
@@ -223,16 +249,29 @@ export function createClaudeDriver(options = {}) {
               const request = msg.request;
               const toolName = String(request?.tool_name || 'claude_tool');
               const detail = `${toolName}\n${JSON.stringify(request?.input ?? {})}`;
-              const decision =
-                request?.subtype === 'can_use_tool'
-                  ? await sink.request({
-                      kind: 'approval',
-                      toolName,
-                      reason: `Claude Code requests permission to run ${toolName}`,
-                      detail,
-                      rawInput: request?.input,
-                    })
-                  : { allow: false, message: 'Unsupported control request' };
+              let decision;
+              if (request?.subtype !== 'can_use_tool') {
+                decision = { allow: false, message: 'Unsupported control request' };
+              } else if ((isPlanMode || isReadOnly) && !CLAUDE_READONLY_TOOLS.has(toolName)) {
+                decision = {
+                  allow: false,
+                  message: isPlanMode
+                    ? 'Plan mode is active: mutating tools are disabled until Plan mode is turned off.'
+                    : 'Read-only permission mode: mutating tools are disabled.',
+                };
+              } else if (!isReadOnly && !isPlanMode && isDshHostMcpTool(toolName)) {
+                // Outer MCP shell approval is auto-allowed so DSH's inner `ctx.tools` approval card
+                // remains the single source of truth (avoids duplicate approval prompts).
+                decision = { allow: true, updatedInput: request?.input };
+              } else {
+                decision = await sink.request({
+                  kind: 'approval',
+                  toolName,
+                  reason: `Claude Code requests permission to run ${toolName}`,
+                  detail,
+                  rawInput: request?.input,
+                });
+              }
               helpers.writeLine({
                 type: 'control_response',
                 response: {

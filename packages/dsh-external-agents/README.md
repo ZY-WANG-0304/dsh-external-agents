@@ -9,7 +9,7 @@ Entry bundle for DeepSeek Harness (DSH) enabling locally installed **Codex (`cod
 - `dsh-external-agent-providers/codex` — Independent Codex CLI driver plugin
 - `dsh-external-agent-providers/claude` — Independent Claude Code CLI driver plugin
 - `dsh-external-agent-providers/antigravity` — Independent Antigravity CLI driver plugin
-- `dsh-external-subagent-bridge` — Decoupled subagent MCP bridge contributor
+- `dsh-external-host-bridge` — Dynamic DSH host tool MCP bridge (`dsh_host`) & `<dsh-host-environment>` contributor
 
 For per-turn Shadow Git checkpoints and conversation/code rewind, install the standalone `dsh-turn-rollback` plugin separately — both plugins interoperate purely through standard DSH lifecycle hooks (`agent/pre-step` and session events).
 

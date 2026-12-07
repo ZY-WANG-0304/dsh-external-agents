@@ -18,7 +18,7 @@ function resolvePackages(rollbackDir = '') {
   const packages = [
     ['dsh-external-agent-providers', join(repoRoot, 'packages', 'dsh-external-agent-providers')],
     ['dsh-hybrid-agent-loop', join(repoRoot, 'packages', 'dsh-hybrid-agent-loop')],
-    ['dsh-external-subagent-bridge', join(repoRoot, 'packages', 'dsh-external-subagent-bridge')],
+    ['dsh-external-host-bridge', join(repoRoot, 'packages', 'dsh-external-host-bridge')],
     ['dsh-external-agents', join(repoRoot, 'packages', 'dsh-external-agents')],
   ];
   if (rollbackDir && existsSync(join(rollbackDir, 'package.json'))) {
@@ -47,6 +47,11 @@ export function linkSuiteIntoProfile(
   const packages = resolvePackages(rollbackDir);
   mkdirSync(absProfile, { recursive: true });
   const nodeModules = join(absProfile, 'node_modules');
+  // Clean up legacy `dsh-external-subagent-bridge` symlink if migrating from an older profile.
+  const legacyLink = join(nodeModules, 'dsh-external-subagent-bridge');
+  try {
+    if (lstatSync(legacyLink).isSymbolicLink()) unlinkSync(legacyLink);
+  } catch {}
   for (const [pkgName, pkgPath] of packages) {
     linkDir(pkgPath, join(nodeModules, pkgName));
   }
@@ -55,6 +60,7 @@ export function linkSuiteIntoProfile(
     ? JSON.parse(readFileSync(pkgJsonPath, 'utf8'))
     : { name: 'dsh-profile-custom', private: true, dependencies: {}, dsh: { profile: { bundles: [] } } };
   manifest.dependencies ||= {};
+  delete manifest.dependencies['dsh-external-subagent-bridge'];
   for (const [pkgName, pkgPath] of packages) {
     manifest.dependencies[pkgName] = `link:${pkgPath}`;
   }

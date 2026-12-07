@@ -34,8 +34,10 @@
         discoverOnStart: true
         exposeUnavailable: false
 
-    - id: external-subagent-bridge
-      name: 'dsh-external-subagent-bridge'
+    - id: external-host-bridge
+      name: 'dsh-external-host-bridge'
       config:
         enabled: true
-        defaultSubagentProvider: spawn
+        bridgeWebTools: false
+        bridgeMcpTools: true
+        bridgeSubagentTools: true

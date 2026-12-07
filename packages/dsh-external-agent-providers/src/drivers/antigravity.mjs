@@ -9,6 +9,31 @@ import { acpActivity } from '../activity.mjs';
 import { findBinaryExecutable, searchPaths, spawnJsonLineProcess } from '../runtime-kit.mjs';
 
 const DEFAULT_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
+const HOST_MCP_SERVER_NAME = 'dsh_host';
+const ACP_PLAN_DIRECTIVE =
+  '<plan-mode>\nPlan mode is active. Inspect the workspace and produce a clear implementation plan without modifying files or running mutating commands. Wait for the user to disable Plan mode before making changes.\n</plan-mode>';
+
+const ACP_READONLY_KINDS = new Set(['read', 'search', 'think', 'fetch']);
+
+function isDshHostAcpRequest(toolCall) {
+  if (!toolCall || typeof toolCall !== 'object') return false;
+  const title = String(toolCall.title || '');
+  const toolName = String(toolCall.toolName || toolCall.name || '');
+  const serverName = String(toolCall.serverName || toolCall.rawInput?.serverName || '');
+  if (serverName === HOST_MCP_SERVER_NAME) return true;
+  if (toolName.startsWith(`mcp__${HOST_MCP_SERVER_NAME}__`)) return true;
+  if (title.startsWith(`mcp__${HOST_MCP_SERVER_NAME}__`)) {
+    return true;
+  }
+  return false;
+}
+
+function isAcpMutatingToolCall(toolCall) {
+  if (!toolCall || typeof toolCall !== 'object') return true;
+  const kind = typeof toolCall.kind === 'string' ? toolCall.kind.toLowerCase() : '';
+  if (kind && ACP_READONLY_KINDS.has(kind)) return false;
+  return true;
+}
 
 /**
  * Probe `agy models` for available models and effort suffixes.
@@ -81,6 +106,7 @@ export function createAntigravityDriver(options = {}) {
       steer: false,
       mcpServers: true,
       reasoningEffort: true,
+      systemPromptAppend: false,
       permissions: ['default', 'full'],
       inputModalities: ['text'],
     },
@@ -114,6 +140,8 @@ export function createAntigravityDriver(options = {}) {
       }
 
       let loadingHistory = false;
+      const isPlanMode = Boolean(input.planMode);
+      const isReadOnly = input.permission === 'readOnly';
 
       const proc = spawnJsonLineProcess({
         binary,
@@ -130,7 +158,12 @@ export function createAntigravityDriver(options = {}) {
               const toolName = String(params.toolCall?.title || 'antigravity_tool');
               let allow = false;
               if (allowOnce) {
-                if (input.permission === 'full') {
+                if (isPlanMode && isAcpMutatingToolCall(params.toolCall)) {
+                  allow = false;
+                } else if (!isReadOnly && !isPlanMode && isDshHostAcpRequest(params.toolCall)) {
+                  // Avoid double approval: inner DSH `ctx.tools` handles native approvals.
+                  allow = true;
+                } else if (input.permission === 'full') {
                   allow = true;
                 } else {
                   const decision = await sink.request({
@@ -182,7 +215,7 @@ export function createAntigravityDriver(options = {}) {
           clientInfo: { name: 'dsh-external-agents', version: '0.1.0' },
         });
         const mcpServers = [];
-        if (input.mcpServers && typeof input.mcpServers === 'object') {
+        if (!isReadOnly && !isPlanMode && input.mcpServers && typeof input.mcpServers === 'object') {
           for (const [name, server] of Object.entries(input.mcpServers)) {
             mcpServers.push({
               name,
@@ -210,6 +243,26 @@ export function createAntigravityDriver(options = {}) {
           sessionId = metadata.sessionId;
         }
         sink.emit({ type: 'session_bound', sessionId });
+        let usedNativePlanMode = false;
+        const availableModes = Array.isArray(metadata?.modes?.availableModes)
+          ? metadata.modes.availableModes.map((entry) => entry?.id).filter(Boolean)
+          : [];
+        if (isPlanMode && availableModes.includes('plan')) {
+          try {
+            await proc.rpc('session/set_mode', { sessionId, modeId: 'plan' });
+            usedNativePlanMode = true;
+          } catch {
+            usedNativePlanMode = false;
+          }
+        } else if (
+          !isPlanMode &&
+          metadata?.modes?.currentModeId === 'plan' &&
+          availableModes.includes('default')
+        ) {
+          try {
+            await proc.rpc('session/set_mode', { sessionId, modeId: 'default' });
+          } catch {}
+        }
         if (input.model || input.reasoningEffort) {
           const availableIds = Array.isArray(metadata?.models?.availableModels)
             ? metadata.models.availableModels.map((entry) => entry.modelId)
@@ -228,9 +281,13 @@ export function createAntigravityDriver(options = {}) {
             await proc.rpc('session/set_model', { sessionId, modelId: targetModelId });
           }
         }
+        const promptText =
+          isPlanMode && !usedNativePlanMode
+            ? `${ACP_PLAN_DIRECTIVE}\n\n${input.prompt}`
+            : input.prompt;
         const result = await proc.rpc('session/prompt', {
           sessionId,
-          prompt: [{ type: 'text', text: input.prompt }],
+          prompt: [{ type: 'text', text: promptText }],
         });
         if (result?.stopReason === 'cancelled') {
           throw new DOMException('Antigravity cancelled turn', 'AbortError');

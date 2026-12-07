@@ -28,7 +28,7 @@ export const CLI_BINDING_RECORD_TYPE = 'plugin:dsh-external-agents/cli-binding';
 /**
  * Read the latest CLI session binding recorded on a DSH Session.
  * @param {any} session
- * @returns {{ engine: string; provider: string; model: string; reasoning: string; permission: string; externalSessionId: string; dshSessionId?: string; syncedUpToSeq?: number; syncedUpToTurn?: number; recordSeq: number; inheritedFromFork: boolean } | undefined}
+ * @returns {{ engine: string; provider: string; model: string; reasoning: string; permission: string; planMode?: boolean; externalSessionId: string; dshSessionId?: string; syncedUpToSeq?: number; syncedUpToTurn?: number; recordSeq: number; inheritedFromFork: boolean } | undefined}
  */
 export function readCliBinding(session) {
   const events = session.snapshotEvents();
@@ -87,6 +87,52 @@ export function resolveCliExecutionPolicy(ctx, session) {
     return { permission: 'full', cwd };
   }
   return { permission: 'default', cwd };
+}
+
+/**
+ * Resolve whether DSH Plan Mode is currently active on `session`, checking both
+ * preset-isolated `planMode` service instances and root `ctx.planMode`.
+ * @param {any} ctx
+ * @param {any} agent
+ * @param {any} session
+ */
+export function resolvePlanModeActive(ctx, agent, session) {
+  const presets = ctx.get?.('agentPresets');
+  const planModeService =
+    presets?.serviceFor?.(agent, 'planMode') ??
+    agent?.ctx?.get?.('planMode') ??
+    ctx.get?.('planMode');
+  if (!planModeService) {
+    return false;
+  }
+  try {
+    if (typeof planModeService.selectedActive === 'function') {
+      return Boolean(planModeService.selectedActive(session));
+    }
+    if (typeof planModeService.loggedActive === 'function') {
+      return Boolean(planModeService.loggedActive(session));
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Resolve the active DSH Agent Preset ID for `agent`/`session` (e.g. `'standard'`,
+ * `'minimal'`, `'cordis'`, or a custom preset id).
+ * @param {any} ctx
+ * @param {any} agent
+ * @param {any} session
+ */
+export function resolveAgentPresetId(ctx, agent, session) {
+  const presets = ctx.get?.('agentPresets');
+  const id =
+    presets?.composedPreset?.(agent?.ctx) ??
+    presets?.presetForSession?.(session) ??
+    session?.header?.agentPreset ??
+    null;
+  return typeof id === 'string' && id.length > 0 ? id : null;
 }
 
 /**
@@ -307,6 +353,8 @@ export async function executeExternalCliTurn(params) {
 
   const { text: userPrompt, imagePaths } = extractPromptPayload(claimedMessages);
   const { permission, cwd } = resolveCliExecutionPolicy(ctx, session);
+  const planMode = resolvePlanModeActive(ctx, agent, session);
+  const agentPresetId = resolveAgentPresetId(ctx, agent, session);
   const capabilities = normalizeCapabilities(driver.capabilities);
   const supportedPermissions = capabilities.permissions;
   if (!supportedPermissions.includes(permission)) {
@@ -328,7 +376,8 @@ export async function executeExternalCliTurn(params) {
     existingBinding.engine === engine &&
     existingBinding.model === (modelArg || '') &&
     existingBinding.reasoning === reasoningArg &&
-    existingBinding.permission === permission;
+    existingBinding.permission === permission &&
+    Boolean(existingBinding.planMode) === planMode;
 
   const resumeWatermarkSeq = canResumeBinding
     ? resolveBindingWatermarkSeq(session, existingBinding)
@@ -356,9 +405,16 @@ export async function executeExternalCliTurn(params) {
     permission,
     cwd,
     signal,
+    isResuming: canResumeBinding,
+    agentPresetId,
+    planMode,
   });
 
+  const combinedSystemPromptAppend = contributions.systemPromptAppends.join('\n\n');
   const promptSections = [];
+  if (combinedSystemPromptAppend && !capabilities.systemPromptAppend) {
+    promptSections.push(combinedSystemPromptAppend);
+  }
   if (contributions.promptPrefixes.length > 0) {
     promptSections.push(contributions.promptPrefixes.join('\n\n'));
   }
@@ -391,6 +447,7 @@ export async function executeExternalCliTurn(params) {
         model: modelArg || '',
         reasoning: reasoningArg,
         permission,
+        planMode,
         externalSessionId,
         dshSessionId: session.id,
         syncedUpToTurn: turn,
@@ -758,6 +815,10 @@ export async function executeExternalCliTurn(params) {
         model: modelArg,
         reasoningEffort: reasoningArg || undefined,
         permission,
+        planMode,
+        ...(capabilities.systemPromptAppend && combinedSystemPromptAppend
+          ? { systemPromptAppend: combinedSystemPromptAppend }
+          : {}),
         prompt: effectivePrompt,
         attachments: imagePaths,
         externalSessionId: canResumeBinding ? existingBinding.externalSessionId : undefined,

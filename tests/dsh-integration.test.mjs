@@ -7,7 +7,7 @@
  *   - `dsh-external-agent-providers`
  *   - `dsh-hybrid-agent-loop`
  *   - `dsh-turn-rollback`
- *   - `dsh-external-subagent-bridge`
+ *   - `dsh-external-host-bridge`
  *
  * Verifies:
  *   1. Native `ctx.llm.listModels()` and `resolveModel()` expose external CLI providers & efforts.
@@ -21,10 +21,11 @@
  */
 
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createInterface } from 'node:readline';
 import test from 'node:test';
 import { Context } from '@deepseek-ai/cordis';
 import AgentRegistry from '@deepseek-ai/dsh-agent';
@@ -41,7 +42,7 @@ import * as AntigravityDriverPlugin from '../packages/dsh-external-agent-provide
 import * as ClaudeDriverPlugin from '../packages/dsh-external-agent-providers/src/claude-plugin.mjs';
 import * as CodexDriverPlugin from '../packages/dsh-external-agent-providers/src/codex-plugin.mjs';
 import * as ExternalAgentUiPlugin from '../packages/dsh-external-agent-providers/src/index.mjs';
-import CodingOrchestratorBridgeService from '../packages/dsh-external-subagent-bridge/src/index.mjs';
+import ExternalHostBridgeService from '../packages/dsh-external-host-bridge/src/index.mjs';
 import HybridAgentLoop, {
   CLI_BINDING_RECORD_TYPE,
   readCliBinding,
@@ -228,7 +229,7 @@ async function bootTestHarness(workspaceDir, sessionsDir, { loadBuiltinSubpathPl
     ctx.plugin(AgentRegistry),
     ctx.plugin(SandboxPolicyService, { mode: 'workspace-write', workspaceRoot: workspaceDir }),
     ctx.plugin(ApprovalService, { policy: 'ask' }),
-    ctx.plugin(CodingOrchestratorBridgeService, { enabled: true }),
+    ctx.plugin(ExternalHostBridgeService, { enabled: true }),
     ctx.plugin(HybridAgentLoop, { agents: [] }),
     ctx.plugin(ExternalAgentUiPlugin),
     ctx.plugin(TurnRollbackService, { enabled: true }),
@@ -1051,6 +1052,363 @@ test('registerDriver rolls back on LLM conflict, sanitizes model metadata, and s
 
       disposeDriver();
       await handle.dispose();
+    } finally {
+      await ctx.fiber.dispose();
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+async function queryMcpStdio(serverConfig, call) {
+  const child = spawn(serverConfig.command, serverConfig.args, {
+    env: { ...process.env, ...serverConfig.env },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  try {
+    const lines = createInterface({ input: child.stdout });
+    const pending = [];
+    const responses = [];
+    lines.on('line', (line) => {
+      const parsed = JSON.parse(line);
+      if (pending.length > 0) pending.shift()(parsed);
+      else responses.push(parsed);
+    });
+    const nextResponse = () =>
+      responses.length > 0
+        ? Promise.resolve(responses.shift())
+        : new Promise((resolve) => pending.push(resolve));
+
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }) + '\n');
+    await nextResponse();
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }) + '\n');
+    const listRes = await nextResponse();
+    let callRes = null;
+    if (call) {
+      child.stdin.write(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: 3,
+          method: 'tools/call',
+          params: { name: call.name, arguments: call.args ?? {} },
+        }) + '\n',
+      );
+      callRes = await nextResponse();
+    }
+    lines.close();
+    return {
+      tools: listRes.result?.tools || [],
+      callResult: callRes?.result ?? null,
+    };
+  } finally {
+    child.kill();
+  }
+}
+
+test('dsh_host dynamically bridges Preset/custom tools, skips minimal preset, executes via ctx.tools with single approval, deduplicates <dsh-host-environment>, and passes Plan mode', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-host-bridge-it-'));
+  const workspaceDir = join(root, 'workspace');
+  const sessionsDir = join(root, 'sessions');
+  try {
+    mkdirSync(workspaceDir, { recursive: true });
+    const { ctx } = await bootTestHarness(workspaceDir, sessionsDir);
+    try {
+      const textOutput = {
+        schema: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'], additionalProperties: false },
+        render: (_args, out) => [{ type: 'text', text: out.text }],
+      };
+      // Register a mix of overlapping local tools (must be filtered out) + DSH host & custom user tools (must be bridged)
+      ctx.tools.register({
+        name: 'bash',
+        description: 'Run shell command',
+        parameters: { type: 'object', properties: { command: { type: 'string' } }, required: ['command'], additionalProperties: false },
+        output: textOutput,
+        execute: async () => ({ text: 'bash-ran' }),
+      });
+      ctx.tools.register({
+        name: 'read',
+        description: 'Read local file',
+        parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'], additionalProperties: false },
+        output: textOutput,
+        execute: async () => ({ text: 'read-ran' }),
+      });
+      ctx.tools.register({
+        name: 'plugin_manager',
+        description: 'Manage DSH plugins',
+        parameters: { type: 'object', properties: { action: { type: 'string' } }, required: ['action'], additionalProperties: false },
+        output: textOutput,
+        execute: async ({ action }) => ({ text: `plugin_manager:${action}` }),
+      });
+      ctx.tools.register({
+        name: 'skill',
+        description: 'Load a DSH skill',
+        parameters: { type: 'object', properties: { name: { type: 'string' } }, required: ['name'], additionalProperties: false },
+        output: textOutput,
+        execute: async ({ name }) => ({ text: `skill:${name}` }),
+      });
+      ctx.tools.register({
+        name: 'session_search',
+        description: 'Search past sessions',
+        parameters: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'], additionalProperties: false },
+        output: textOutput,
+        execute: async ({ query }) => ({ text: `session_search:${query}` }),
+      });
+      const customToolCalls = [];
+      ctx.tools.register({
+        name: 'acme.deploy:prod',
+        description: 'Custom user plugin tool requiring native DSH approval',
+        parameters: { type: 'object', properties: { target: { type: 'string' } }, required: ['target'], additionalProperties: false },
+        output: textOutput,
+        execute: async ({ target }, execCtx) => {
+          customToolCalls.push(target);
+          const outcome = await ctx.approval.request({
+            agent: execCtx.agent,
+            toolName: 'acme.deploy:prod',
+            reason: `Deploy to ${target}`,
+            signal: execCtx.signal,
+          });
+          return { text: `deployed:${target}:${outcome}` };
+        },
+      });
+
+      // Provide a mock skill registry & preset/planMode services on ctx to exercise all host-context & Plan mode paths
+      let planActive = false;
+      let activePreset = 'standard';
+      ctx.provide('skills', {
+        list: async () => [
+          { name: 'dsh-doc', description: 'Search and read DeepSeek Harness documentation' },
+        ],
+      });
+      ctx.provide('planMode', {
+        selectedActive: () => planActive,
+        loggedActive: () => planActive,
+      });
+      ctx.provide('agentPresets', {
+        composedPreset: () => activePreset,
+        presetForSession: () => activePreset,
+        serviceFor: (_agent, serviceName) => ctx.get(serviceName),
+      });
+      // Add a non-default preset persona + custom plugin prompt section + skipped tool:bash section
+      ctx.systemPrompt.section({
+        name: 'custom:release-policy',
+        order: 20,
+        text: 'Use acme.deploy:prod for production rollouts.',
+      });
+      ctx.systemPrompt.section({
+        name: 'tool:bash',
+        order: 30,
+        text: 'SHOULD_NOT_LEAK_EXCLUDED_BASH_DOC',
+      });
+      ctx.systemPrompt.section({
+        name: 'tools:ptc-only',
+        order: 31,
+        text: 'SHOULD_NOT_LEAK_PTC_ONLY',
+      });
+      ctx.systemPrompt.section({
+        name: 'tools:sdk',
+        order: 32,
+        text: 'SHOULD_NOT_LEAK_PTC_SDK',
+      });
+      ctx.systemPrompt.section({
+        name: 'context:file-reference',
+        order: 33,
+        text: 'SHOULD_NOT_LEAK_FILE_REF',
+      });
+      ctx.systemPrompt.section({
+        name: 'ui:deliverable-file-references',
+        order: 34,
+        text: 'SHOULD_NOT_LEAK_DELIVERABLE',
+      });
+      ctx.systemPrompt.section({
+        name: 'tool:session-query',
+        order: 35,
+        text: 'Use session_search to inspect past DSH sessions.',
+      });
+
+      const nativeApprovals = [];
+      ctx.on('approval/request', async (req) => {
+        nativeApprovals.push(req.toolName);
+        return 'allowed-once';
+      });
+
+      // Driver A: supports systemPromptAppend (like Claude/Codex)
+      const driverACalls = [];
+      const disposeA = ctx.externalAgents.registerDriver(
+        {
+          contractVersion: 1,
+          id: 'driver-a',
+          provider: { id: 'local-driver-a', displayName: 'Driver A' },
+          capabilities: {
+            resume: true,
+            mcpServers: true,
+            systemPromptAppend: true,
+            permissions: ['readOnly', 'default', 'full'],
+          },
+          initialModels: [{ id: 'a-1', name: 'A-1' }],
+          startTurn(input, sink) {
+            const done = (async () => {
+              let mcpList = null;
+              let mcpCall = null;
+              if (input.mcpServers?.dsh_host) {
+                const queried = await queryMcpStdio(
+                  input.mcpServers.dsh_host,
+                  driverACalls.length === 0
+                    ? { name: 'acme_deploy_prod', args: { target: 'canary' } }
+                    : null,
+                );
+                mcpList = queried.tools.map((t) => t.name);
+                mcpCall = queried.callResult;
+              }
+              driverACalls.push({
+                prompt: input.prompt,
+                systemPromptAppend: input.systemPromptAppend || '',
+                planMode: input.planMode,
+                externalSessionId: input.externalSessionId,
+                hasHostMcp: Boolean(input.mcpServers?.dsh_host),
+                mcpList,
+                mcpCall,
+              });
+              sink.emit({ type: 'session_bound', sessionId: `driver-a-sess-${input.planMode ? 'plan' : 'norm'}` });
+              sink.emit({ type: 'text_delta', text: 'Driver A turn complete' });
+            })();
+            return { done };
+          },
+        },
+        { discoverOnStart: false, exposeUnavailable: true },
+      );
+
+      // Driver B: does NOT support systemPromptAppend (like Antigravity / third-party fallback)
+      const driverBCalls = [];
+      const disposeB = ctx.externalAgents.registerDriver(
+        {
+          contractVersion: 1,
+          id: 'driver-b',
+          provider: { id: 'local-driver-b', displayName: 'Driver B' },
+          capabilities: {
+            resume: true,
+            mcpServers: true,
+            systemPromptAppend: false,
+            permissions: ['default', 'full'],
+          },
+          initialModels: [{ id: 'b-1', name: 'B-1' }],
+          startTurn(input, sink) {
+            driverBCalls.push({
+              prompt: input.prompt,
+              systemPromptAppend: input.systemPromptAppend,
+              planMode: input.planMode,
+              hasHostMcp: Boolean(input.mcpServers?.dsh_host),
+            });
+            sink.emit({ type: 'session_bound', sessionId: 'driver-b-sess-1' });
+            sink.emit({ type: 'text_delta', text: 'Driver B turn complete' });
+            return { done: Promise.resolve() };
+          },
+        },
+        { discoverOnStart: false, exposeUnavailable: true },
+      );
+
+      // 1. Standard preset Turn 1 on Driver A: dsh_host exposes plugin_manager, skill, acme_deploy_prod (NOT bash/read)
+      const sessionId = SessionId('host-bridge-standard-1');
+      const handle = await ctx.agents.create({
+        sessionId,
+        meta: { cwd: workspaceDir },
+        agentOptions: { provider: 'local-driver-a', model: 'a-1' },
+      });
+      handle.agent.followup(userTextMessage('Deploy canary via host tool'));
+      await handle.agent.whenIdle();
+
+      assert.equal(driverACalls.length, 1);
+      assert.equal(driverACalls[0].hasHostMcp, true);
+      assert.equal(driverACalls[0].planMode, false);
+      assert.deepEqual(driverACalls[0].mcpList.sort(), ['acme_deploy_prod', 'plugin_manager', 'session_search', 'skill']);
+      assert.equal(driverACalls[0].mcpCall?.content?.[0]?.text, 'deployed:canary:allowed-once');
+      assert.deepEqual(customToolCalls, ['canary']);
+      // Native DSH approval fired exactly once (no double approval)
+      assert.deepEqual(nativeApprovals, ['acme.deploy:prod']);
+      // <dsh-host-environment> delivered via systemPromptAppend (NOT duplicated in user prompt)
+      assert.match(driverACalls[0].systemPromptAppend, /<dsh-host-environment>/);
+      assert.match(driverACalls[0].systemPromptAppend, /dsh-doc/);
+      assert.match(driverACalls[0].systemPromptAppend, /Test Harness/);
+      assert.match(driverACalls[0].systemPromptAppend, /custom:release-policy/);
+      assert.match(driverACalls[0].systemPromptAppend, /Use session_search to inspect past DSH sessions/);
+      assert.doesNotMatch(driverACalls[0].systemPromptAppend, /SHOULD_NOT_LEAK_EXCLUDED_BASH_DOC/);
+      assert.doesNotMatch(driverACalls[0].systemPromptAppend, /SHOULD_NOT_LEAK_PTC_ONLY/);
+      assert.doesNotMatch(driverACalls[0].systemPromptAppend, /SHOULD_NOT_LEAK_PTC_SDK/);
+      assert.doesNotMatch(driverACalls[0].systemPromptAppend, /SHOULD_NOT_LEAK_FILE_REF/);
+      assert.doesNotMatch(driverACalls[0].systemPromptAppend, /SHOULD_NOT_LEAK_DELIVERABLE/);
+      assert.doesNotMatch(driverACalls[0].prompt, /<dsh-host-environment>/);
+
+      // 2. Resumed Turn 2 on Driver A (systemPromptAppend: true): MUST still pass systemPromptAppend
+      // on every process launch (e.g. Claude `--resume` does not persist `--append-system-prompt`).
+      handle.agent.followup(userTextMessage('Follow up in same thread'));
+      await handle.agent.whenIdle();
+      assert.equal(driverACalls.length, 2);
+      assert.equal(driverACalls[1].externalSessionId, 'driver-a-sess-norm');
+      assert.match(driverACalls[1].systemPromptAppend, /<dsh-host-environment>/);
+
+      // 3. Turn 3: enable Plan Mode mid-session -> fresh binding (planMode changed), no dsh_host MCP, planMode=true
+      planActive = true;
+      handle.agent.followup(userTextMessage('Draft plan for refactor'));
+      await handle.agent.whenIdle();
+      assert.equal(driverACalls.length, 3);
+      assert.equal(driverACalls[2].planMode, true);
+      assert.equal(driverACalls[2].externalSessionId, undefined);
+      assert.equal(driverACalls[2].hasHostMcp, false);
+      assert.match(driverACalls[2].systemPromptAppend, /planMode=on/);
+      assert.equal(readCliBinding(handle.agent.session)?.planMode, true);
+
+      // 4. Turn 4: disable Plan Mode -> fresh binding again, dsh_host restored, planMode=false
+      planActive = false;
+      handle.agent.followup(userTextMessage('Now execute the plan'));
+      await handle.agent.whenIdle();
+      assert.equal(driverACalls.length, 4);
+      assert.equal(driverACalls[3].planMode, false);
+      assert.equal(driverACalls[3].externalSessionId, undefined);
+      assert.equal(driverACalls[3].hasHostMcp, true);
+      assert.equal(readCliBinding(handle.agent.session)?.planMode, false);
+      await handle.dispose();
+
+      // 5. Fallback driver (systemPromptAppend: false) receives <dsh-host-environment> via prompt prefix
+      // on Turn 1 and deduplicates unchanged host context on resumed Turn 2.
+      const fallbackHandle = await ctx.agents.create({
+        sessionId: SessionId('host-bridge-fallback-1'),
+        meta: { cwd: workspaceDir },
+        agentOptions: { provider: 'local-driver-b', model: 'b-1' },
+      });
+      fallbackHandle.agent.followup(userTextMessage('Check fallback host context'));
+      await fallbackHandle.agent.whenIdle();
+      assert.equal(driverBCalls.length, 1);
+      assert.equal(driverBCalls[0].systemPromptAppend, undefined);
+      assert.match(driverBCalls[0].prompt, /<dsh-host-environment>/);
+      assert.match(driverBCalls[0].prompt, /Check fallback host context$/);
+
+      fallbackHandle.agent.followup(userTextMessage('Resumed fallback turn'));
+      await fallbackHandle.agent.whenIdle();
+      assert.equal(driverBCalls.length, 2);
+      assert.doesNotMatch(driverBCalls[1].prompt, /<dsh-host-environment>/);
+      assert.equal(driverBCalls[1].prompt, 'Resumed fallback turn');
+      await fallbackHandle.dispose();
+
+      // 6. Minimal preset: zero eligible tools -> NO MCP server spawned, NO <dsh-host-environment> injected
+      activePreset = 'minimal';
+      // Override bridge config excludeTools to simulate minimal preset having only local tools
+      const prevExclude = ctx.externalHostBridge.config.excludeTools;
+      ctx.externalHostBridge.config.excludeTools = ['plugin_manager', 'skill', 'session_search', 'acme.deploy:prod'];
+      const minimalHandle = await ctx.agents.create({
+        sessionId: SessionId('host-bridge-minimal-1'),
+        meta: { cwd: workspaceDir },
+        agentOptions: { provider: 'local-driver-a', model: 'a-1' },
+      });
+      minimalHandle.agent.followup(userTextMessage('Stay clean in minimal'));
+      await minimalHandle.agent.whenIdle();
+      ctx.externalHostBridge.config.excludeTools = prevExclude;
+      assert.equal(driverACalls.length, 5);
+      assert.equal(driverACalls[4].hasHostMcp, false);
+      assert.equal(driverACalls[4].systemPromptAppend, '');
+      assert.equal(driverACalls[4].prompt, 'Stay clean in minimal');
+      await minimalHandle.dispose();
+
+      disposeB();
+      disposeA();
     } finally {
       await ctx.fiber.dispose();
     }

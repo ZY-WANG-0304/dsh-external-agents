@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "外部编码智能体套件",
-    "description": "将本机安装的 Codex、Claude Code 与 Antigravity 接入为 DSH 一等原生编码智能体，支持原生审批、跨引擎增量交接与子智能体委派。"
+    "description": "将本机安装的 Codex、Claude Code 与 Antigravity 接入为 DSH 一等原生编码智能体，支持原生审批、跨引擎增量交接、Plan 模式透传与 DSH 宿主工具动态桥接。"
   }
 }
