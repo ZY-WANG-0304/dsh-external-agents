@@ -29,43 +29,43 @@ window.__ModuleLoader__.load({
 
     const DICTIONARIES = {
       zh: {
-        'status.standard.label': '已接入 DSH 能力',
+        'status.standard.label': '{engine} + Harness 工具',
         'status.standard.detail':
-          '文件读写与终端由当前引擎执行；插件、技能、定时任务和子智能体等 DSH 能力已自动接入。',
-        'status.cordis.label': '已接入 DSH 创造能力',
+          '文件读写与终端由 {engine} 执行；同时可使用 Harness 的插件、技能、定时任务和子智能体。',
+        'status.cordis.label': '{engine} + 插件开发工具',
         'status.cordis.detail':
-          '文件读写与终端由当前引擎执行；已接入插件编写与运行时检查等 DSH 创造能力，可直接定制插件与模式。',
-        'status.ptc.label': '已接入 DSH 能力 · 不走 run_code',
+          '文件读写与终端由 {engine} 执行；同时可使用 Harness 的插件编写、运行时检查与宿主工具。',
+        'status.ptc.label': '{engine} + Harness 工具 · 不走 run_code',
         'status.ptc.detail':
-          '外部引擎直接调用自有工具与 DSH 能力，不经 run_code 执行；切回 Harness 时仍可正常使用 PTC。',
-        'status.minimal.label': '未接入 DSH 能力',
+          '{engine} 直接调用自有工具与 Harness 工具，不经 run_code 执行；切回 Harness 时仍可正常使用 PTC。',
+        'status.minimal.label': '仅 {engine} 原生工具',
         'status.minimal.detail':
-          '仅使用外部引擎自带能力，不接入 DSH 插件、技能与宿主上下文。',
-        'status.custom.label': '已接入当前模式能力',
+          '仅使用 {engine} 自带能力，不接入 Harness 插件、技能与环境上下文。',
+        'status.custom.label': '{engine} + 当前模式工具',
         'status.custom.detail':
-          '已自动接入「{preset}」模式与已安装插件提供的 DSH 能力。',
+          '文件读写与终端由 {engine} 执行；同时可使用「{preset}」模式与已安装插件提供的 Harness 工具。',
       },
       en: {
-        'status.standard.label': 'DSH tools enabled',
+        'status.standard.label': '{engine} + Harness tools',
         'status.standard.detail':
-          'File editing and shell run natively; DSH plugins, skills, schedules, goals, and subagents are enabled.',
-        'status.cordis.label': 'DSH creator tools enabled',
+          'File editing and shell run natively in {engine}; Harness plugins, skills, schedules, goals, and subagents are also available.',
+        'status.cordis.label': '{engine} + Plugin dev tools',
         'status.cordis.detail':
-          'File editing and shell run natively; DSH creator tools (plugin authoring, runtime inspection, and host tools) are enabled.',
-        'status.ptc.label': 'DSH tools enabled · no run_code',
+          'File editing and shell run natively in {engine}; Harness plugin authoring, runtime inspection, and host tools are also available.',
+        'status.ptc.label': '{engine} + Harness tools · no run_code',
         'status.ptc.detail':
-          'External engines call their own tools and DSH tools directly without run_code; switching back to Harness keeps PTC intact.',
-        'status.minimal.label': 'DSH tools off',
+          '{engine} calls its own tools and Harness tools directly without run_code; switching back to Harness keeps PTC intact.',
+        'status.minimal.label': '{engine} native tools only',
         'status.minimal.detail':
-          "Uses only the external engine's native tools without DSH plugins, skills, or host context.",
-        'status.custom.label': 'Mode tools enabled',
+          'Uses only {engine} native tools without Harness plugins, skills, or host context.',
+        'status.custom.label': '{engine} + Mode tools',
         'status.custom.detail':
-          'DSH tools from the "{preset}" mode and installed plugins are enabled.',
+          'File editing and shell run natively in {engine}; Harness tools from the "{preset}" mode and installed plugins are also available.',
       },
     };
 
     const CSS_TEXT = [
-      '.dsh-host-bridge-hint{display:inline-flex;align-items:center;gap:5px;min-width:0;max-width:260px;padding:1px 6px;border-radius:var(--dsw-radius-sm,6px);color:var(--dsw-alias-label-tertiary,rgba(128,128,128,.85));font-family:inherit;font-size:var(--dsh-content-font-size-secondary,12px);line-height:calc(20px + var(--dsh-content-font-delta-secondary,0px));white-space:nowrap;user-select:none;cursor:default;transition:color 120ms ease}',
+      '.dsh-host-bridge-hint{display:inline-flex;align-items:center;gap:5px;min-width:0;max-width:380px;padding:1px 6px;border-radius:var(--dsw-radius-sm,6px);color:var(--dsw-alias-label-tertiary,rgba(128,128,128,.85));font-family:inherit;font-size:var(--dsh-content-font-size-secondary,12px);line-height:calc(20px + var(--dsh-content-font-delta-secondary,0px));white-space:nowrap;user-select:none;cursor:default;transition:color 120ms ease}',
       '.dsh-host-bridge-hint[data-surface="hero"]{font-size:12px;line-height:18px;padding:2px 6px}',
       '@media (hover:hover){.dsh-host-bridge-hint:hover{color:var(--dsw-alias-label-secondary,inherit)}}',
       '.dsh-host-bridge-hint-icon{display:inline-flex;align-items:center;justify-content:center;flex:none;width:13px;height:13px;opacity:.85}',
@@ -260,9 +260,9 @@ window.__ModuleLoader__.load({
         }
         let text = DICTIONARIES.en[key] || key;
         if (params && typeof params === 'object') {
-          for (const [k, v] of Object.entries(params)) {
-            text = text.replace(`{${k}}`, String(v));
-          }
+          text = text.replace(/\{([a-zA-Z0-9_]+)\}/g, (match, name) =>
+            name in params ? String(params[name]) : match,
+          );
         }
         return text;
       };
@@ -271,10 +271,14 @@ window.__ModuleLoader__.load({
 
       const currentProvider = dirState?.current?.provider;
       const registeredDrivers = Array.isArray(driversState.drivers) ? driversState.drivers : [];
-      const isExternalEngine = Boolean(
-        currentProvider && registeredDrivers.some((drv) => drv.providerId === currentProvider),
-      );
-      if (!isExternalEngine) return null;
+      const activeDriver = currentProvider
+        ? registeredDrivers.find((drv) => drv.providerId === currentProvider)
+        : null;
+      if (!activeDriver) return null;
+      const engineLabel =
+        (typeof activeDriver.shortLabel === 'string' && activeDriver.shortLabel.trim()) ||
+        (typeof activeDriver.displayName === 'string' && activeDriver.displayName.trim()) ||
+        activeDriver.id;
 
       const summary = sessionId ? sessionsState?.byId?.[sessionId] : undefined;
       const sessionPreset = summary?.projectionValues?.agentPreset;
@@ -284,8 +288,9 @@ window.__ModuleLoader__.load({
           : defaultPresetId || 'standard';
 
       const key = presetStatusKey(presetId);
-      const label = translate(`status.${key}.label`, { preset: presetId });
-      const detail = translate(`status.${key}.detail`, { preset: presetId });
+      const params = { engine: engineLabel, preset: presetId };
+      const label = translate(`status.${key}.label`, params);
+      const detail = translate(`status.${key}.detail`, params);
 
       const badge = h(
         'span',
