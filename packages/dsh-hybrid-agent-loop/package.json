@@ -1,6 +1,6 @@
 {
   "name": "dsh-hybrid-agent-loop",
-  "version": "0.1.0-alpha.1",
+  "version": "0.1.0",
   "type": "module",
   "description": "Hybrid DSH AgentLoop and ctx.externalAgents registry: native ReAct turns for LLM routes + Session V4 compliant execution for any registered ExternalAgentDriver",
   "license": "MIT",
