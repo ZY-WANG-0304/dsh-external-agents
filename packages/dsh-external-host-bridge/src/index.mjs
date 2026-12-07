@@ -18,6 +18,7 @@ import { openLocalMcpBridge } from './bridge.mjs';
 import { buildDshHostEnvironmentBlock } from './host-context.mjs';
 import {
   DEFAULT_EXCLUDED_TOOLS,
+  PLAN_MODE_SAFE_HOST_TOOLS,
   SUBAGENT_TOOL_NAMES,
   WEB_TOOL_NAMES,
   buildBridgedToolCatalog,
@@ -30,6 +31,7 @@ export { openLocalMcpBridge } from './bridge.mjs';
 export { buildDshHostEnvironmentBlock } from './host-context.mjs';
 export {
   DEFAULT_EXCLUDED_TOOLS,
+  PLAN_MODE_SAFE_HOST_TOOLS,
   SUBAGENT_TOOL_NAMES,
   WEB_TOOL_NAMES,
   buildBridgedToolCatalog,
@@ -66,12 +68,15 @@ export class ExternalHostBridgeService extends Service {
     /** @type {Map<string, string>} `${sessionId}:${driverId}` -> sha256 of last injected prompt-fallback `<dsh-host-environment>` */
     this.lastContextHashBySession = new Map();
     /**
-     * Direct native tool execution pipeline (mirrors `@deepseek-ai/dsh-tool-executor-native`).
+     * Direct native tool execution pipelines keyed by owning agent/root Cordis context
+     * (mirrors `@deepseek-ai/dsh-tool-executor-native`).
      * Bypasses PTC's `only run_code is callable directly` restriction so external agents in
      * `ptc` preset can still invoke bridged DSH host tools directly while keeping full schema
-     * validation, `when` guards, native `ctx.approval.request`, and `userQuestions` intact.
+     * validation, `when` guards, native `ctx.approval.request`, and `userQuestions` intact
+     * within the agent's isolated Preset scope.
+     * @type {WeakMap<object, ToolExecutionPipeline>}
      */
-    this.directPipeline = null;
+    this.directPipelines = new WeakMap();
   }
 
   async [Service.init]() {
@@ -81,7 +86,7 @@ export class ExternalHostBridgeService extends Service {
       }
       this.openClosers.clear();
       this.lastContextHashBySession.clear();
-      this.directPipeline = null;
+      this.directPipelines = new WeakMap();
     }, 'externalHostBridge.cleanup');
 
     this.ctx.inject(['externalAgents'], (extCtx) => {
@@ -159,12 +164,13 @@ export class ExternalHostBridgeService extends Service {
         }
       }
 
-      const catalog = buildBridgedToolCatalog(schemas, this.config);
+      const catalog = buildBridgedToolCatalog(schemas, {
+        ...this.config,
+        planMode: Boolean(turnContext.planMode),
+      });
       const canBridgeMcp =
         Boolean(toolsService) &&
         catalog.mcpTools.length > 0 &&
-        turnContext.permission !== 'readOnly' &&
-        !turnContext.planMode &&
         turnContext.capabilities?.mcpServers !== false;
 
       let bridgeHandle = null;
@@ -244,7 +250,7 @@ export class ExternalHostBridgeService extends Service {
    * @param {{ parentAgent: any; toolsService: any; toolSet: any; catalog: { mcpTools: any[]; mcpToDsh: Map<string, string> }; signal: AbortSignal }} params
    */
   async openForCatalog({ parentAgent, toolsService, toolSet, catalog, signal }) {
-    const pipeline = this.getDirectPipeline();
+    const pipeline = this.getDirectPipeline(parentAgent, toolsService);
     const bridge = await openLocalMcpBridge({
       serverName: HOST_MCP_SERVER_NAME,
       listTools: () => catalog.mcpTools,
@@ -294,12 +300,22 @@ export class ExternalHostBridgeService extends Service {
     };
   }
 
-  getDirectPipeline() {
-    if (this.directPipeline) return this.directPipeline;
-    if (!this.hostCtx.get?.('tools')) return null;
+  getDirectPipeline(parentAgent, toolsService) {
+    const targetCtx =
+      parentAgent?.ctx && parentAgent.ctx.get?.('tools') === toolsService
+        ? parentAgent.ctx
+        : toolsService?.ctx && toolsService.ctx.get?.('tools') === toolsService
+          ? toolsService.ctx
+          : this.hostCtx.get?.('tools') === toolsService
+            ? this.hostCtx
+            : null;
+    if (!targetCtx) return null;
+    const cached = this.directPipelines.get(targetCtx);
+    if (cached) return cached;
     try {
-      this.directPipeline = new ToolExecutionPipeline(this.hostCtx);
-      return this.directPipeline;
+      const created = new ToolExecutionPipeline(targetCtx);
+      this.directPipelines.set(targetCtx, created);
+      return created;
     } catch {
       return null;
     }

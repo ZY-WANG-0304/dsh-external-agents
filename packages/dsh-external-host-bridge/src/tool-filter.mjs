@@ -42,6 +42,30 @@ export const SUBAGENT_TOOL_NAMES = Object.freeze([
   'interrupt_agent',
 ]);
 
+/**
+ * Conservative allowlist of strictly read-only DSH host tools permitted over `dsh_host`
+ * while Plan mode is active. Unknown or mutating tools (e.g. `plugin_manager`,
+ * `schedule_create`, `subagent*`, third-party tools) are excluded fail-closed.
+ */
+export const PLAN_MODE_SAFE_HOST_TOOLS = Object.freeze([
+  'skill',
+  'cordis_inspect_*',
+  'session_search',
+  'session_event_search',
+  'session_trace',
+  'session_event_trace',
+  'session_event_read',
+  'session_read',
+  'get_goal',
+  'goal_get',
+  'goal_list',
+  'schedule_list',
+  'schedule_view',
+  'schedule_get',
+  'list_subagent_models',
+  'list_agents',
+]);
+
 const INVALID_MCP_NAME_RE = /[^a-zA-Z0-9_-]/g;
 const MAX_MCP_TOOL_NAME_LENGTH = 64;
 
@@ -86,6 +110,15 @@ export function matchesAnyToolPattern(name, patterns) {
  */
 export function shouldBridgeTool(toolName, config = {}) {
   if (typeof toolName !== 'string' || !toolName) return false;
+  if (config.planMode) {
+    const excludeTools = Array.isArray(config.excludeTools) ? config.excludeTools : [];
+    if (matchesAnyToolPattern(toolName, excludeTools)) return false;
+    if (!matchesAnyToolPattern(toolName, PLAN_MODE_SAFE_HOST_TOOLS)) return false;
+    if (config.bridgeSubagentTools === false && SUBAGENT_TOOL_NAMES.includes(toolName)) {
+      return false;
+    }
+    return true;
+  }
   const excludeTools = Array.isArray(config.excludeTools) ? config.excludeTools : [];
   const includeTools = Array.isArray(config.includeTools) ? config.includeTools : [];
 

@@ -75,15 +75,36 @@ export function readCliBinding(session) {
 export function resolveCliExecutionPolicy(ctx, session) {
   const sandboxPolicy = ctx.get?.('sandboxPolicy');
   const approval = ctx.get?.('approval');
+  const permissionPresets = ctx.get?.('permissionPresets');
   const resolved = sandboxPolicy ? sandboxPolicy.resolve({ session }) : undefined;
   const sandboxMode = resolved?.mode ?? 'workspace-write';
-  const approvalOverride = approval?.overrideOf?.(session);
+  const effectiveApproval =
+    approval?.effectivePolicy?.(session) ??
+    approval?.overrideOf?.(session) ??
+    approval?.config?.policy ??
+    'ask';
   const cwd = resolved?.workspaceRoot ?? session.header?.cwd ?? process.cwd();
+
+  let currentPreset;
+  try {
+    currentPreset = permissionPresets?.current?.(session);
+  } catch {
+    currentPreset = undefined;
+  }
+
+  if (
+    currentPreset === 'auto' ||
+    (sandboxMode === 'danger-full-access' && effectiveApproval !== 'never')
+  ) {
+    throw new Error(
+      '外部智能体暂不支持「自动审查（auto）」权限模式，请切换到「仅可查看」「工作区内修改」或「完全权限」。（External coding agents do not support the experimental "auto" review permission preset yet.）',
+    );
+  }
 
   if (sandboxMode === 'read-only') {
     return { permission: 'readOnly', cwd };
   }
-  if (sandboxMode === 'danger-full-access' || approvalOverride === 'never') {
+  if (sandboxMode === 'danger-full-access' && effectiveApproval === 'never') {
     return { permission: 'full', cwd };
   }
   return { permission: 'default', cwd };
@@ -136,13 +157,83 @@ export function resolveAgentPresetId(ctx, agent, session) {
 }
 
 /**
- * Extract plain user text and any local image paths from a batch of UserMessages.
- * @param {readonly any[]} messages
- * @returns {{ text: string; imagePaths: string[] }}
+ * Infer an image MIME type from a filename or path extension when attachment metadata omits it.
+ * @param {string} [hint]
  */
-export function extractPromptPayload(messages) {
+function inferImageMediaType(hint) {
+  const normalized = String(hint || '').toLowerCase();
+  if (normalized.endsWith('.png')) return 'image/png';
+  if (normalized.endsWith('.jpg') || normalized.endsWith('.jpeg')) return 'image/jpeg';
+  if (normalized.endsWith('.webp')) return 'image/webp';
+  if (normalized.endsWith('.gif')) return 'image/gif';
+  return undefined;
+}
+
+/**
+ * Format a concise approval reason string for DSH's native approval card, including
+ * bounded operation details (`req.detail`) since DSH's approval UI only renders `toolName`
+ * and `reason`.
+ * @param {{ toolName?: string; reason?: string; detail?: string }} req
+ */
+export function formatApprovalReason(req) {
+  const baseReason = String(
+    req?.reason || `External agent requests approval for ${req?.toolName || 'tool'}`,
+  ).trim();
+  const rawDetail = typeof req?.detail === 'string' ? req.detail.trim() : '';
+  if (!rawDetail) return baseReason;
+  if (baseReason.includes(rawDetail)) return baseReason;
+  const maxDetailChars = 400;
+  const clipped =
+    rawDetail.length > maxDetailChars
+      ? `${rawDetail.slice(0, maxDetailChars - 1)}…`
+      : rawDetail;
+  return `${baseReason}\n${clipped}`;
+}
+
+/**
+ * Extract plain user text and normalized local image attachments from a batch of UserMessages.
+ * Supports both real DSH `ctx.attachments` durable references (`imageHostPath` / `fileHostPath`)
+ * and legacy `attachment.savedPath` fixtures.
+ * @param {readonly any[]} messages
+ * @param {any} [ctx]
+ * @returns {{ text: string; imagePaths: string[]; imageAttachments: Array<{ path: string; mediaType?: string; name?: string }> }}
+ */
+export function extractPromptPayload(messages, ctx) {
   const textParts = [];
   const imagePaths = [];
+  const imageAttachments = [];
+  const attachmentsService = ctx?.get?.('attachments');
+
+  const resolveFileHostPath = (attachment) => {
+    if (!attachment || typeof attachment !== 'object') return undefined;
+    if (typeof attachmentsService?.fileHostPath === 'function') {
+      try {
+        const hostPath = attachmentsService.fileHostPath(attachment);
+        if (typeof hostPath === 'string' && hostPath) return hostPath;
+      } catch {
+        // Fall through to savedPath fallback for synthetic/legacy fixtures.
+      }
+    }
+    return typeof attachment.savedPath === 'string' && attachment.savedPath
+      ? attachment.savedPath
+      : undefined;
+  };
+
+  const resolveImageHostPath = (attachment) => {
+    if (!attachment || typeof attachment !== 'object') return undefined;
+    if (typeof attachmentsService?.imageHostPath === 'function') {
+      try {
+        const hostPath = attachmentsService.imageHostPath(attachment);
+        if (typeof hostPath === 'string' && hostPath) return hostPath;
+      } catch {
+        // Fall through to savedPath fallback for synthetic/legacy fixtures.
+      }
+    }
+    return typeof attachment.savedPath === 'string' && attachment.savedPath
+      ? attachment.savedPath
+      : undefined;
+  };
+
   for (const message of messages) {
     if (!message || !Array.isArray(message.content)) continue;
     if (message.source?.kind === 'runtime-context') continue;
@@ -150,14 +241,33 @@ export function extractPromptPayload(messages) {
       if (block?.type === 'text' && typeof block.text === 'string') {
         const trimmed = block.text.trim();
         if (trimmed) textParts.push(trimmed);
-      } else if (block?.type === 'file' && block.attachment?.savedPath) {
-        textParts.push(`[File: ${block.attachment.name || block.attachment.savedPath} at ${block.attachment.savedPath}]`);
-      } else if (block?.type === 'image' && block.attachment?.savedPath) {
-        imagePaths.push(block.attachment.savedPath);
+      } else if (block?.type === 'file' && block.attachment) {
+        const hostPath = resolveFileHostPath(block.attachment);
+        if (hostPath) {
+          textParts.push(`[File: ${block.attachment.name || hostPath} at ${hostPath}]`);
+        }
+      } else if (block?.type === 'image' && block.attachment) {
+        const hostPath = resolveImageHostPath(block.attachment);
+        if (hostPath) {
+          const mediaType =
+            (typeof block.attachment.mediaType === 'string' && block.attachment.mediaType) ||
+            inferImageMediaType(block.attachment.name) ||
+            inferImageMediaType(hostPath);
+          const name =
+            typeof block.attachment.name === 'string' && block.attachment.name
+              ? block.attachment.name
+              : undefined;
+          imagePaths.push(hostPath);
+          imageAttachments.push({
+            path: hostPath,
+            ...(mediaType ? { mediaType } : {}),
+            ...(name ? { name } : {}),
+          });
+        }
       }
     }
   }
-  return { text: textParts.join('\n\n'), imagePaths };
+  return { text: textParts.join('\n\n'), imagePaths, imageAttachments };
 }
 
 /**
@@ -351,7 +461,7 @@ export async function executeExternalCliTurn(params) {
   }
   const engine = driver.id;
 
-  const { text: userPrompt, imagePaths } = extractPromptPayload(claimedMessages);
+  const { text: userPrompt, imageAttachments } = extractPromptPayload(claimedMessages, ctx);
   const { permission, cwd } = resolveCliExecutionPolicy(ctx, session);
   const planMode = resolvePlanModeActive(ctx, agent, session);
   const agentPresetId = resolveAgentPresetId(ctx, agent, session);
@@ -796,7 +906,7 @@ export async function executeExternalCliTurn(params) {
         const outcome = await approvalService.request({
           agent,
           toolName: String(req.toolName || 'external_tool'),
-          reason: String(req.reason || `External agent requests approval for ${req.toolName || 'tool'}`),
+          reason: formatApprovalReason(req),
           signal,
         });
         const allow = outcome === 'allowed-once';
@@ -820,7 +930,7 @@ export async function executeExternalCliTurn(params) {
           ? { systemPromptAppend: combinedSystemPromptAppend }
           : {}),
         prompt: effectivePrompt,
-        attachments: imagePaths,
+        attachments: imageAttachments,
         externalSessionId: canResumeBinding ? existingBinding.externalSessionId : undefined,
         mcpServers: contributions.mcpServers,
         env: contributions.env,

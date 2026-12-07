@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "Antigravity",
+    "title": "外部智能体 Antigravity",
     "description": "通过 ACP 接入本机 Antigravity 作为 DSH 编码代理，支持实时模型探测与审批桥接。"
   }
 }

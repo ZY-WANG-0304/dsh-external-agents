@@ -4,16 +4,89 @@
  */
 
 import { execFile } from 'node:child_process';
+import { readFileSync, statSync } from 'node:fs';
 import { delimiter } from 'node:path';
 import { acpActivity } from '../activity.mjs';
 import { findBinaryExecutable, searchPaths, spawnJsonLineProcess } from '../runtime-kit.mjs';
 
 const DEFAULT_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 const HOST_MCP_SERVER_NAME = 'dsh_host';
+const MAX_INLINE_IMAGE_BYTES = 20 * 1024 * 1024;
 const ACP_PLAN_DIRECTIVE =
   '<plan-mode>\nPlan mode is active. Inspect the workspace and produce a clear implementation plan without modifying files or running mutating commands. Wait for the user to disable Plan mode before making changes.\n</plan-mode>';
 
 const ACP_READONLY_KINDS = new Set(['read', 'search', 'think', 'fetch']);
+
+function inferImageMediaType(hint) {
+  const normalized = String(hint || '').toLowerCase();
+  if (normalized.endsWith('.png')) return 'image/png';
+  if (normalized.endsWith('.jpg') || normalized.endsWith('.jpeg')) return 'image/jpeg';
+  if (normalized.endsWith('.webp')) return 'image/webp';
+  if (normalized.endsWith('.gif')) return 'image/gif';
+  return undefined;
+}
+
+function normalizeAttachmentItem(item) {
+  if (typeof item === 'string' && item) {
+    return { path: item, mediaType: inferImageMediaType(item), name: undefined };
+  }
+  if (item && typeof item === 'object' && typeof item.path === 'string' && item.path) {
+    return {
+      path: item.path,
+      mediaType:
+        (typeof item.mediaType === 'string' && item.mediaType) ||
+        inferImageMediaType(item.name) ||
+        inferImageMediaType(item.path),
+      name: typeof item.name === 'string' && item.name ? item.name : undefined,
+    };
+  }
+  return null;
+}
+
+/**
+ * Build ACP `session/prompt` content blocks with optional base64 `ImageContentBlock` entries.
+ * @param {string} promptText
+ * @param {Array<string | { path: string; mediaType?: string; name?: string }>} [attachments]
+ * @param {boolean} [supportsImage]
+ */
+function buildAcpPromptBlocks(promptText, attachments = [], supportsImage = true) {
+  const imageBlocks = [];
+  const fallbackNotes = [];
+  for (const raw of attachments || []) {
+    const item = normalizeAttachmentItem(raw);
+    if (!item) continue;
+    if (!supportsImage) {
+      fallbackNotes.push(`[Image attachment: ${item.name || item.path} at ${item.path}]`);
+      continue;
+    }
+    const mimeType = item.mediaType || 'image/png';
+    try {
+      const info = statSync(item.path);
+      if (!info.isFile() || info.size <= 0 || info.size > MAX_INLINE_IMAGE_BYTES) {
+        fallbackNotes.push(`[Image attachment: ${item.name || item.path} at ${item.path}]`);
+        continue;
+      }
+      const bytes = readFileSync(item.path);
+      imageBlocks.push({
+        type: 'image',
+        data: bytes.toString('base64'),
+        mimeType,
+      });
+    } catch {
+      fallbackNotes.push(`[Image attachment: ${item.name || item.path} at ${item.path}]`);
+    }
+  }
+  const combinedText =
+    fallbackNotes.length > 0
+      ? `${fallbackNotes.join('\n')}${promptText ? `\n\n${promptText}` : ''}`
+      : promptText;
+  if (imageBlocks.length > 0 && !combinedText) {
+    return imageBlocks;
+  }
+  return [...imageBlocks, { type: 'text', text: combinedText }];
+}
+
+const ACP_NON_MCP_MUTATING_KINDS = new Set(['execute', 'edit', 'delete']);
 
 function isDshHostAcpRequest(toolCall) {
   if (!toolCall || typeof toolCall !== 'object') return false;
@@ -22,7 +95,8 @@ function isDshHostAcpRequest(toolCall) {
   const serverName = String(toolCall.serverName || toolCall.rawInput?.serverName || '');
   if (serverName === HOST_MCP_SERVER_NAME) return true;
   if (toolName.startsWith(`mcp__${HOST_MCP_SERVER_NAME}__`)) return true;
-  if (title.startsWith(`mcp__${HOST_MCP_SERVER_NAME}__`)) {
+  const kind = typeof toolCall.kind === 'string' ? toolCall.kind.toLowerCase() : '';
+  if (title.startsWith(`mcp__${HOST_MCP_SERVER_NAME}__`) && !ACP_NON_MCP_MUTATING_KINDS.has(kind)) {
     return true;
   }
   return false;
@@ -106,9 +180,9 @@ export function createAntigravityDriver(options = {}) {
       steer: false,
       mcpServers: true,
       reasoningEffort: true,
-      systemPromptAppend: false,
-      permissions: ['default', 'full'],
-      inputModalities: ['text'],
+      systemPromptAppend: true,
+      permissions: ['readOnly', 'default', 'full'],
+      inputModalities: ['text', 'image'],
     },
     defaultContextWindow: 200000,
     defaultReasoningEfforts: [...DEFAULT_EFFORTS],
@@ -121,15 +195,6 @@ export function createAntigravityDriver(options = {}) {
       return probeAntigravityModels(resolveBinary, onUpdate);
     },
     startTurn(input, sink) {
-      if (input.permission === 'readOnly') {
-        return {
-          done: Promise.reject(
-            new Error(
-              'Antigravity CLI does not enforce a strict read-only sandbox mode; switch permission to workspace-write or full-access.',
-            ),
-          ),
-        };
-      }
       const binary = resolveBinary();
       if (!binary) {
         return {
@@ -141,7 +206,6 @@ export function createAntigravityDriver(options = {}) {
 
       let loadingHistory = false;
       const isPlanMode = Boolean(input.planMode);
-      const isReadOnly = input.permission === 'readOnly';
 
       const proc = spawnJsonLineProcess({
         binary,
@@ -158,11 +222,12 @@ export function createAntigravityDriver(options = {}) {
               const toolName = String(params.toolCall?.title || 'antigravity_tool');
               let allow = false;
               if (allowOnce) {
-                if (isPlanMode && isAcpMutatingToolCall(params.toolCall)) {
-                  allow = false;
-                } else if (!isReadOnly && !isPlanMode && isDshHostAcpRequest(params.toolCall)) {
-                  // Avoid double approval: inner DSH `ctx.tools` handles native approvals.
+                if (isDshHostAcpRequest(params.toolCall)) {
+                  // Avoid double approval: inner DSH `ctx.tools` handles native approvals
+                  // (and in Plan mode `dsh_host` only exposes strictly read-only host tools).
                   allow = true;
+                } else if (isPlanMode && isAcpMutatingToolCall(params.toolCall)) {
+                  allow = false;
                 } else if (input.permission === 'full') {
                   allow = true;
                 } else {
@@ -215,8 +280,9 @@ export function createAntigravityDriver(options = {}) {
           clientInfo: { name: 'dsh-external-agents', version: '0.1.0' },
         });
         const mcpServers = [];
-        if (!isReadOnly && !isPlanMode && input.mcpServers && typeof input.mcpServers === 'object') {
+        if (input.mcpServers && typeof input.mcpServers === 'object') {
           for (const [name, server] of Object.entries(input.mcpServers)) {
+            if (isPlanMode && name !== HOST_MCP_SERVER_NAME) continue;
             mcpServers.push({
               name,
               command: server.command,
@@ -228,7 +294,17 @@ export function createAntigravityDriver(options = {}) {
             });
           }
         }
-        const setup = { cwd: input.cwd, mcpServers };
+        const systemPromptAppend =
+          typeof input.systemPromptAppend === 'string' ? input.systemPromptAppend.trim() : '';
+        const supportsNativeSystemPromptAppend =
+          info?.agentCapabilities?._meta?.antigravity?.systemPrompt?.append === true;
+        const setup = {
+          cwd: input.cwd,
+          mcpServers,
+          ...(systemPromptAppend && supportsNativeSystemPromptAppend
+            ? { _meta: { antigravity: { systemPrompt: { append: systemPromptAppend } } } }
+            : {}),
+        };
         let sessionId = input.externalSessionId;
         let metadata;
         if (sessionId) {
@@ -247,6 +323,7 @@ export function createAntigravityDriver(options = {}) {
         const availableModes = Array.isArray(metadata?.modes?.availableModes)
           ? metadata.modes.availableModes.map((entry) => entry?.id).filter(Boolean)
           : [];
+        const currentModeId = metadata?.modes?.currentModeId;
         if (isPlanMode && availableModes.includes('plan')) {
           try {
             await proc.rpc('session/set_mode', { sessionId, modeId: 'plan' });
@@ -254,14 +331,28 @@ export function createAntigravityDriver(options = {}) {
           } catch {
             usedNativePlanMode = false;
           }
-        } else if (
-          !isPlanMode &&
-          metadata?.modes?.currentModeId === 'plan' &&
-          availableModes.includes('default')
-        ) {
-          try {
-            await proc.rpc('session/set_mode', { sessionId, modeId: 'default' });
-          } catch {}
+        } else if (!isPlanMode) {
+          // Map DSH permission tiers to Antigravity native ACP modes:
+          // - readOnly (`read-only` + ask) -> `default` (ask before edits and commands)
+          // - default (`workspace-write` + ask) -> `accept-edits` (approve workspace edits without asking)
+          // - full (`danger-full-access` + never) -> keep default / auto-allow in request_permission
+          const targetModeId =
+            input.permission === 'readOnly'
+              ? 'default'
+              : input.permission === 'default' || !input.permission
+                ? 'accept-edits'
+                : currentModeId === 'plan'
+                  ? 'default'
+                  : null;
+          if (targetModeId && availableModes.includes(targetModeId)) {
+            try {
+              await proc.rpc('session/set_mode', { sessionId, modeId: targetModeId });
+            } catch {}
+          } else if (currentModeId === 'plan' && availableModes.includes('default')) {
+            try {
+              await proc.rpc('session/set_mode', { sessionId, modeId: 'default' });
+            } catch {}
+          }
         }
         if (input.model || input.reasoningEffort) {
           const availableIds = Array.isArray(metadata?.models?.availableModels)
@@ -281,13 +372,21 @@ export function createAntigravityDriver(options = {}) {
             await proc.rpc('session/set_model', { sessionId, modelId: targetModelId });
           }
         }
+        const promptPrefixes = [];
+        if (systemPromptAppend && !supportsNativeSystemPromptAppend && !input.externalSessionId) {
+          promptPrefixes.push(systemPromptAppend);
+        }
+        if (isPlanMode && !usedNativePlanMode) {
+          promptPrefixes.push(ACP_PLAN_DIRECTIVE);
+        }
         const promptText =
-          isPlanMode && !usedNativePlanMode
-            ? `${ACP_PLAN_DIRECTIVE}\n\n${input.prompt}`
+          promptPrefixes.length > 0
+            ? `${promptPrefixes.join('\n\n')}\n\n${input.prompt}`
             : input.prompt;
+        const supportsImage = info?.agentCapabilities?.promptCapabilities?.image !== false;
         const result = await proc.rpc('session/prompt', {
           sessionId,
-          prompt: [{ type: 'text', text: promptText }],
+          prompt: buildAcpPromptBlocks(promptText, input.attachments, supportsImage),
         });
         if (result?.stopReason === 'cancelled') {
           throw new DOMException('Antigravity cancelled turn', 'AbortError');

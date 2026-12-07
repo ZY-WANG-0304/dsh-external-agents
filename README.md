@@ -23,6 +23,18 @@ This pnpm workspace contains 4 publishable packages (and optionally pairs with t
    - Routes `dsh_host` tool calls directly through DSH's native `ctx.tools.execute` pipeline (preserving schema validation, native approvals, `userQuestions`, and timeouts) and skips spawning the MCP server when zero tools match (e.g. `minimal` preset).
    - Injects a concise, incremental `<dsh-host-environment>` block (host identity, tool division of labor, runtime facts, non-default Preset persona, non-basic plugin guidance, and visible DSH skills such as `dsh-doc`) via `appendSystemPrompt` (deduplicated across resumed turns when unchanged, and omitted in `minimal` preset).
 
+## Permission & Plan Mode Mapping
+
+DSH's three permission tiers and orthogonal Plan Mode map onto all three built-in drivers consistently:
+
+| DSH Mode | Codex (`codex app-server`) | Claude Code (`claude`) | Antigravity (`agy acp`) | `dsh_host` MCP |
+| --- | --- | --- | --- | --- |
+| `read-only` + `ask` (`readOnly`) | `sandbox: read-only`, `approvalPolicy: on-request` (approvals forwarded to DSH) | `--permission-mode manual` (approvals forwarded to DSH) | `session/set_mode('default')` (approvals forwarded to DSH) | Enabled (inner DSH pipeline enforces read-only + ask) |
+| `workspace-write` + `ask` (`default`) | `sandbox: workspace-write`, `approvalPolicy: on-request` | `--permission-mode acceptEdits` | `session/set_mode('accept-edits')` | Enabled |
+| `danger-full-access` + `never` (`full`) | `sandbox: danger-full-access`, `approvalPolicy: never` | `--permission-mode bypassPermissions` | Auto-allow in `session/request_permission` | Enabled |
+| `auto` (experimental `danger-full-access` + `ask`) | Explicitly rejected (never escalated to `full`) | Explicitly rejected (never escalated to `full`) | Explicitly rejected (never escalated to `full`) | N/A |
+| Plan Mode (`planMode: true`, orthogonal) | `sandbox: read-only`, `collaborationMode: plan`, auto-deny mutations | `--permission-mode plan`, `--strict-mcp-config`, readonly allowlist | `session/set_mode('plan')`, auto-deny mutations | Read-only allowlist (`skill`, `cordis_inspect_*`, `session_*`, etc.) |
+
 ## Writing a Third-Party External Agent Driver
 
 Third-party driver plugins require **zero `@deepseek-ai/*` imports** — only `inject = ['externalAgents']` and a `contractVersion: 1` driver object:

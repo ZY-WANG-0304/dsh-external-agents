@@ -105,11 +105,11 @@ export class HybridLoopAgent {
       !this.phase.abort.signal.aborted &&
       this.liveSteerHandler
     ) {
-      const { text, imagePaths } = extractPromptPayload([message]);
-      if (text || imagePaths.length > 0) {
+      const { text, imageAttachments } = extractPromptPayload([message], this.loopCtx);
+      if (text || imageAttachments.length > 0) {
         const handler = this.liveSteerHandler;
         void Promise.resolve()
-          .then(() => handler(text, imagePaths))
+          .then(() => handler(text, imageAttachments))
           .then(
             () => {
               if (!this.lifetimeSignal.aborted) {

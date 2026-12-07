@@ -5,7 +5,7 @@
 
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { rmSync, writeFileSync } from 'node:fs';
+import { readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -20,6 +20,9 @@ import {
 const DEFAULT_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 
 const HOST_MCP_TOOL_PREFIX = 'mcp__dsh_host__';
+const HOST_MCP_SERVER_NAME = 'dsh_host';
+const MAX_INLINE_IMAGE_BASE64_CHARS = 5 * 1024 * 1024;
+const MAX_INLINE_IMAGE_BYTES = Math.floor((MAX_INLINE_IMAGE_BASE64_CHARS * 3) / 4);
 const CLAUDE_READONLY_TOOLS = new Set([
   'Read',
   'Grep',
@@ -28,12 +31,86 @@ const CLAUDE_READONLY_TOOLS = new Set([
   'WebFetch',
   'WebSearch',
   'TodoRead',
-  'Task',
-  'Agent',
 ]);
 
 function isDshHostMcpTool(toolName) {
   return typeof toolName === 'string' && toolName.startsWith(HOST_MCP_TOOL_PREFIX);
+}
+
+function inferImageMediaType(hint) {
+  const normalized = String(hint || '').toLowerCase();
+  if (normalized.endsWith('.png')) return 'image/png';
+  if (normalized.endsWith('.jpg') || normalized.endsWith('.jpeg')) return 'image/jpeg';
+  if (normalized.endsWith('.webp')) return 'image/webp';
+  if (normalized.endsWith('.gif')) return 'image/gif';
+  return undefined;
+}
+
+function normalizeAttachmentItem(item) {
+  if (typeof item === 'string' && item) {
+    return { path: item, mediaType: inferImageMediaType(item), name: undefined };
+  }
+  if (item && typeof item === 'object' && typeof item.path === 'string' && item.path) {
+    return {
+      path: item.path,
+      mediaType:
+        (typeof item.mediaType === 'string' && item.mediaType) ||
+        inferImageMediaType(item.name) ||
+        inferImageMediaType(item.path),
+      name: typeof item.name === 'string' && item.name ? item.name : undefined,
+    };
+  }
+  return null;
+}
+
+/**
+ * Build Claude `stream-json` user message `content`: plain string when there are no
+ * image attachments, or Anthropic ContentBlock[] with base64 images + text.
+ * @param {string} promptText
+ * @param {Array<string | { path: string; mediaType?: string; name?: string }>} [attachments]
+ */
+function buildClaudeUserContent(promptText, attachments = []) {
+  if (!Array.isArray(attachments) || attachments.length === 0) {
+    return promptText;
+  }
+  const imageBlocks = [];
+  const fallbackNotes = [];
+  for (const raw of attachments) {
+    const item = normalizeAttachmentItem(raw);
+    if (!item) continue;
+    const mediaType = item.mediaType || 'image/png';
+    try {
+      const info = statSync(item.path);
+      if (!info.isFile() || info.size <= 0 || info.size > MAX_INLINE_IMAGE_BYTES) {
+        fallbackNotes.push(`[Image attachment: ${item.name || item.path} at ${item.path}]`);
+        continue;
+      }
+      const bytes = readFileSync(item.path);
+      const base64 = bytes.toString('base64');
+      if (base64.length > MAX_INLINE_IMAGE_BASE64_CHARS) {
+        fallbackNotes.push(`[Image attachment: ${item.name || item.path} at ${item.path}]`);
+        continue;
+      }
+      imageBlocks.push({
+        type: 'image',
+        source: {
+          type: 'base64',
+          media_type: mediaType,
+          data: base64,
+        },
+      });
+    } catch {
+      fallbackNotes.push(`[Image attachment: ${item.name || item.path} at ${item.path}]`);
+    }
+  }
+  const combinedText =
+    fallbackNotes.length > 0
+      ? `${fallbackNotes.join('\n')}${promptText ? `\n\n${promptText}` : ''}`
+      : promptText;
+  if (imageBlocks.length === 0) {
+    return combinedText;
+  }
+  return combinedText ? [...imageBlocks, { type: 'text', text: combinedText }] : imageBlocks;
 }
 
 const INITIAL_CLAUDE_MODELS = [
@@ -138,7 +215,7 @@ export function createClaudeDriver(options = {}) {
       reasoningEffort: true,
       systemPromptAppend: true,
       permissions: ['readOnly', 'default', 'full'],
-      inputModalities: ['text'],
+      inputModalities: ['text', 'image'],
     },
     defaultContextWindow: 200000,
     defaultReasoningEfforts: [...DEFAULT_EFFORTS],
@@ -168,19 +245,20 @@ export function createClaudeDriver(options = {}) {
 
       let mcpConfigFile = null;
       const isPlanMode = Boolean(input.planMode);
-      const isReadOnly = input.permission === 'readOnly';
-      const hasMcpServers =
-        !isReadOnly &&
-        !isPlanMode &&
-        input.mcpServers &&
-        typeof input.mcpServers === 'object' &&
-        Object.keys(input.mcpServers).length > 0;
+      const selectedMcpServers = {};
+      if (input.mcpServers && typeof input.mcpServers === 'object') {
+        for (const [name, server] of Object.entries(input.mcpServers)) {
+          if (isPlanMode && name !== HOST_MCP_SERVER_NAME) continue;
+          selectedMcpServers[name] = server;
+        }
+      }
+      const hasMcpServers = Object.keys(selectedMcpServers).length > 0;
 
       if (hasMcpServers) {
         mcpConfigFile = join(tmpdir(), `dsh-external-agents-mcp-${randomUUID()}.json`);
         writeFileSync(
           mcpConfigFile,
-          JSON.stringify({ mcpServers: input.mcpServers }),
+          JSON.stringify({ mcpServers: selectedMcpServers }),
           { mode: 0o600 },
         );
       }
@@ -200,27 +278,24 @@ export function createClaudeDriver(options = {}) {
         '--output-format',
         'stream-json',
         '--permission-mode',
-        isReadOnly || isPlanMode
+        isPlanMode
           ? 'plan'
           : input.permission === 'full'
             ? 'bypassPermissions'
-            : 'default',
-        ...(isReadOnly
-          ? [
-              '--tools',
-              'Read,Grep,Glob',
-              '--strict-mcp-config',
-              '--mcp-config',
-              '{"mcpServers":{}}',
-            ]
-          : isPlanMode
-            ? ['--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}']
-          : []),
+            : input.permission === 'readOnly'
+              ? 'manual'
+              : 'acceptEdits',
+        ...(isPlanMode
+          ? mcpConfigFile
+            ? ['--strict-mcp-config', '--mcp-config', mcpConfigFile]
+            : ['--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}']
+          : mcpConfigFile
+            ? ['--mcp-config', mcpConfigFile]
+            : []),
         ...(typeof input.systemPromptAppend === 'string' && input.systemPromptAppend.trim()
           ? ['--append-system-prompt', input.systemPromptAppend.trim()]
           : []),
         ...(input.reasoningEffort ? ['--effort', input.reasoningEffort] : []),
-        ...(mcpConfigFile ? ['--mcp-config', mcpConfigFile] : []),
         '--permission-prompt-tool',
         'stdio',
         ...(input.model ? ['--model', input.model] : []),
@@ -252,16 +327,18 @@ export function createClaudeDriver(options = {}) {
               let decision;
               if (request?.subtype !== 'can_use_tool') {
                 decision = { allow: false, message: 'Unsupported control request' };
-              } else if ((isPlanMode || isReadOnly) && !CLAUDE_READONLY_TOOLS.has(toolName)) {
+              } else if (isDshHostMcpTool(toolName)) {
+                // Outer MCP shell approval is auto-allowed so DSH's inner `ctx.tools` approval card
+                // remains the single source of truth (and in Plan mode `dsh_host` only exposes
+                // strictly read-only host tools).
+                decision = { allow: true, updatedInput: request?.input };
+              } else if (isPlanMode && !CLAUDE_READONLY_TOOLS.has(toolName)) {
                 decision = {
                   allow: false,
-                  message: isPlanMode
-                    ? 'Plan mode is active: mutating tools are disabled until Plan mode is turned off.'
-                    : 'Read-only permission mode: mutating tools are disabled.',
+                  message:
+                    'Plan mode is active: mutating tools are disabled until Plan mode is turned off.',
                 };
-              } else if (!isReadOnly && !isPlanMode && isDshHostMcpTool(toolName)) {
-                // Outer MCP shell approval is auto-allowed so DSH's inner `ctx.tools` approval card
-                // remains the single source of truth (avoids duplicate approval prompts).
+              } else if (!isPlanMode && input.permission === 'full') {
                 decision = { allow: true, updatedInput: request?.input };
               } else {
                 decision = await sink.request({
@@ -368,7 +445,7 @@ export function createClaudeDriver(options = {}) {
 
       proc.writeLine({
         type: 'user',
-        message: { role: 'user', content: input.prompt },
+        message: { role: 'user', content: buildClaudeUserContent(input.prompt, input.attachments) },
         parent_tool_use_id: null,
         session_id: '',
       });

@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "Codex",
+    "title": "外部智能体 Codex",
     "description": "接入本机 Codex 作为 DSH 编码代理，支持实时模型与推理档位探测、工具审批与回合中动态插话。"
   }
 }

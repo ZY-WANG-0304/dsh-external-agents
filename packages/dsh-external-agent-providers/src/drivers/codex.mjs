@@ -31,16 +31,42 @@ function isDshHostCodexRequest(params) {
 
 /**
  * Format Codex `turn/start` or `turn/steer` input blocks with optional local images.
+ * Accepts both `{ path, mediaType?, name? }` objects (from DSH attachment references,
+ * which may be extensionless content-addressed objects) and plain string paths.
  * @param {string} text
- * @param {string[]} [imagePaths]
+ * @param {Array<string | { path: string; mediaType?: string; name?: string }>} [attachments]
  */
-function buildCodexInput(text, imagePaths = []) {
-  return [
-    { type: 'text', text },
-    ...imagePaths
-      .filter((filePath) => /\.(?:png|jpe?g|webp|gif)$/i.test(filePath))
-      .map((filePath) => ({ type: 'localImage', path: filePath })),
-  ];
+function buildCodexInput(text, attachments = []) {
+  const imageBlocks = [];
+  const fallbackNotes = [];
+  for (const item of attachments || []) {
+    if (typeof item === 'string') {
+      if (item && /\.(?:png|jpe?g|webp|gif)$/i.test(item)) {
+        imageBlocks.push({ type: 'localImage', path: item });
+      } else if (item) {
+        fallbackNotes.push(`[Image attachment: ${item} at ${item}]`);
+      }
+      continue;
+    }
+    if (item && typeof item === 'object' && typeof item.path === 'string' && item.path) {
+      const isSupportedImage =
+        (typeof item.mediaType === 'string' && /^image\/(?:png|jpe?g|webp|gif)$/i.test(item.mediaType)) ||
+        /\.(?:png|jpe?g|webp|gif)$/i.test(item.name || item.path);
+      if (isSupportedImage) {
+        imageBlocks.push({ type: 'localImage', path: item.path });
+      } else {
+        fallbackNotes.push(`[Image attachment: ${item.name || item.path} at ${item.path}]`);
+      }
+    }
+  }
+  const combinedText =
+    fallbackNotes.length > 0
+      ? `${fallbackNotes.join('\n')}${text ? `\n\n${text}` : ''}`
+      : text;
+  if (imageBlocks.length > 0 && !combinedText) {
+    return imageBlocks;
+  }
+  return [{ type: 'text', text: combinedText }, ...imageBlocks];
 }
 
 /**
@@ -231,8 +257,9 @@ export function createCodexDriver(options = {}) {
               let decision;
               if (params.mode === 'url') {
                 decision = { allow: false };
-              } else if (!isReadOnly && !isPlanMode && isDshHostCodexRequest(params)) {
-                // Avoid double approval: inner DSH `ctx.tools` handles native approvals.
+              } else if (isDshHostCodexRequest(params)) {
+                // Avoid double approval: inner DSH `ctx.tools` handles native approvals
+                // (and in Plan mode `dsh_host` only exposes strictly read-only host tools).
                 decision = { allow: true };
               } else {
                 decision = await sink.request({
@@ -255,18 +282,17 @@ export function createCodexDriver(options = {}) {
             ) {
               const isCommand = msg.method === 'item/commandExecution/requestApproval';
               const toolName = isCommand ? 'codex_command' : 'codex_file_change';
-              const decision =
-                isPlanMode || isReadOnly
-                  ? { allow: false }
-                  : await sink.request({
-                      kind: 'approval',
-                      toolName,
-                      reason: isCommand
-                        ? `Codex requests permission to execute command: ${params.command || '(command)'}`
-                        : 'Codex requests permission to modify workspace files',
-                      detail: JSON.stringify(params),
-                      rawInput: params,
-                    });
+              const decision = isPlanMode
+                ? { allow: false }
+                : await sink.request({
+                    kind: 'approval',
+                    toolName,
+                    reason: isCommand
+                      ? `Codex requests permission to execute command: ${params.command || '(command)'}`
+                      : 'Codex requests permission to modify workspace files',
+                    detail: JSON.stringify(params),
+                    rawInput: params,
+                  });
               result = { decision: decision?.allow ? 'accept' : 'decline' };
             } else {
               helpers.writeLine({
@@ -357,8 +383,9 @@ export function createCodexDriver(options = {}) {
         proc.writeLine({ method: 'initialized' });
 
         const mcpConfig = {};
-        if (!isReadOnly && !isPlanMode && input.mcpServers && typeof input.mcpServers === 'object') {
+        if (input.mcpServers && typeof input.mcpServers === 'object') {
           for (const [name, server] of Object.entries(input.mcpServers)) {
+            if (isPlanMode && name !== HOST_MCP_SERVER_NAME) continue;
             mcpConfig[`mcp_servers.${name}`] = server;
           }
         }

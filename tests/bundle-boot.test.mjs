@@ -152,9 +152,9 @@ test('DSH app-boot loads dsh-external-agents over @deepseek-ai/dsh-base without 
       const parentURL = pathToFileURL(join(profileDir, 'package.json')).href;
       for (const [specifier, expectedEn, expectedZh] of [
         ['dsh-external-agent-providers', 'External Agent Engine Switcher UI', '外部编码引擎切换 UI'],
-        ['dsh-external-agent-providers/codex', 'Codex', 'Codex'],
-        ['dsh-external-agent-providers/claude', 'Claude Code', 'Claude Code'],
-        ['dsh-external-agent-providers/antigravity', 'Antigravity', 'Antigravity'],
+        ['dsh-external-agent-providers/codex', 'External Agent Codex', '外部智能体 Codex'],
+        ['dsh-external-agent-providers/claude', 'External Agent Claude Code', '外部智能体 Claude Code'],
+        ['dsh-external-agent-providers/antigravity', 'External Agent Antigravity', '外部智能体 Antigravity'],
         ['dsh-external-host-bridge', 'External Host Bridge', 'DSH 宿主能力桥接'],
       ]) {
         const meta = readPluginMeta(specifier, parentURL);

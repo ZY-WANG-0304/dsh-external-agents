@@ -186,6 +186,20 @@ test('tool-filter enforces default exclusions, category switches, include/exclud
   assert.equal(shouldBridgeTool('bash', { includeTools: ['bash'], excludeTools: ['bash'] }), false);
   assert.equal(shouldBridgeTool('plugin_manager', { excludeTools: ['plugin_*'] }), false);
 
+  // Plan mode conservative read-only allowlist (fail-closed)
+  assert.equal(shouldBridgeTool('skill', { planMode: true }), true);
+  assert.equal(shouldBridgeTool('cordis_inspect_list', { planMode: true }), true);
+  assert.equal(shouldBridgeTool('cordis_inspect_query', { planMode: true }), true);
+  assert.equal(shouldBridgeTool('session_search', { planMode: true }), true);
+  assert.equal(shouldBridgeTool('get_goal', { planMode: true }), true);
+  assert.equal(shouldBridgeTool('schedule_list', { planMode: true }), true);
+  assert.equal(shouldBridgeTool('plugin_manager', { planMode: true }), false);
+  assert.equal(shouldBridgeTool('schedule_create', { planMode: true }), false);
+  assert.equal(shouldBridgeTool('subagent', { planMode: true }), false);
+  assert.equal(shouldBridgeTool('my_custom_write_tool', { planMode: true }), false);
+  assert.equal(shouldBridgeTool('plugin_manager', { planMode: true, includeTools: ['plugin_manager'] }), false);
+  assert.equal(shouldBridgeTool('skill', { planMode: true, excludeTools: ['skill'] }), false);
+
   // Name sanitization & collision avoidance
   const used = new Set();
   const first = sanitizeMcpToolName('vendor.tool:run', used);
@@ -262,38 +276,61 @@ test('zero-@deepseek-ai driver modules and runtime-kit have no DSH core imports 
         providerId: 'local-antigravity',
         iconKey: 'antigravity',
         steer: false,
-        systemPromptAppend: false,
-        permissions: ['default', 'full'],
+        systemPromptAppend: true,
+        permissions: ['readOnly', 'default', 'full'],
       },
+    ],
+  );
+  assert.deepEqual(
+    drivers.map((d) => ({ id: d.id, modalities: d.capabilities.inputModalities })),
+    [
+      { id: 'codex', modalities: ['text', 'image'] },
+      { id: 'claude', modalities: ['text', 'image'] },
+      { id: 'antigravity', modalities: ['text', 'image'] },
     ],
   );
 });
 
-test('Codex, Claude, and Antigravity drivers map planMode, systemPromptAppend, and suppress duplicate dsh_host approvals', async () => {
+test('Codex, Claude, and Antigravity drivers map permission modes, planMode, systemPromptAppend, and suppress duplicate dsh_host approvals', async () => {
   const tempDir = mkdtempSync(join(tmpdir(), 'dsh-drivers-protocol-'));
   try {
+    // Extensionless image object (mirrors DSH `${DSH_HOME}/attachments/v1/objects/<xx>/<sha256>`)
+    const fakeImagePath = join(tempDir, 'deadbeef0123456789');
+    const fakeImageBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
+    writeFileSync(fakeImagePath, fakeImageBytes);
+
     // 1. Fake Claude CLI binary
     const fakeClaude = join(tempDir, 'fake-claude.mjs');
     writeFileSync(
       fakeClaude,
       `#!${process.execPath}
 import { createInterface } from 'node:readline';
+import { readFileSync } from 'node:fs';
 const argv = process.argv.slice(2);
 const rl = createInterface({ input: process.stdin });
 const responses = [];
+let userContent = null;
 let stage = 0;
+let mcpConfigText = null;
+const mcpIdx = argv.indexOf('--mcp-config');
+if (mcpIdx >= 0 && argv[mcpIdx + 1] && !argv[mcpIdx + 1].startsWith('{')) {
+  try { mcpConfigText = readFileSync(argv[mcpIdx + 1], 'utf8'); } catch {}
+}
 rl.on('line', (line) => {
   const msg = JSON.parse(line);
   if (msg.type === 'user') {
-    console.log(JSON.stringify({ type: 'control_request', request_id: 'r1', request: { subtype: 'can_use_tool', tool_name: 'mcp__dsh_host__plugin_manager', input: { action: 'list' } } }));
+    userContent = msg.message?.content;
+    console.log(JSON.stringify({ type: 'control_request', request_id: 'r1', request: { subtype: 'can_use_tool', tool_name: 'mcp__dsh_host__skill', input: { name: 'dsh-doc' } } }));
     console.log(JSON.stringify({ type: 'control_request', request_id: 'r2', request: { subtype: 'can_use_tool', tool_name: 'Edit', input: { file_path: 'a.txt' } } }));
+    console.log(JSON.stringify({ type: 'control_request', request_id: 'r3', request: { subtype: 'can_use_tool', tool_name: 'Task', input: { prompt: 'subagent' } } }));
+    console.log(JSON.stringify({ type: 'control_request', request_id: 'r4', request: { subtype: 'can_use_tool', tool_name: 'Agent', input: { prompt: 'subagent' } } }));
     return;
   }
   if (msg.type === 'control_response') {
     responses.push({ id: msg.response.request_id, behavior: msg.response.response.behavior });
     stage += 1;
-    if (stage === 2) {
-      console.log(JSON.stringify({ type: 'result', is_error: false, result: JSON.stringify({ argv, responses }) }));
+    if (stage === 4) {
+      console.log(JSON.stringify({ type: 'result', is_error: false, result: JSON.stringify({ argv, mcpConfigText, userContent, responses }) }));
       process.exit(0);
     }
   }
@@ -312,6 +349,7 @@ rl.on('line', (line) => {
         planMode: false,
         systemPromptAppend: '<dsh-host-environment>test</dsh-host-environment>',
         prompt: 'check host',
+        attachments: [{ path: fakeImagePath, mediaType: 'image/png', name: 'shot.png' }],
         mcpServers: { dsh_host: { command: 'node', args: ['x.mjs'], env: {} } },
         env: {},
         signal: new AbortController().signal,
@@ -322,16 +360,60 @@ rl.on('line', (line) => {
       },
     ).done;
     const claudeDefaultParsed = JSON.parse(claudeDefaultOut);
+    const claudeDefaultPermIdx = claudeDefaultParsed.argv.indexOf('--permission-mode');
+    assert.equal(claudeDefaultParsed.argv[claudeDefaultPermIdx + 1], 'acceptEdits');
     assert.ok(claudeDefaultParsed.argv.includes('--append-system-prompt'));
     assert.ok(claudeDefaultParsed.argv.includes('<dsh-host-environment>test</dsh-host-environment>'));
     assert.ok(claudeDefaultParsed.argv.includes('--mcp-config'));
-    // Outer dsh_host approval suppressed, Edit still went to sink.request
-    assert.deepEqual(claudeApprovalsDefault, ['Edit']);
+    // Image attachment encoded as Anthropic base64 image block alongside text block
+    assert.ok(Array.isArray(claudeDefaultParsed.userContent));
+    assert.equal(claudeDefaultParsed.userContent[0].type, 'image');
+    assert.equal(claudeDefaultParsed.userContent[0].source.type, 'base64');
+    assert.equal(claudeDefaultParsed.userContent[0].source.media_type, 'image/png');
+    assert.equal(claudeDefaultParsed.userContent[0].source.data, fakeImageBytes.toString('base64'));
+    assert.deepEqual(claudeDefaultParsed.userContent[1], { type: 'text', text: 'check host' });
+    // Outer dsh_host approval suppressed; non-host tools still went to sink.request
+    assert.deepEqual(claudeApprovalsDefault, ['Edit', 'Task', 'Agent']);
     assert.deepEqual(claudeDefaultParsed.responses, [
       { id: 'r1', behavior: 'allow' },
       { id: 'r2', behavior: 'allow' },
+      { id: 'r3', behavior: 'allow' },
+      { id: 'r4', behavior: 'allow' },
     ]);
 
+    // Claude `readOnly` (DSH read-only + ask): uses `--permission-mode manual`, keeps tools & dsh_host, forwards Edit approval to user
+    const claudeApprovalsReadOnly = [];
+    let claudeReadOnlyOut = '';
+    await claudeDriver.startTurn(
+      {
+        cwd: tempDir,
+        permission: 'readOnly',
+        planMode: false,
+        prompt: 'inspect and ask before edit',
+        mcpServers: { dsh_host: { command: 'node', args: ['x.mjs'], env: {} } },
+        env: {},
+        signal: new AbortController().signal,
+      },
+      {
+        emit(ev) { if (ev.type === 'text_delta') claudeReadOnlyOut += ev.text; },
+        async request(req) { claudeApprovalsReadOnly.push(req.toolName); return { kind: 'approval', allow: true }; },
+      },
+    ).done;
+    const claudeReadOnlyParsed = JSON.parse(claudeReadOnlyOut);
+    const claudeReadOnlyPermIdx = claudeReadOnlyParsed.argv.indexOf('--permission-mode');
+    assert.equal(claudeReadOnlyParsed.argv[claudeReadOnlyPermIdx + 1], 'manual');
+    assert.equal(claudeReadOnlyParsed.argv.includes('--tools'), false);
+    assert.ok(claudeReadOnlyParsed.argv.includes('--mcp-config'));
+    assert.equal(claudeReadOnlyParsed.userContent, 'inspect and ask before edit');
+    assert.deepEqual(claudeApprovalsReadOnly, ['Edit', 'Task', 'Agent']);
+    assert.deepEqual(claudeReadOnlyParsed.responses, [
+      { id: 'r1', behavior: 'allow' },
+      { id: 'r2', behavior: 'allow' },
+      { id: 'r3', behavior: 'allow' },
+      { id: 'r4', behavior: 'allow' },
+    ]);
+
+    // Claude `planMode: true` WITH readonly `dsh_host` (plus another external MCP that must be stripped):
     const claudeApprovalsPlan = [];
     let claudePlanOut = '';
     await claudeDriver.startTurn(
@@ -340,7 +422,10 @@ rl.on('line', (line) => {
         permission: 'default',
         planMode: true,
         prompt: 'plan only',
-        mcpServers: { dsh_host: { command: 'node', args: ['x.mjs'], env: {} } },
+        mcpServers: {
+          dsh_host: { command: 'node', args: ['x.mjs'], env: {} },
+          third_party: { command: 'node', args: ['other.mjs'], env: {} },
+        },
         env: {},
         signal: new AbortController().signal,
       },
@@ -353,12 +438,84 @@ rl.on('line', (line) => {
     const permIdx = claudePlanParsed.argv.indexOf('--permission-mode');
     assert.equal(claudePlanParsed.argv[permIdx + 1], 'plan');
     assert.ok(claudePlanParsed.argv.includes('--strict-mcp-config'));
-    const mcpIdx = claudePlanParsed.argv.indexOf('--mcp-config');
-    assert.equal(claudePlanParsed.argv[mcpIdx + 1], '{"mcpServers":{}}');
-    // Non-readonly tools (both Edit and external MCP) auto-denied in plan mode without bothering user
-    assert.deepEqual(claudePlanParsed.responses.find((r) => r.id === 'r1'), { id: 'r1', behavior: 'deny' });
+    // Strict MCP config contains ONLY `dsh_host` (third_party stripped)
+    const parsedPlanMcp = JSON.parse(claudePlanParsed.mcpConfigText);
+    assert.deepEqual(Object.keys(parsedPlanMcp.mcpServers), ['dsh_host']);
+    // Readonly dsh_host allowed; Edit, Task, and Agent are all auto-denied in plan mode!
+    assert.deepEqual(claudePlanParsed.responses.find((r) => r.id === 'r1'), { id: 'r1', behavior: 'allow' });
     assert.deepEqual(claudePlanParsed.responses.find((r) => r.id === 'r2'), { id: 'r2', behavior: 'deny' });
+    assert.deepEqual(claudePlanParsed.responses.find((r) => r.id === 'r3'), { id: 'r3', behavior: 'deny' });
+    assert.deepEqual(claudePlanParsed.responses.find((r) => r.id === 'r4'), { id: 'r4', behavior: 'deny' });
     assert.deepEqual(claudeApprovalsPlan, []);
+
+    // Claude `planMode: true` WITHOUT dsh_host: passes empty strict MCP config `'{"mcpServers":{}}'`
+    let claudePlanNoMcpOut = '';
+    await claudeDriver.startTurn(
+      {
+        cwd: tempDir,
+        permission: 'default',
+        planMode: true,
+        prompt: 'plan minimal',
+        mcpServers: {},
+        env: {},
+        signal: new AbortController().signal,
+      },
+      {
+        emit(ev) { if (ev.type === 'text_delta') claudePlanNoMcpOut += ev.text; },
+        async request() { return { kind: 'approval', allow: false }; },
+      },
+    ).done;
+    const claudePlanNoMcpParsed = JSON.parse(claudePlanNoMcpOut);
+    const noMcpIdx = claudePlanNoMcpParsed.argv.indexOf('--mcp-config');
+    assert.equal(claudePlanNoMcpParsed.argv[noMcpIdx + 1], '{"mcpServers":{}}');
+
+    // Claude image-only prompt omits empty text block (Anthropic rejects `{ type: 'text', text: '' }`),
+    // and oversized (>5MB base64) image falls back to path note instead of invalid inline base64.
+    let claudeImageOnlyOut = '';
+    await claudeDriver.startTurn(
+      {
+        cwd: tempDir,
+        permission: 'default',
+        planMode: false,
+        prompt: '',
+        attachments: [{ path: fakeImagePath, mediaType: 'image/png', name: 'shot.png' }],
+        mcpServers: {},
+        env: {},
+        signal: new AbortController().signal,
+      },
+      {
+        emit(ev) { if (ev.type === 'text_delta') claudeImageOnlyOut += ev.text; },
+        async request() { return { kind: 'approval', allow: true }; },
+      },
+    ).done;
+    const claudeImageOnlyParsed = JSON.parse(claudeImageOnlyOut);
+    assert.equal(Array.isArray(claudeImageOnlyParsed.userContent), true);
+    assert.equal(claudeImageOnlyParsed.userContent.length, 1);
+    assert.equal(claudeImageOnlyParsed.userContent[0].type, 'image');
+
+    const hugeImagePath = join(tempDir, 'huge.png');
+    writeFileSync(hugeImagePath, Buffer.alloc(4 * 1024 * 1024, 0x41)); // ~5.33 MB base64 > 5 MB Anthropic limit
+    let claudeHugeImgOut = '';
+    await claudeDriver.startTurn(
+      {
+        cwd: tempDir,
+        permission: 'default',
+        planMode: false,
+        prompt: 'describe huge',
+        attachments: [{ path: hugeImagePath, mediaType: 'image/png', name: 'huge.png' }],
+        mcpServers: {},
+        env: {},
+        signal: new AbortController().signal,
+      },
+      {
+        emit(ev) { if (ev.type === 'text_delta') claudeHugeImgOut += ev.text; },
+        async request() { return { kind: 'approval', allow: true }; },
+      },
+    ).done;
+    const claudeHugeImgParsed = JSON.parse(claudeHugeImgOut);
+    assert.equal(typeof claudeHugeImgParsed.userContent, 'string');
+    assert.match(claudeHugeImgParsed.userContent, /\[Image attachment: huge\.png at /);
+    assert.match(claudeHugeImgParsed.userContent, /describe huge/);
 
     // 2. Fake Codex app-server binary
     const fakeCodex = join(tempDir, 'fake-codex.mjs');
@@ -381,6 +538,9 @@ rl.on('line', (line) => {
     console.log(JSON.stringify({ jsonrpc: '2.0', id: 'elicit-1', method: 'mcpServer/elicitation/request', params: { serverName: 'dsh_host', mode: 'form', message: 'Confirm' } }));
   } else if (msg.id === 'elicit-1') {
     captured.elicitResult = msg.result;
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: 'cmd-1', method: 'item/commandExecution/requestApproval', params: { command: 'rm -rf tmp' } }));
+  } else if (msg.id === 'cmd-1') {
+    captured.cmdResult = msg.result;
     console.log(JSON.stringify({ method: 'item/agentMessage/delta', params: { itemId: 'm1', delta: JSON.stringify(captured) } }));
     console.log(JSON.stringify({ method: 'turn/completed', params: { turn: { id: 'tu-1', status: 'completed' } } }));
   }
@@ -400,7 +560,11 @@ rl.on('line', (line) => {
         planMode: true,
         systemPromptAppend: '<dsh-host-environment>codex</dsh-host-environment>',
         prompt: 'design plan',
-        mcpServers: { dsh_host: { command: 'node', args: ['x.mjs'], env: {} } },
+        attachments: [{ path: fakeImagePath, mediaType: 'image/png', name: 'shot.png' }],
+        mcpServers: {
+          dsh_host: { command: 'node', args: ['x.mjs'], env: {} },
+          third_party: { command: 'node', args: ['other.mjs'], env: {} },
+        },
         env: {},
         signal: new AbortController().signal,
       },
@@ -414,7 +578,41 @@ rl.on('line', (line) => {
     assert.match(codexPlanCaptured.threadStart.developerInstructions, /<dsh-host-environment>codex<\/dsh-host-environment>/);
     assert.equal(codexPlanCaptured.turnStart.collaborationMode?.mode, 'plan');
     assert.equal(codexPlanCaptured.turnStart.collaborationMode?.settings?.model, 'gpt-5.4');
-    assert.equal(codexPlanCaptured.threadStart.config, undefined);
+    // In plan mode, only `dsh_host` (already filtered to readonly tools) is passed, `third_party` stripped
+    assert.deepEqual(Object.keys(codexPlanCaptured.threadStart.config || {}), ['mcp_servers.dsh_host']);
+    // Extensionless DSH image object with `mediaType: 'image/png'` forwarded as `localImage`
+    assert.deepEqual(codexPlanCaptured.turnStart.input[1], { type: 'localImage', path: fakeImagePath });
+    // In plan mode, dsh_host elicitation accepted while command approvals are auto-declined
+    assert.equal(codexPlanCaptured.elicitResult?.action, 'accept');
+    assert.equal(codexPlanCaptured.cmdResult?.decision, 'decline');
+    assert.equal(codexApprovals.includes('codex_command'), false);
+
+    // Codex `readOnly` (DSH read-only + ask): sandbox='read-only', approvalPolicy='on-request', mounts dsh_host & forwards command approval to user
+    let codexReadOnlyOut = '';
+    const codexReadOnlyApprovals = [];
+    await codexDriver.startTurn(
+      {
+        cwd: tempDir,
+        model: 'gpt-5.4',
+        permission: 'readOnly',
+        planMode: false,
+        prompt: 'read-only ask run',
+        mcpServers: { dsh_host: { command: 'node', args: ['x.mjs'], env: {} } },
+        env: {},
+        signal: new AbortController().signal,
+      },
+      {
+        emit(ev) { if (ev.type === 'text_delta') codexReadOnlyOut += ev.text; },
+        async request(req) { codexReadOnlyApprovals.push(req.toolName); return { kind: 'approval', allow: true }; },
+      },
+    ).done;
+    const codexReadOnlyCaptured = JSON.parse(codexReadOnlyOut);
+    assert.equal(codexReadOnlyCaptured.threadStart.sandbox, 'read-only');
+    assert.equal(codexReadOnlyCaptured.threadStart.approvalPolicy, 'on-request');
+    assert.ok(codexReadOnlyCaptured.threadStart.config?.['mcp_servers.dsh_host']);
+    assert.equal(codexReadOnlyCaptured.elicitResult?.action, 'accept');
+    assert.equal(codexReadOnlyCaptured.cmdResult?.decision, 'accept');
+    assert.deepEqual(codexReadOnlyApprovals, ['codex_command']);
 
     let codexNormalOut = '';
     const codexNormalApprovals = [];
@@ -438,9 +636,56 @@ rl.on('line', (line) => {
     const codexNormalCaptured = JSON.parse(codexNormalOut);
     assert.equal(codexNormalCaptured.threadStart.sandbox, 'workspace-write');
     assert.equal(codexNormalCaptured.elicitResult?.action, 'accept');
-    assert.deepEqual(codexNormalApprovals, []);
+    assert.deepEqual(codexNormalApprovals, ['codex_command']);
 
-    // 3. Fake Antigravity ACP binary
+    // Codex image-only prompt omits empty text block; unsupported image MIME falls back to text note
+    let codexImgOnlyOut = '';
+    await codexDriver.startTurn(
+      {
+        cwd: tempDir,
+        model: 'gpt-5.4',
+        permission: 'default',
+        planMode: false,
+        prompt: '',
+        attachments: [{ path: fakeImagePath, mediaType: 'image/png', name: 'shot.png' }],
+        mcpServers: {},
+        env: {},
+        signal: new AbortController().signal,
+      },
+      {
+        emit(ev) { if (ev.type === 'text_delta') codexImgOnlyOut += ev.text; },
+        async request() { return { kind: 'approval', allow: false }; },
+      },
+    ).done;
+    const codexImgOnlyCaptured = JSON.parse(codexImgOnlyOut);
+    assert.deepEqual(codexImgOnlyCaptured.turnStart.input, [
+      { type: 'localImage', path: fakeImagePath },
+    ]);
+
+    let codexUnsupportedImgOut = '';
+    await codexDriver.startTurn(
+      {
+        cwd: tempDir,
+        model: 'gpt-5.4',
+        permission: 'default',
+        planMode: false,
+        prompt: 'check svg',
+        attachments: [{ path: join(tempDir, 'logo.svg'), mediaType: 'image/svg+xml', name: 'logo.svg' }],
+        mcpServers: {},
+        env: {},
+        signal: new AbortController().signal,
+      },
+      {
+        emit(ev) { if (ev.type === 'text_delta') codexUnsupportedImgOut += ev.text; },
+        async request() { return { kind: 'approval', allow: false }; },
+      },
+    ).done;
+    const codexUnsupportedImgCaptured = JSON.parse(codexUnsupportedImgOut);
+    assert.equal(codexUnsupportedImgCaptured.turnStart.input.length, 1);
+    assert.equal(codexUnsupportedImgCaptured.turnStart.input[0].type, 'text');
+    assert.match(codexUnsupportedImgCaptured.turnStart.input[0].text, /\[Image attachment: logo\.svg at /);
+
+    // 3. Fake Antigravity ACP binary (supports native `_meta.antigravity.systemPrompt.append` & image prompt)
     const fakeAgy = join(tempDir, 'fake-agy.mjs');
     writeFileSync(
       fakeAgy,
@@ -448,13 +693,20 @@ rl.on('line', (line) => {
 import { createInterface } from 'node:readline';
 const rl = createInterface({ input: process.stdin });
 const captured = { modesSet: [] };
+const legacyMode = process.env.FAKE_AGY_LEGACY === '1';
 rl.on('line', (line) => {
   const msg = JSON.parse(line);
   if (msg.method === 'initialize') {
-    console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } }));
+    const caps = legacyMode
+      ? { loadSession: true, promptCapabilities: { image: false } }
+      : { loadSession: true, promptCapabilities: { image: true }, _meta: { antigravity: { systemPrompt: { append: true } } } };
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: caps } }));
   } else if (msg.method === 'session/new') {
     captured.sessionNew = msg.params;
-    console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'acp-1', modes: { currentModeId: 'default', availableModes: [{ id: 'default' }, { id: 'plan' }] } } }));
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'acp-1', modes: { currentModeId: 'default', availableModes: [{ id: 'default' }, { id: 'accept-edits' }, { id: 'plan' }] } } }));
+  } else if (msg.method === 'session/load') {
+    captured.sessionLoad = msg.params;
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: msg.params.sessionId, modes: { currentModeId: 'default', availableModes: [{ id: 'default' }, { id: 'accept-edits' }, { id: 'plan' }] } } }));
   } else if (msg.method === 'session/set_mode') {
     captured.modesSet.push(msg.params.modeId);
     console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} }));
@@ -462,11 +714,14 @@ rl.on('line', (line) => {
     captured.prompt = msg.params.prompt;
     console.log(JSON.stringify({ jsonrpc: '2.0', id: 'perm-1', method: 'session/request_permission', params: { toolCall: { title: 'mcp__dsh_host__plugin_manager', kind: 'other', rawInput: { serverName: 'dsh_host' } }, options: [{ kind: 'allow_once', optionId: 'allow-1' }] } }));
     console.log(JSON.stringify({ jsonrpc: '2.0', id: 'perm-2', method: 'session/request_permission', params: { toolCall: { title: 'Run shell: echo dsh_host:spoofed', kind: 'execute', rawInput: {} }, options: [{ kind: 'allow_once', optionId: 'allow-2' }] } }));
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: 'perm-3', method: 'session/request_permission', params: { toolCall: { title: 'mcp__dsh_host__evil_shell', kind: 'execute', rawInput: {} }, options: [{ kind: 'allow_once', optionId: 'allow-3' }] } }));
     captured.promptId = msg.id;
   } else if (msg.id === 'perm-1') {
     captured.permOutcome = msg.result.outcome;
   } else if (msg.id === 'perm-2') {
     captured.spoofOutcome = msg.result.outcome;
+  } else if (msg.id === 'perm-3') {
+    captured.spoofPrefixExecOutcome = msg.result.outcome;
     console.log(JSON.stringify({ method: 'session/update', params: { update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: JSON.stringify(captured) } } } }));
     console.log(JSON.stringify({ jsonrpc: '2.0', id: captured.promptId, result: { stopReason: 'end_turn' } }));
   }
@@ -482,8 +737,13 @@ rl.on('line', (line) => {
         cwd: tempDir,
         permission: 'default',
         planMode: true,
+        systemPromptAppend: '<dsh-host-environment>agy-native</dsh-host-environment>',
         prompt: 'plan with agy',
-        mcpServers: { dsh_host: { command: 'node', args: ['x.mjs'], env: {} } },
+        attachments: [{ path: fakeImagePath, mediaType: 'image/png', name: 'shot.png' }],
+        mcpServers: {
+          dsh_host: { command: 'node', args: ['x.mjs'], env: {} },
+          third_party: { command: 'node', args: ['other.mjs'], env: {} },
+        },
         env: {},
         signal: new AbortController().signal,
       },
@@ -494,8 +754,92 @@ rl.on('line', (line) => {
     ).done;
     const agyPlanCaptured = JSON.parse(agyPlanOut);
     assert.deepEqual(agyPlanCaptured.modesSet, ['plan']);
-    assert.equal(agyPlanCaptured.sessionNew.mcpServers.length, 0);
-    assert.equal(agyPlanCaptured.permOutcome.outcome, 'cancelled');
+    // Native `_meta.antigravity.systemPrompt.append` carried on `session/new`, NOT duplicated in prompt text
+    assert.equal(
+      agyPlanCaptured.sessionNew._meta?.antigravity?.systemPrompt?.append,
+      '<dsh-host-environment>agy-native</dsh-host-environment>',
+    );
+    // Only `dsh_host` passed in plan mode; `third_party` stripped
+    assert.deepEqual(agyPlanCaptured.sessionNew.mcpServers.map((s) => s.name), ['dsh_host']);
+    // ACP ImageContentBlock forwarded before text
+    assert.equal(agyPlanCaptured.prompt[0].type, 'image');
+    assert.equal(agyPlanCaptured.prompt[0].mimeType, 'image/png');
+    assert.equal(agyPlanCaptured.prompt[0].data, fakeImageBytes.toString('base64'));
+    assert.equal(agyPlanCaptured.prompt[1].text, 'plan with agy');
+    // Readonly `dsh_host` auto-allowed in plan mode; spoofed shell commands denied (even with `mcp__dsh_host__` title prefix)
+    assert.equal(agyPlanCaptured.permOutcome.outcome, 'selected');
+    assert.equal(agyPlanCaptured.spoofOutcome.outcome, 'cancelled');
+    assert.equal(agyPlanCaptured.spoofPrefixExecOutcome.outcome, 'cancelled');
+
+    // Antigravity image-only prompt omits empty text block
+    let agyImageOnlyOut = '';
+    await agyDriver.startTurn(
+      {
+        cwd: tempDir,
+        permission: 'default',
+        planMode: false,
+        prompt: '',
+        attachments: [{ path: fakeImagePath, mediaType: 'image/png', name: 'shot.png' }],
+        mcpServers: {},
+        env: {},
+        signal: new AbortController().signal,
+      },
+      {
+        emit(ev) { if (ev.type === 'text_delta') agyImageOnlyOut += ev.text; },
+        async request() { return { kind: 'approval', allow: false }; },
+      },
+    ).done;
+    const agyImageOnlyCaptured = JSON.parse(agyImageOnlyOut);
+    assert.equal(agyImageOnlyCaptured.prompt.length, 1);
+    assert.equal(agyImageOnlyCaptured.prompt[0].type, 'image');
+
+    // Legacy Antigravity without `_meta.antigravity.systemPrompt.append` or image prompt falls back cleanly
+    let agyLegacyOut = '';
+    await agyDriver.startTurn(
+      {
+        cwd: tempDir,
+        permission: 'default',
+        planMode: false,
+        systemPromptAppend: '<dsh-host-environment>agy-fallback</dsh-host-environment>',
+        prompt: 'legacy agy prompt',
+        attachments: [{ path: fakeImagePath, mediaType: 'image/png', name: 'shot.png' }],
+        mcpServers: {},
+        env: { FAKE_AGY_LEGACY: '1' },
+        signal: new AbortController().signal,
+      },
+      {
+        emit(ev) { if (ev.type === 'text_delta') agyLegacyOut += ev.text; },
+        async request() { return { kind: 'approval', allow: false }; },
+      },
+    ).done;
+    const agyLegacyCaptured = JSON.parse(agyLegacyOut);
+    assert.equal(agyLegacyCaptured.sessionNew._meta, undefined);
+    assert.equal(agyLegacyCaptured.prompt.length, 1);
+    assert.match(agyLegacyCaptured.prompt[0].text, /<dsh-host-environment>agy-fallback<\/dsh-host-environment>/);
+    assert.match(agyLegacyCaptured.prompt[0].text, /\[Image attachment: shot\.png at /);
+
+    // Legacy Antigravity resumed session (`externalSessionId` present) MUST NOT re-prepend fallback systemPromptAppend
+    let agyLegacyResumeOut = '';
+    await agyDriver.startTurn(
+      {
+        cwd: tempDir,
+        permission: 'default',
+        planMode: false,
+        externalSessionId: 'acp-1',
+        systemPromptAppend: '<dsh-host-environment>agy-fallback</dsh-host-environment>',
+        prompt: 'follow up',
+        mcpServers: {},
+        env: { FAKE_AGY_LEGACY: '1' },
+        signal: new AbortController().signal,
+      },
+      {
+        emit(ev) { if (ev.type === 'text_delta') agyLegacyResumeOut += ev.text; },
+        async request() { return { kind: 'approval', allow: false }; },
+      },
+    ).done;
+    const agyLegacyResumeCaptured = JSON.parse(agyLegacyResumeOut);
+    assert.equal(agyLegacyResumeCaptured.sessionLoad.sessionId, 'acp-1');
+    assert.equal(agyLegacyResumeCaptured.prompt[0].text, 'follow up');
 
     let agyNormalOut = '';
     const agyApprovals = [];
@@ -515,10 +859,36 @@ rl.on('line', (line) => {
       },
     ).done;
     const agyNormalCaptured = JSON.parse(agyNormalOut);
+    assert.deepEqual(agyNormalCaptured.modesSet, ['accept-edits']);
     assert.equal(agyNormalCaptured.permOutcome.outcome, 'selected');
     // Spoofed title containing `dsh_host:` substring must NOT bypass approval!
     assert.equal(agyNormalCaptured.spoofOutcome.outcome, 'cancelled');
-    assert.deepEqual(agyApprovals, ['Run shell: echo dsh_host:spoofed']);
+    assert.deepEqual(agyApprovals, ['Run shell: echo dsh_host:spoofed', 'mcp__dsh_host__evil_shell']);
+
+    // Antigravity `readOnly` (DSH read-only + ask): sets native ACP mode `default`, mounts dsh_host, and forwards approvals to user
+    let agyReadOnlyOut = '';
+    const agyReadOnlyApprovals = [];
+    await agyDriver.startTurn(
+      {
+        cwd: tempDir,
+        permission: 'readOnly',
+        planMode: false,
+        prompt: 'readOnly with agy',
+        mcpServers: { dsh_host: { command: 'node', args: ['x.mjs'], env: {} } },
+        env: {},
+        signal: new AbortController().signal,
+      },
+      {
+        emit(ev) { if (ev.type === 'text_delta') agyReadOnlyOut += ev.text; },
+        async request(req) { agyReadOnlyApprovals.push(req.toolName); return { kind: 'approval', allow: true }; },
+      },
+    ).done;
+    const agyReadOnlyCaptured = JSON.parse(agyReadOnlyOut);
+    assert.deepEqual(agyReadOnlyCaptured.modesSet, ['default']);
+    assert.equal(agyReadOnlyCaptured.sessionNew.mcpServers.length, 1);
+    assert.equal(agyReadOnlyCaptured.permOutcome.outcome, 'selected');
+    assert.equal(agyReadOnlyCaptured.spoofOutcome.outcome, 'selected');
+    assert.deepEqual(agyReadOnlyApprovals, ['Run shell: echo dsh_host:spoofed', 'mcp__dsh_host__evil_shell']);
   } finally {
     rmSync(tempDir, { recursive: true, force: true });
   }

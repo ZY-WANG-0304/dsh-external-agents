@@ -235,16 +235,20 @@ export async function buildDshHostEnvironmentBlock(params) {
 
   if (mcpBridged && bridgedTools.length > 0) {
     const toolNamesPreview = bridgedTools.map((t) => t.name).join(', ');
-    lines.push(
-      `- Use the \`${mcpServerName}\` MCP server for DSH host operations (plugins, skills, schedules, goals, subagents, user-installed DSH plugin tools, etc.) instead of manually editing \`~/.dsh\` configuration files.`,
-      `- Available \`${mcpServerName}\` host tools for this turn: ${toolNamesPreview}.`,
-    );
+    if (turnContext.planMode) {
+      lines.push(
+        `- Plan mode is active: inspect and produce a concrete plan without mutating files or host state. Only read-only \`${mcpServerName}\` host tools are available during planning: ${toolNamesPreview}.`,
+      );
+    } else {
+      lines.push(
+        `- Use the \`${mcpServerName}\` MCP server for DSH host operations (plugins, skills, schedules, goals, subagents, user-installed DSH plugin tools, etc.) instead of manually editing \`~/.dsh\` configuration files.`,
+        `- Available \`${mcpServerName}\` host tools for this turn: ${toolNamesPreview}.`,
+      );
+    }
   } else if (turnContext.planMode) {
     lines.push(
       '- Plan mode is active: inspect and produce a concrete plan without mutating files or host state. Wait for the user to disable plan mode before implementing.',
     );
-  } else if (turnContext.permission === 'readOnly') {
-    lines.push('- Read-only permission mode is active: host mutation tools are unavailable.');
   }
 
   const facts = [];
