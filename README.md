@@ -11,6 +11,7 @@ This pnpm workspace contains 4 publishable packages (and optionally pairs with t
 2. **`dsh-hybrid-agent-loop`** (`packages/dsh-hybrid-agent-loop`) — Core loop & `ctx.externalAgents` registry
    - Drop-in replacement for `@deepseek-ai/dsh-agent-loop` exposing `ctx.externalAgents` (`contractVersion = 1`, `supportedContractVersions = [1]`):
      - `registerDriver(driver, options)`: binds any zero-`@deepseek-ai/*` `ExternalAgentDriver` v1 to the caller plugin's Cordis `ctx.effect`, registering an independent virtual `LlmAdapter` route per driver, emitting `external-agent/driver-changed` (`registered` / `models-updated` / `unregistered`), and exposing `/api/dsh-external-agents/drivers` for dynamic web UI discovery.
+    - `runtimeKit`: exposes zero-DSH CLI utilities (`searchPaths`, `findBinaryExecutable`, `stopProcess`, `spawnJsonLineProcess`) directly on `ctx.externalAgents.runtimeKit` so standalone third-party drivers can avoid hard package imports even when symlinked locally.
      - `registerTurnContributor(contributor)`: composes per-turn MCP servers, environment variables, system prompt appends, and prompt prefixes using a pure, frozen `turnContext` (`sessionId`, `cwd`, `permission`, `isResuming`, `agentPresetId`, `planMode`, `driverId`, `providerId`, `capabilities`, `signal`, `addMcpServer`, `addEnv`, `prependPrompt`, `appendSystemPrompt`) with guaranteed LIFO cleanup on turn end or partial failure.
      - Native LLM providers run the standard DSH ReAct loop.
      - External CLI providers dispatch DSH's standard `agent/pre-step` waterfall hook before running `executeExternalCliTurn`, read DSH's active Plan Mode & Agent Preset state, emit strictly compliant DSH Session Format V4 timelines, live `agent/assistant-stream` frames, native `ctx.approval.request` prompts, live `ctx.sandboxPolicy` permission mapping, Codex live `turn/steer`, durable `plugin:dsh-external-agents/cli-binding` watermarks (including `planMode`), and full/incremental `<conversation-handoff>` when switching between engines mid-session.
@@ -48,7 +49,8 @@ export function apply(ctx) {
     contractVersion: 1,
     id: 'my-agent',
     provider: { id: 'local-my-agent', displayName: 'My Agent CLI' },
-    ui: { shortLabel: 'MyAgent', iconSvg: '<svg ...>...</svg>', order: 50 },
+    // Provide either `iconUrl` (`data:image/png;base64,...`) or `iconSvg` (use explicit colors, not `currentColor`).
+    ui: { shortLabel: 'MyAgent', iconUrl: 'data:image/png;base64,...', order: 50 },
     capabilities: {
       resume: true,
       steer: false,
@@ -64,6 +66,7 @@ export function apply(ctx) {
     },
     startTurn(input, sink) {
       const done = (async () => {
+        // `session_bound` accepts `sessionId` (preferred) or `externalSessionId`
         sink.emit({ type: 'session_bound', sessionId: 'thread-1' });
         sink.emit({ type: 'text_delta', text: 'Hello from My Agent!' });
       })();
@@ -72,6 +75,8 @@ export function apply(ctx) {
   });
 }
 ```
+
+Tip: use `ctx.externalAgents.runtimeKit` (`findBinaryExecutable`, `spawnJsonLineProcess`, `stopProcess`, `searchPaths`) inside `apply(ctx)` if you want a completely dependency-free driver package.
 
 ## Installation
 
