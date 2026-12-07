@@ -298,3 +298,154 @@ test('DSH app-boot loads dsh-external-agents over @deepseek-ai/dsh-base without 
     rmSync(tempRoot, { recursive: true, force: true });
   }
 });
+
+test('DSH web-app ptc preset bridges host tools directly through Cordis Service Proxy & initiator scope', async () => {
+  const tempRoot = mkdtempSync(join(tmpdir(), 'dsh-web-ptc-boot-'));
+  const home = join(tempRoot, 'dsh-home');
+  const workspaceDir = join(tempRoot, 'workspace');
+  const profileDir = join(home, 'profiles', 'web-ptc-test');
+  const prevHome = process.env.DSH_HOME;
+  mkdirSync(workspaceDir, { recursive: true });
+  mkdirSync(profileDir, { recursive: true });
+  process.env.DSH_HOME = home;
+
+  try {
+    initProfile(profileDir, ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app']);
+    linkSuiteIntoProfile(profileDir, { enableBundle: true });
+
+    const baseYml = join(profileDir, 'cordis.yml');
+    writeFileSync(baseYml, '[]\n');
+    const profile = {
+      name: 'web-ptc-test',
+      dir: profileDir,
+      patchPath: join(profileDir, 'cordis.patch.yml'),
+      installAnchor: DSH_INSTALL_ANCHOR,
+      cwd: workspaceDir,
+      home,
+      startedBundles: ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app', 'dsh-external-agents'],
+      managedBundles: [],
+      telemetryDisabledEnv: '1',
+      overlays: [
+        { id: 'session-telemetry-otel', disabled: true },
+        { id: 'hmr', disabled: true },
+        { id: 'web-startup', disabled: true },
+        { id: 'webserver', config: { host: '127.0.0.1', port: 0 } },
+        { id: 'web-runtime', config: { openBrowser: false, printUrl: false } },
+        { id: 'external-agent-codex', config: { discoverOnStart: false, exposeUnavailable: true } },
+        { id: 'external-agent-claude', config: { discoverOnStart: false, exposeUnavailable: true } },
+        { id: 'external-agent-antigravity', config: { discoverOnStart: false, exposeUnavailable: true } },
+        { id: 'sandbox-policy', config: { mode: 'workspace-write', workspaceRoot: workspaceDir } },
+      ],
+    };
+
+    const loaded = loadProfileDirectory('web-ptc-test', profileDir, DSH_INSTALL_ANCHOR);
+    const resolution = await createRuntimeResolution({
+      installAnchor: DSH_INSTALL_ANCHOR,
+      profile: loaded,
+      home,
+    });
+
+    const ctx = await boot(
+      'web-ptc-test',
+      baseYml,
+      readProfilePatches('web-ptc-test', profile),
+      async (ctx) => {
+        ctx.provide('profileContext', profile);
+        ctx.provide('webStartup', {
+          host: '127.0.0.1',
+          port: 0,
+          openBrowser: false,
+          publicUrl: undefined,
+          tls: undefined,
+          trustProxy: false,
+          allowedOrigins: [],
+        });
+        await ctx.plugin(PluginPackages, { resolution }).await();
+      },
+    );
+
+    try {
+      let captured = null;
+      const disposeMockDriver = ctx.externalAgents.registerDriver(
+        {
+          contractVersion: 1,
+          id: 'mock-web-ptc-claude',
+          provider: { id: 'local-mock-web-ptc-claude', displayName: 'Mock Web PTC Claude' },
+          capabilities: { mcpServers: true, systemPromptAppend: true, permissions: ['readOnly', 'default', 'full'] },
+          initialModels: [{ id: 'default', name: 'Mock Default' }],
+          startTurn(input, sink) {
+            const done = (async () => {
+              const hostMcp = input.mcpServers?.dsh_host;
+              assert.ok(hostMcp, 'dsh_host MCP server should be attached in real ptc preset');
+              const sched = await queryMcpHost(hostMcp, { name: 'schedule_list', args: {} });
+              const goal = await queryMcpHost(hostMcp, { name: 'get_goal', args: {} });
+              captured = {
+                tools: sched.tools,
+                scheduleResult: sched.callResult,
+                goalResult: goal.callResult,
+              };
+              sink.emit({ type: 'text_delta', text: 'PTC host bridge call succeeded' });
+            })();
+            return { done };
+          },
+        },
+        { discoverOnStart: false, exposeUnavailable: true },
+      );
+
+      const sessionController = ctx.get('sessionController');
+      assert.ok(sessionController, 'sessionController should be mounted by dsh-web-app');
+      const created = await sessionController.create({ cwd: workspaceDir, agentPreset: 'ptc' });
+      await sessionController.selectModel({
+        sessionId: created.sessionId,
+        provider: 'local-mock-web-ptc-claude',
+        model: 'default',
+      });
+
+      const agent = ctx.agents.get(created.sessionId);
+      assert.equal(ctx.get('agentPresets')?.composedPreset(agent.ctx), 'ptc');
+
+      // Confirm the real PtcExecutor is active on this preset and rejects direct schedule_list calls
+      const bridge = ctx.get('externalHostBridge');
+      const toolsService = bridge.resolveToolsService(agent);
+      const ptcDirectCheck = await toolsService.execute({
+        calls: [{ id: 'ptc_direct_check', name: 'schedule_list', arguments: '{}' }],
+        signal: new AbortController().signal,
+        agent,
+      });
+      assert.equal(ptcDirectCheck.results?.[0]?.result?.isError, true);
+      assert.match(
+        ptcDirectCheck.results?.[0]?.result?.error?.message || '',
+        /only `run_code` is callable directly/,
+      );
+      assert.ok(
+        bridge.getDirectPipeline(agent, toolsService),
+        'getDirectPipeline must unwrap Cordis service proxies and return a direct pipeline',
+      );
+
+      agent.followup(
+        createUserMessage({
+          content: [{ type: 'text', text: 'Verify direct dsh_host call in real ptc preset' }],
+          source: { kind: 'user' },
+        }),
+      );
+      await agent.whenIdle();
+
+      assert.ok(captured, 'mock driver should have queried dsh_host');
+      assert.equal(captured.tools.includes('schedule_list'), true);
+      assert.equal(captured.tools.includes('skill'), true);
+      assert.equal(captured.tools.includes('run_code'), false);
+      assert.equal(captured.scheduleResult?.isError ?? false, false);
+      assert.match(captured.scheduleResult?.content?.[0]?.text || '', /"items":\[\]/);
+      assert.equal(captured.goalResult?.isError ?? false, false);
+      assert.match(captured.goalResult?.content?.[0]?.text || '', /"goal":null/);
+
+      disposeMockDriver();
+    } finally {
+      await ctx.fiber.dispose();
+    }
+  } finally {
+    if (prevHome === undefined) delete process.env.DSH_HOME;
+    else process.env.DSH_HOME = prevHome;
+    rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
