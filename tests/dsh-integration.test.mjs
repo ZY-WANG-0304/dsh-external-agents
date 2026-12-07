@@ -7,7 +7,7 @@
  *   - `dsh-external-agent-providers`
  *   - `dsh-hybrid-agent-loop`
  *   - `dsh-turn-rollback`
- *   - `dsh-external-subagent-bridge`
+ *   - `dsh-external-host-bridge`
  *
  * Verifies:
  *   1. Native `ctx.llm.listModels()` and `resolveModel()` expose external CLI providers & efforts.
@@ -21,10 +21,11 @@
  */
 
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createInterface } from 'node:readline';
 import test from 'node:test';
 import { Context } from '@deepseek-ai/cordis';
 import AgentRegistry from '@deepseek-ai/dsh-agent';
@@ -41,7 +42,7 @@ import * as AntigravityDriverPlugin from '../packages/dsh-external-agent-provide
 import * as ClaudeDriverPlugin from '../packages/dsh-external-agent-providers/src/claude-plugin.mjs';
 import * as CodexDriverPlugin from '../packages/dsh-external-agent-providers/src/codex-plugin.mjs';
 import * as ExternalAgentUiPlugin from '../packages/dsh-external-agent-providers/src/index.mjs';
-import CodingOrchestratorBridgeService from '../packages/dsh-external-subagent-bridge/src/index.mjs';
+import ExternalHostBridgeService from '../packages/dsh-external-host-bridge/src/index.mjs';
 import HybridAgentLoop, {
   CLI_BINDING_RECORD_TYPE,
   readCliBinding,
@@ -228,7 +229,7 @@ async function bootTestHarness(workspaceDir, sessionsDir, { loadBuiltinSubpathPl
     ctx.plugin(AgentRegistry),
     ctx.plugin(SandboxPolicyService, { mode: 'workspace-write', workspaceRoot: workspaceDir }),
     ctx.plugin(ApprovalService, { policy: 'ask' }),
-    ctx.plugin(CodingOrchestratorBridgeService, { enabled: true }),
+    ctx.plugin(ExternalHostBridgeService, { enabled: true }),
     ctx.plugin(HybridAgentLoop, { agents: [] }),
     ctx.plugin(ExternalAgentUiPlugin),
     ctx.plugin(TurnRollbackService, { enabled: true }),
@@ -1051,6 +1052,637 @@ test('registerDriver rolls back on LLM conflict, sanitizes model metadata, and s
 
       disposeDriver();
       await handle.dispose();
+    } finally {
+      await ctx.fiber.dispose();
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+async function queryMcpStdio(serverConfig, call) {
+  const child = spawn(serverConfig.command, serverConfig.args, {
+    env: { ...process.env, ...serverConfig.env },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  try {
+    const lines = createInterface({ input: child.stdout });
+    const pending = [];
+    const responses = [];
+    lines.on('line', (line) => {
+      const parsed = JSON.parse(line);
+      if (pending.length > 0) pending.shift()(parsed);
+      else responses.push(parsed);
+    });
+    const nextResponse = () =>
+      responses.length > 0
+        ? Promise.resolve(responses.shift())
+        : new Promise((resolve) => pending.push(resolve));
+
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }) + '\n');
+    await nextResponse();
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }) + '\n');
+    const listRes = await nextResponse();
+    let callRes = null;
+    if (call) {
+      child.stdin.write(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: 3,
+          method: 'tools/call',
+          params: { name: call.name, arguments: call.args ?? {} },
+        }) + '\n',
+      );
+      callRes = await nextResponse();
+    }
+    lines.close();
+    return {
+      tools: listRes.result?.tools || [],
+      callResult: callRes?.result ?? null,
+    };
+  } finally {
+    child.kill();
+  }
+}
+
+test('dsh_host dynamically bridges Preset/custom tools, skips minimal preset, executes via ctx.tools with single approval, deduplicates <dsh-host-environment>, and passes Plan mode', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-host-bridge-it-'));
+  const workspaceDir = join(root, 'workspace');
+  const sessionsDir = join(root, 'sessions');
+  try {
+    mkdirSync(workspaceDir, { recursive: true });
+    const { ctx } = await bootTestHarness(workspaceDir, sessionsDir);
+    try {
+      const textOutput = {
+        schema: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'], additionalProperties: false },
+        render: (_args, out) => [{ type: 'text', text: out.text }],
+      };
+      // Register a mix of overlapping local tools (must be filtered out) + DSH host & custom user tools (must be bridged)
+      ctx.tools.register({
+        name: 'bash',
+        description: 'Run shell command',
+        parameters: { type: 'object', properties: { command: { type: 'string' } }, required: ['command'], additionalProperties: false },
+        output: textOutput,
+        execute: async () => ({ text: 'bash-ran' }),
+      });
+      ctx.tools.register({
+        name: 'read',
+        description: 'Read local file',
+        parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'], additionalProperties: false },
+        output: textOutput,
+        execute: async () => ({ text: 'read-ran' }),
+      });
+      ctx.tools.register({
+        name: 'plugin_manager',
+        description: 'Manage DSH plugins',
+        parameters: { type: 'object', properties: { action: { type: 'string' } }, required: ['action'], additionalProperties: false },
+        output: textOutput,
+        execute: async ({ action }) => ({ text: `plugin_manager:${action}` }),
+      });
+      ctx.tools.register({
+        name: 'skill',
+        description: 'Load a DSH skill',
+        parameters: { type: 'object', properties: { name: { type: 'string' } }, required: ['name'], additionalProperties: false },
+        output: textOutput,
+        execute: async ({ name }) => ({ text: `skill:${name}` }),
+      });
+      ctx.tools.register({
+        name: 'session_search',
+        description: 'Search past sessions',
+        parameters: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'], additionalProperties: false },
+        output: textOutput,
+        execute: async ({ query }) => ({ text: `session_search:${query}` }),
+      });
+      const customToolCalls = [];
+      ctx.tools.register({
+        name: 'acme.deploy:prod',
+        description: 'Custom user plugin tool requiring native DSH approval',
+        parameters: { type: 'object', properties: { target: { type: 'string' } }, required: ['target'], additionalProperties: false },
+        output: textOutput,
+        execute: async ({ target }, execCtx) => {
+          customToolCalls.push(target);
+          const outcome = await ctx.approval.request({
+            agent: execCtx.agent,
+            toolName: 'acme.deploy:prod',
+            reason: `Deploy to ${target}`,
+            signal: execCtx.signal,
+          });
+          return { text: `deployed:${target}:${outcome}` };
+        },
+      });
+
+      // Provide a mock skill registry & preset/planMode services on ctx to exercise all host-context & Plan mode paths
+      let planActive = false;
+      let activePreset = 'standard';
+      ctx.provide('skills', {
+        list: async () => [
+          { name: 'dsh-doc', description: 'Search and read DeepSeek Harness documentation' },
+        ],
+      });
+      ctx.provide('planMode', {
+        selectedActive: () => planActive,
+        loggedActive: () => planActive,
+      });
+      ctx.provide('agentPresets', {
+        composedPreset: () => activePreset,
+        presetForSession: () => activePreset,
+        serviceFor: (_agent, serviceName) => ctx.get(serviceName),
+      });
+      // Add a non-default preset persona + custom plugin prompt section + skipped tool:bash section
+      ctx.systemPrompt.section({
+        name: 'custom:release-policy',
+        order: 20,
+        text: 'Use acme.deploy:prod for production rollouts.',
+      });
+      ctx.systemPrompt.section({
+        name: 'tool:bash',
+        order: 30,
+        text: 'SHOULD_NOT_LEAK_EXCLUDED_BASH_DOC',
+      });
+      ctx.systemPrompt.section({
+        name: 'tools:ptc-only',
+        order: 31,
+        text: 'SHOULD_NOT_LEAK_PTC_ONLY',
+      });
+      ctx.systemPrompt.section({
+        name: 'tools:sdk',
+        order: 32,
+        text: 'SHOULD_NOT_LEAK_PTC_SDK',
+      });
+      ctx.systemPrompt.section({
+        name: 'context:file-reference',
+        order: 33,
+        text: 'SHOULD_NOT_LEAK_FILE_REF',
+      });
+      ctx.systemPrompt.section({
+        name: 'ui:deliverable-file-references',
+        order: 34,
+        text: 'SHOULD_NOT_LEAK_DELIVERABLE',
+      });
+      ctx.systemPrompt.section({
+        name: 'tool:session-query',
+        order: 35,
+        text: 'Use session_search to inspect past DSH sessions.',
+      });
+
+      const nativeApprovals = [];
+      ctx.on('approval/request', async (req) => {
+        nativeApprovals.push(req.toolName);
+        return 'allowed-once';
+      });
+
+      // Driver A: supports systemPromptAppend (like Claude/Codex)
+      const driverACalls = [];
+      const disposeA = ctx.externalAgents.registerDriver(
+        {
+          contractVersion: 1,
+          id: 'driver-a',
+          provider: { id: 'local-driver-a', displayName: 'Driver A' },
+          capabilities: {
+            resume: true,
+            mcpServers: true,
+            systemPromptAppend: true,
+            permissions: ['readOnly', 'default', 'full'],
+          },
+          initialModels: [{ id: 'a-1', name: 'A-1' }],
+          startTurn(input, sink) {
+            const done = (async () => {
+              let mcpList = null;
+              let mcpCall = null;
+              if (input.mcpServers?.dsh_host) {
+                const queried = await queryMcpStdio(
+                  input.mcpServers.dsh_host,
+                  driverACalls.length === 0
+                    ? { name: 'acme_deploy_prod', args: { target: 'canary' } }
+                    : null,
+                );
+                mcpList = queried.tools.map((t) => t.name);
+                mcpCall = queried.callResult;
+              }
+              driverACalls.push({
+                prompt: input.prompt,
+                systemPromptAppend: input.systemPromptAppend || '',
+                planMode: input.planMode,
+                externalSessionId: input.externalSessionId,
+                hasHostMcp: Boolean(input.mcpServers?.dsh_host),
+                mcpList,
+                mcpCall,
+              });
+              sink.emit({ type: 'session_bound', sessionId: `driver-a-sess-${input.planMode ? 'plan' : 'norm'}` });
+              sink.emit({ type: 'text_delta', text: 'Driver A turn complete' });
+            })();
+            return { done };
+          },
+        },
+        { discoverOnStart: false, exposeUnavailable: true },
+      );
+
+      // Driver B: does NOT support systemPromptAppend (like Antigravity / third-party fallback)
+      const driverBCalls = [];
+      const disposeB = ctx.externalAgents.registerDriver(
+        {
+          contractVersion: 1,
+          id: 'driver-b',
+          provider: { id: 'local-driver-b', displayName: 'Driver B' },
+          capabilities: {
+            resume: true,
+            mcpServers: true,
+            systemPromptAppend: false,
+            permissions: ['default', 'full'],
+          },
+          initialModels: [{ id: 'b-1', name: 'B-1' }],
+          startTurn(input, sink) {
+            driverBCalls.push({
+              prompt: input.prompt,
+              systemPromptAppend: input.systemPromptAppend,
+              planMode: input.planMode,
+              hasHostMcp: Boolean(input.mcpServers?.dsh_host),
+            });
+            sink.emit({ type: 'session_bound', sessionId: 'driver-b-sess-1' });
+            sink.emit({ type: 'text_delta', text: 'Driver B turn complete' });
+            return { done: Promise.resolve() };
+          },
+        },
+        { discoverOnStart: false, exposeUnavailable: true },
+      );
+
+      // 1. Standard preset Turn 1 on Driver A: dsh_host exposes plugin_manager, skill, acme_deploy_prod (NOT bash/read)
+      const sessionId = SessionId('host-bridge-standard-1');
+      const handle = await ctx.agents.create({
+        sessionId,
+        meta: { cwd: workspaceDir },
+        agentOptions: { provider: 'local-driver-a', model: 'a-1' },
+      });
+      handle.agent.followup(userTextMessage('Deploy canary via host tool'));
+      await handle.agent.whenIdle();
+
+      assert.equal(driverACalls.length, 1);
+      assert.equal(driverACalls[0].hasHostMcp, true);
+      assert.equal(driverACalls[0].planMode, false);
+      assert.deepEqual(driverACalls[0].mcpList.sort(), ['acme_deploy_prod', 'plugin_manager', 'session_search', 'skill']);
+      assert.equal(driverACalls[0].mcpCall?.content?.[0]?.text, 'deployed:canary:allowed-once');
+      assert.deepEqual(customToolCalls, ['canary']);
+      // Native DSH approval fired exactly once (no double approval)
+      assert.deepEqual(nativeApprovals, ['acme.deploy:prod']);
+      // <dsh-host-environment> delivered via systemPromptAppend (NOT duplicated in user prompt)
+      assert.match(driverACalls[0].systemPromptAppend, /<dsh-host-environment>/);
+      assert.match(driverACalls[0].systemPromptAppend, /dsh-doc/);
+      assert.match(driverACalls[0].systemPromptAppend, /Test Harness/);
+      assert.match(driverACalls[0].systemPromptAppend, /custom:release-policy/);
+      assert.match(driverACalls[0].systemPromptAppend, /Use session_search to inspect past DSH sessions/);
+      assert.doesNotMatch(driverACalls[0].systemPromptAppend, /SHOULD_NOT_LEAK_EXCLUDED_BASH_DOC/);
+      assert.doesNotMatch(driverACalls[0].systemPromptAppend, /SHOULD_NOT_LEAK_PTC_ONLY/);
+      assert.doesNotMatch(driverACalls[0].systemPromptAppend, /SHOULD_NOT_LEAK_PTC_SDK/);
+      assert.doesNotMatch(driverACalls[0].systemPromptAppend, /SHOULD_NOT_LEAK_FILE_REF/);
+      assert.doesNotMatch(driverACalls[0].systemPromptAppend, /SHOULD_NOT_LEAK_DELIVERABLE/);
+      assert.doesNotMatch(driverACalls[0].prompt, /<dsh-host-environment>/);
+
+      // 2. Resumed Turn 2 on Driver A (systemPromptAppend: true): MUST still pass systemPromptAppend
+      // on every process launch (e.g. Claude `--resume` does not persist `--append-system-prompt`).
+      handle.agent.followup(userTextMessage('Follow up in same thread'));
+      await handle.agent.whenIdle();
+      assert.equal(driverACalls.length, 2);
+      assert.equal(driverACalls[1].externalSessionId, 'driver-a-sess-norm');
+      assert.match(driverACalls[1].systemPromptAppend, /<dsh-host-environment>/);
+
+      // 3. Turn 3: enable Plan Mode mid-session -> fresh binding (planMode changed),
+      // dsh_host ONLY exposes read-only host tools (`session_search`, `skill`), excluding write tools (`plugin_manager`, `acme_deploy_prod`)
+      planActive = true;
+      handle.agent.followup(userTextMessage('Draft plan for refactor'));
+      await handle.agent.whenIdle();
+      assert.equal(driverACalls.length, 3);
+      assert.equal(driverACalls[2].planMode, true);
+      assert.equal(driverACalls[2].externalSessionId, undefined);
+      assert.equal(driverACalls[2].hasHostMcp, true);
+      assert.deepEqual(driverACalls[2].mcpList.sort(), ['session_search', 'skill']);
+      assert.match(driverACalls[2].systemPromptAppend, /planMode=on/);
+      assert.equal(readCliBinding(handle.agent.session)?.planMode, true);
+
+      // 4. Turn 4: disable Plan Mode -> fresh binding again, dsh_host restored, planMode=false
+      planActive = false;
+      handle.agent.followup(userTextMessage('Now execute the plan'));
+      await handle.agent.whenIdle();
+      assert.equal(driverACalls.length, 4);
+      assert.equal(driverACalls[3].planMode, false);
+      assert.equal(driverACalls[3].externalSessionId, undefined);
+      assert.equal(driverACalls[3].hasHostMcp, true);
+      assert.equal(readCliBinding(handle.agent.session)?.planMode, false);
+
+      // 4b. Turn 5: switch sandbox to `read-only` (permission === 'readOnly', planMode === false):
+      // dsh_host MUST remain mounted so host tools (skill/plugin_manager) work while DSH inner
+      // ToolExecutionPipeline enforces read-only + ask approvals.
+      setSandboxMode(handle.agent.session, 'read-only');
+      handle.agent.followup(userTextMessage('Inspect plugins while in read-only mode'));
+      await handle.agent.whenIdle();
+      assert.equal(driverACalls.length, 5);
+      assert.equal(driverACalls[4].planMode, false);
+      assert.equal(driverACalls[4].hasHostMcp, true);
+      assert.match(driverACalls[4].systemPromptAppend, /permission=readOnly/);
+      setSandboxMode(handle.agent.session, 'workspace-write');
+      await handle.dispose();
+
+      // 5. Fallback driver (systemPromptAppend: false) receives <dsh-host-environment> via prompt prefix
+      // on Turn 1 and deduplicates unchanged host context on resumed Turn 2.
+      const fallbackHandle = await ctx.agents.create({
+        sessionId: SessionId('host-bridge-fallback-1'),
+        meta: { cwd: workspaceDir },
+        agentOptions: { provider: 'local-driver-b', model: 'b-1' },
+      });
+      fallbackHandle.agent.followup(userTextMessage('Check fallback host context'));
+      await fallbackHandle.agent.whenIdle();
+      assert.equal(driverBCalls.length, 1);
+      assert.equal(driverBCalls[0].systemPromptAppend, undefined);
+      assert.match(driverBCalls[0].prompt, /<dsh-host-environment>/);
+      assert.match(driverBCalls[0].prompt, /Check fallback host context$/);
+
+      fallbackHandle.agent.followup(userTextMessage('Resumed fallback turn'));
+      await fallbackHandle.agent.whenIdle();
+      assert.equal(driverBCalls.length, 2);
+      assert.doesNotMatch(driverBCalls[1].prompt, /<dsh-host-environment>/);
+      assert.equal(driverBCalls[1].prompt, 'Resumed fallback turn');
+      await fallbackHandle.dispose();
+
+      // 6. Minimal preset: zero eligible tools -> NO MCP server spawned, NO <dsh-host-environment> injected
+      activePreset = 'minimal';
+      // Override bridge config excludeTools to simulate minimal preset having only local tools
+      const prevExclude = ctx.externalHostBridge.config.excludeTools;
+      ctx.externalHostBridge.config.excludeTools = ['plugin_manager', 'skill', 'session_search', 'acme.deploy:prod'];
+      const minimalHandle = await ctx.agents.create({
+        sessionId: SessionId('host-bridge-minimal-1'),
+        meta: { cwd: workspaceDir },
+        agentOptions: { provider: 'local-driver-a', model: 'a-1' },
+      });
+      minimalHandle.agent.followup(userTextMessage('Stay clean in minimal'));
+      await minimalHandle.agent.whenIdle();
+      ctx.externalHostBridge.config.excludeTools = prevExclude;
+      assert.equal(driverACalls.length, 6);
+      assert.equal(driverACalls[5].hasHostMcp, false);
+      assert.equal(driverACalls[5].systemPromptAppend, '');
+      assert.equal(driverACalls[5].prompt, 'Stay clean in minimal');
+      await minimalHandle.dispose();
+
+      disposeB();
+      disposeA();
+    } finally {
+      await ctx.fiber.dispose();
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('External CLI rejects experimental auto permission preset and strictly gates full permission', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-external-agents-auto-perm-'));
+  const workspaceDir = join(root, 'repo');
+  const sessionsDir = join(root, 'sessions');
+  mkdirSync(workspaceDir, { recursive: true });
+  try {
+    const { ctx } = await bootTestHarness(workspaceDir, sessionsDir);
+    try {
+      let fakePreset = 'workspace-write';
+      ctx.provide('permissionPresets', {
+        current: () => fakePreset,
+      });
+
+      const seenCalls = [];
+      const disposeDriver = ctx.externalAgents.registerDriver(
+        createMockDriver({
+          id: 'perm-probe',
+          providerId: 'local-perm-probe',
+          displayName: 'Perm Probe',
+          onTurn: (run) => {
+            seenCalls.push({ permission: run.permission, text: run.text });
+            return { text: `ok:${run.permission}` };
+          },
+        }),
+        { discoverOnStart: false, exposeUnavailable: true },
+      );
+
+      const handle = await ctx.agents.create({
+        sessionId: SessionId('auto-permission-guard-1'),
+        meta: { cwd: workspaceDir },
+        agentOptions: { provider: 'local-perm-probe', model: 'default' },
+      });
+      const errors = [];
+      ctx.on('agent/error', ({ error }) => errors.push(error));
+
+      // 1. danger-full-access + ask (DSH experimental `auto` combo): MUST reject cleanly without invoking CLI
+      setSandboxMode(handle.agent.session, 'danger-full-access');
+      ctx.approval.setPolicy(handle.agent, 'ask');
+      fakePreset = 'auto';
+      handle.agent.followup(userTextMessage('Attempt under auto preset'));
+      await handle.agent.whenIdle();
+      assert.equal(seenCalls.length, 0, 'CLI must NOT be invoked under experimental auto preset');
+      assert.equal(errors.length, 1);
+      assert.match(String(errors[0]?.message || ''), /自动审查|auto/i);
+
+      // 2. Even if permissionPresets service reports custom/other, danger-full-access + ask still rejects
+      fakePreset = 'custom';
+      handle.agent.followup(userTextMessage('Attempt under danger-full-access + ask'));
+      await handle.agent.whenIdle();
+      assert.equal(seenCalls.length, 0, 'CLI must NOT silently escalate danger-full-access + ask to full');
+      assert.equal(errors.length, 2);
+      assert.match(String(errors[1]?.message || ''), /自动审查|auto/i);
+
+      // 3. Explicit permissionPresets === 'auto' rejects even if approval were overridden to never
+      ctx.approval.setPolicy(handle.agent, 'never');
+      fakePreset = 'auto';
+      handle.agent.followup(userTextMessage('Attempt under explicit auto preset with never'));
+      await handle.agent.whenIdle();
+      assert.equal(seenCalls.length, 0, 'CLI must NOT run when permissionPresets reports auto');
+      assert.equal(errors.length, 3);
+
+      // 4. danger-full-access + never (non-auto): maps cleanly to `full`
+      fakePreset = 'full-access';
+      setSandboxMode(handle.agent.session, 'danger-full-access');
+      ctx.approval.setPolicy(handle.agent, 'never');
+      handle.agent.followup(userTextMessage('Run with full access'));
+      await handle.agent.whenIdle();
+      assert.equal(seenCalls.length, 1);
+      assert.equal(seenCalls[0].permission, 'full');
+
+      // 5. read-only + never: stays `readOnly` (never escalated to `full`)
+      fakePreset = 'custom';
+      setSandboxMode(handle.agent.session, 'read-only');
+      ctx.approval.setPolicy(handle.agent, 'never');
+      handle.agent.followup(userTextMessage('Run with read-only + never'));
+      await handle.agent.whenIdle();
+      assert.equal(seenCalls.length, 2);
+      assert.equal(seenCalls[1].permission, 'readOnly');
+
+      // 6. workspace-write + never: stays `default` (only danger-full-access + never maps to `full`)
+      setSandboxMode(handle.agent.session, 'workspace-write');
+      ctx.approval.setPolicy(handle.agent, 'never');
+      handle.agent.followup(userTextMessage('Run with workspace-write + never'));
+      await handle.agent.whenIdle();
+      assert.equal(seenCalls.length, 3);
+      assert.equal(seenCalls[2].permission, 'default');
+
+      // 7. Verify V4 JSONL reload still succeeds cleanly after earlier rejected turns
+      await handle.dispose();
+      const reloaded = await ctx.agents.resume({
+        resumeSessionId: SessionId('auto-permission-guard-1'),
+      });
+      assert.equal(reloaded.agent.id, 'auto-permission-guard-1');
+      await reloaded.dispose();
+
+      disposeDriver();
+    } finally {
+      await ctx.fiber.dispose();
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Attachments via ctx.attachments, approval req.detail, and per-scope ToolExecutionPipeline work end-to-end', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-external-agents-attach-pipe-'));
+  const workspaceDir = join(root, 'repo');
+  const sessionsDir = join(root, 'sessions');
+  mkdirSync(workspaceDir, { recursive: true });
+  try {
+    const { ctx } = await bootTestHarness(workspaceDir, sessionsDir);
+    try {
+      // 1. Mock real DSH `ctx.attachments` durable reference lookup (extensionless image object + stored file)
+      const storedImgPath = join(root, 'objects', 'ab', 'abcdef0123456789');
+      const storedFilePath = join(root, 'files', 'cd', 'cdef0123456789', 'spec.md');
+      mkdirSync(join(root, 'objects', 'ab'), { recursive: true });
+      mkdirSync(join(root, 'files', 'cd', 'cdef0123456789'), { recursive: true });
+      writeFileSync(storedImgPath, Buffer.from([0x89, 0x50, 0x4e, 0x47, 1, 2, 3]));
+      writeFileSync(storedFilePath, '# Spec\n');
+
+      ctx.provide('attachments', {
+        imageHostPath: (ref) => (ref?.sha256 === 'abcdef0123456789' ? storedImgPath : undefined),
+        fileHostPath: (ref) => (ref?.sha256 === 'cdef0123456789' ? storedFilePath : undefined),
+      });
+
+      const approvalReasons = [];
+      ctx.on('approval/request', async (req) => {
+        approvalReasons.push({ toolName: req.toolName, reason: req.reason });
+        return 'allowed-once';
+      });
+
+      let capturedTurnInput = null;
+      const disposeDriver = ctx.externalAgents.registerDriver(
+        {
+          contractVersion: 1,
+          id: 'attach-probe',
+          provider: { id: 'local-attach-probe', displayName: 'Attach Probe' },
+          capabilities: {
+            resume: true,
+            mcpServers: true,
+            systemPromptAppend: true,
+            permissions: ['readOnly', 'default', 'full'],
+            inputModalities: ['text', 'image'],
+          },
+          initialModels: [{ id: 'default', name: 'Default' }],
+          startTurn(input, sink) {
+            const done = (async () => {
+              capturedTurnInput = {
+                prompt: input.prompt,
+                attachments: input.attachments,
+              };
+              await sink.request({
+                kind: 'approval',
+                toolName: 'Bash',
+                reason: 'Claude Code requests permission to run Bash',
+                detail: 'Bash\n{"command":"git status --short"}',
+              });
+              sink.emit({ type: 'text_delta', text: 'inspected attachment' });
+            })();
+            return { done };
+          },
+        },
+        { discoverOnStart: false, exposeUnavailable: true },
+      );
+
+      const handle = await ctx.agents.create({
+        sessionId: SessionId('attach-and-approval-1'),
+        meta: { cwd: workspaceDir },
+        agentOptions: { provider: 'local-attach-probe', model: 'default' },
+      });
+
+      // Send a message containing real DSH durable attachment refs (no `savedPath`) AND legacy `savedPath`
+      const legacyImgPath = join(root, 'legacy.jpg');
+      writeFileSync(legacyImgPath, Buffer.from([0xff, 0xd8, 0xff]));
+      handle.agent.followup({
+        role: 'user',
+        source: { kind: 'user' },
+        content: [
+          { type: 'text', text: 'Inspect these attachments' },
+          {
+            type: 'image',
+            attachment: {
+              attachmentId: 'img-1',
+              sha256: 'abcdef0123456789',
+              mediaType: 'image/png',
+              name: 'ui-bug.png',
+            },
+          },
+          {
+            type: 'image',
+            attachment: { savedPath: legacyImgPath, name: 'legacy.jpg' },
+          },
+          {
+            type: 'file',
+            attachment: {
+              attachmentId: 'file-1',
+              sha256: 'cdef0123456789',
+              name: 'spec.md',
+            },
+          },
+        ],
+      });
+      await handle.agent.whenIdle();
+
+      // Verify durable DSH image + file refs resolved via `ctx.attachments`, plus legacy fallback
+      assert.ok(capturedTurnInput);
+      assert.match(capturedTurnInput.prompt, /Inspect these attachments/);
+      assert.match(capturedTurnInput.prompt, new RegExp(`\\[File: spec\\.md at ${storedFilePath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\]`));
+      assert.deepEqual(capturedTurnInput.attachments, [
+        { path: storedImgPath, mediaType: 'image/png', name: 'ui-bug.png' },
+        { path: legacyImgPath, mediaType: 'image/jpeg', name: 'legacy.jpg' },
+      ]);
+
+      // Verify approval card reason includes `req.detail`
+      assert.equal(approvalReasons.length, 1);
+      assert.equal(approvalReasons[0].toolName, 'Bash');
+      assert.match(approvalReasons[0].reason, /Claude Code requests permission to run Bash/);
+      assert.match(approvalReasons[0].reason, /git status --short/);
+
+      // 2. Verify ExternalHostBridgeService scopes ToolExecutionPipeline per owning ctx (WeakMap)
+      const hostBridge = ctx.get('externalHostBridge');
+      assert.ok(hostBridge);
+      const fakeToolsA = { executable: () => undefined };
+      const fakeToolsB = { executable: () => undefined };
+      const fakeCtxA = { tools: fakeToolsA, get: (key) => (key === 'tools' ? fakeToolsA : undefined) };
+      const fakeCtxB = { tools: fakeToolsB, get: (key) => (key === 'tools' ? fakeToolsB : undefined) };
+      // Preset-isolated tools service returned via `agentPresets.serviceFor(parentAgent, 'tools')`
+      // whose owning `toolsService.ctx` differs from both `parentAgent.ctx` and root `hostCtx`
+      const isolatedTools = { executable: () => undefined };
+      const isolatedPresetCtx = {
+        tools: isolatedTools,
+        get: (key) => (key === 'tools' ? isolatedTools : undefined),
+      };
+      isolatedTools.ctx = isolatedPresetCtx;
+
+      const pipeA1 = hostBridge.getDirectPipeline({ ctx: fakeCtxA }, fakeToolsA);
+      const pipeA2 = hostBridge.getDirectPipeline({ ctx: fakeCtxA }, fakeToolsA);
+      const pipeB = hostBridge.getDirectPipeline({ ctx: fakeCtxB }, fakeToolsB);
+      const pipeIsolated = hostBridge.getDirectPipeline({ ctx: fakeCtxA }, isolatedTools);
+      const pipeMismatch = hostBridge.getDirectPipeline({ ctx: fakeCtxA }, fakeToolsB);
+      assert.ok(pipeA1);
+      assert.equal(pipeA1, pipeA2, 'Same agent ctx reuses cached ToolExecutionPipeline');
+      assert.notEqual(pipeA1, pipeB, 'Different preset-isolated agent ctx gets its own ToolExecutionPipeline');
+      assert.equal(pipeA1.ctx, fakeCtxA);
+      assert.equal(pipeB.ctx, fakeCtxB);
+      assert.ok(pipeIsolated, 'Preset-isolated toolsService.ctx resolves its own direct ToolExecutionPipeline');
+      assert.equal(pipeIsolated.ctx, isolatedPresetCtx);
+      assert.notEqual(pipeIsolated, pipeA1);
+      assert.equal(pipeMismatch, null, 'Mismatched tools service falls back cleanly to toolsService.execute');
+
+      await handle.dispose();
+      disposeDriver();
     } finally {
       await ctx.fiber.dispose();
     }

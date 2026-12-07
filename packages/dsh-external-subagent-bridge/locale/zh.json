@@ -1,6 +1,0 @@
-{
-  "meta": {
-    "title": "外部子智能体 MCP 桥接",
-    "description": "通过单轮鉴权的本地 MCP stdio 桥接服务，让 Codex、Claude Code 与 Antigravity 直接调用 DSH 原生子智能体编排能力。"
-  }
-}

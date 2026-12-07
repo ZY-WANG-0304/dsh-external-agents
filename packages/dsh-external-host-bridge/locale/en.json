@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "External Host Bridge",
+    "description": "Dynamically bridges DSH Preset & user-installed tools via an authenticated local MCP server (dsh_host), injects incremental host/preset/skill context, and shows preset bridge status for external engines (standard/cordis/ptc bridged directly, minimal skipped)."
+  }
+}

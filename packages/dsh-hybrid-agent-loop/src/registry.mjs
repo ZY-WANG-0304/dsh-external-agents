@@ -71,6 +71,7 @@ export function normalizeCapabilities(rawCapabilities) {
     steer: Boolean(cap.steer),
     mcpServers: Boolean(cap.mcpServers),
     reasoningEffort: Boolean(cap.reasoningEffort),
+    systemPromptAppend: Boolean(cap.systemPromptAppend),
     permissions: Object.freeze(
       Array.isArray(cap.permissions) && cap.permissions.length > 0
         ? [...new Set(cap.permissions.filter((item) => typeof item === 'string' && item.length > 0))]
@@ -318,6 +319,7 @@ class DriverRecord {
         steer: capabilities.steer,
         mcpServers: capabilities.mcpServers,
         reasoningEffort: capabilities.reasoningEffort,
+        systemPromptAppend: capabilities.systemPromptAppend,
         permissions: [...capabilities.permissions],
         inputModalities: [...capabilities.inputModalities],
       },
@@ -514,10 +516,10 @@ export class ExternalAgentsService extends Service {
 
   /**
    * Run all registered TurnContributors in registration order, collecting MCP servers,
-   * extra env vars, and prompt prefixes. If any contributor throws, previously acquired
-   * cleanups are executed in reverse (LIFO) order before rethrowing.
+   * extra env vars, system prompt appends, and prompt prefixes. If any contributor throws,
+   * previously acquired cleanups are executed in reverse (LIFO) order before rethrowing.
    *
-   * @param {{ sessionId: string; driver: any; permission: string; cwd: string; signal: AbortSignal }} info
+   * @param {{ sessionId: string; driver: any; permission: string; cwd: string; signal: AbortSignal; isResuming?: boolean; agentPresetId?: string | null; planMode?: boolean }} info
    */
   async prepareTurnContributions(info) {
     /** @type {Record<string, { command: string; args: string[]; env?: Record<string, string> }>} */
@@ -526,6 +528,8 @@ export class ExternalAgentsService extends Service {
     const env = {};
     /** @type {string[]} */
     const promptPrefixes = [];
+    /** @type {string[]} */
+    const systemPromptAppends = [];
     /** @type {Array<() => void | Promise<void>>} */
     const cleanups = [];
 
@@ -535,6 +539,9 @@ export class ExternalAgentsService extends Service {
       sessionId: String(info.sessionId),
       cwd: String(info.cwd),
       permission: info.permission,
+      isResuming: Boolean(info.isResuming),
+      agentPresetId: typeof info.agentPresetId === 'string' && info.agentPresetId ? info.agentPresetId : null,
+      planMode: Boolean(info.planMode),
       driverId: String(info.driver?.id || ''),
       providerId: String(info.driver?.provider?.id || ''),
       capabilities,
@@ -559,6 +566,11 @@ export class ExternalAgentsService extends Service {
       prependPrompt(text) {
         if (typeof text === 'string' && text.trim().length > 0) {
           promptPrefixes.push(text.trim());
+        }
+      },
+      appendSystemPrompt(text) {
+        if (typeof text === 'string' && text.trim().length > 0) {
+          systemPromptAppends.push(text.trim());
         }
       },
     });
@@ -589,6 +601,7 @@ export class ExternalAgentsService extends Service {
       mcpServers,
       env,
       promptPrefixes,
+      systemPromptAppends,
       cleanup: runCleanups,
     };
   }

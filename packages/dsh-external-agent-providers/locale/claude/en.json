@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "Claude Code",
+    "title": "External Agent Claude Code",
     "description": "Connects local Claude Code as a DSH coding agent with live model probing, approvals, and workspace sandbox mapping."
   }
 }

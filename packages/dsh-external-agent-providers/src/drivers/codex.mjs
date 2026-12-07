@@ -17,19 +17,56 @@ import {
 } from '../runtime-kit.mjs';
 
 const DEFAULT_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
+const HOST_MCP_SERVER_NAME = 'dsh_host';
+const CODEX_PLAN_DIRECTIVE =
+  'Plan mode is active. Inspect the workspace and produce a clear, actionable implementation plan without modifying files or executing mutating commands. Wait for the user to disable Plan mode before making changes.';
+
+function isDshHostCodexRequest(params) {
+  if (!params || typeof params !== 'object') return false;
+  const serverName = params.serverName ?? params.server ?? params.mcpServerName ?? '';
+  if (serverName === HOST_MCP_SERVER_NAME) return true;
+  const toolName = String(params.toolName || params.tool || '');
+  return toolName.startsWith(`mcp__${HOST_MCP_SERVER_NAME}__`);
+}
 
 /**
  * Format Codex `turn/start` or `turn/steer` input blocks with optional local images.
+ * Accepts both `{ path, mediaType?, name? }` objects (from DSH attachment references,
+ * which may be extensionless content-addressed objects) and plain string paths.
  * @param {string} text
- * @param {string[]} [imagePaths]
+ * @param {Array<string | { path: string; mediaType?: string; name?: string }>} [attachments]
  */
-function buildCodexInput(text, imagePaths = []) {
-  return [
-    { type: 'text', text },
-    ...imagePaths
-      .filter((filePath) => /\.(?:png|jpe?g|webp|gif)$/i.test(filePath))
-      .map((filePath) => ({ type: 'localImage', path: filePath })),
-  ];
+function buildCodexInput(text, attachments = []) {
+  const imageBlocks = [];
+  const fallbackNotes = [];
+  for (const item of attachments || []) {
+    if (typeof item === 'string') {
+      if (item && /\.(?:png|jpe?g|webp|gif)$/i.test(item)) {
+        imageBlocks.push({ type: 'localImage', path: item });
+      } else if (item) {
+        fallbackNotes.push(`[Image attachment: ${item} at ${item}]`);
+      }
+      continue;
+    }
+    if (item && typeof item === 'object' && typeof item.path === 'string' && item.path) {
+      const isSupportedImage =
+        (typeof item.mediaType === 'string' && /^image\/(?:png|jpe?g|webp|gif)$/i.test(item.mediaType)) ||
+        /\.(?:png|jpe?g|webp|gif)$/i.test(item.name || item.path);
+      if (isSupportedImage) {
+        imageBlocks.push({ type: 'localImage', path: item.path });
+      } else {
+        fallbackNotes.push(`[Image attachment: ${item.name || item.path} at ${item.path}]`);
+      }
+    }
+  }
+  const combinedText =
+    fallbackNotes.length > 0
+      ? `${fallbackNotes.join('\n')}${text ? `\n\n${text}` : ''}`
+      : text;
+  if (imageBlocks.length > 0 && !combinedText) {
+    return imageBlocks;
+  }
+  return [{ type: 'text', text: combinedText }, ...imageBlocks];
 }
 
 /**
@@ -171,6 +208,7 @@ export function createCodexDriver(options = {}) {
       steer: true,
       mcpServers: true,
       reasoningEffort: true,
+      systemPromptAppend: true,
       permissions: ['readOnly', 'default', 'full'],
       inputModalities: ['text', 'image'],
     },
@@ -197,6 +235,8 @@ export function createCodexDriver(options = {}) {
       }
 
       const phases = new Map();
+      const isPlanMode = Boolean(input.planMode);
+      const isReadOnly = input.permission === 'readOnly';
       let activeThreadId = null;
       let activeTurnId = null;
       let bootFinished = false;
@@ -214,16 +254,22 @@ export function createCodexDriver(options = {}) {
           if (msg.id !== undefined && msg.method) {
             let result;
             if (msg.method === 'mcpServer/elicitation/request') {
-              const decision =
-                params.mode !== 'url'
-                  ? await sink.request({
-                      kind: 'approval',
-                      toolName: 'mcp_elicitation',
-                      reason: String(params.message || 'MCP server requests confirmation'),
-                      detail: JSON.stringify(params),
-                      rawInput: params,
-                    })
-                  : { allow: false };
+              let decision;
+              if (params.mode === 'url') {
+                decision = { allow: false };
+              } else if (isDshHostCodexRequest(params)) {
+                // Avoid double approval: inner DSH `ctx.tools` handles native approvals
+                // (and in Plan mode `dsh_host` only exposes strictly read-only host tools).
+                decision = { allow: true };
+              } else {
+                decision = await sink.request({
+                  kind: 'approval',
+                  toolName: 'mcp_elicitation',
+                  reason: String(params.message || 'MCP server requests confirmation'),
+                  detail: JSON.stringify(params),
+                  rawInput: params,
+                });
+              }
               const allow = Boolean(decision?.allow);
               result = {
                 action: allow ? 'accept' : 'decline',
@@ -236,15 +282,17 @@ export function createCodexDriver(options = {}) {
             ) {
               const isCommand = msg.method === 'item/commandExecution/requestApproval';
               const toolName = isCommand ? 'codex_command' : 'codex_file_change';
-              const decision = await sink.request({
-                kind: 'approval',
-                toolName,
-                reason: isCommand
-                  ? `Codex requests permission to execute command: ${params.command || '(command)'}`
-                  : 'Codex requests permission to modify workspace files',
-                detail: JSON.stringify(params),
-                rawInput: params,
-              });
+              const decision = isPlanMode
+                ? { allow: false }
+                : await sink.request({
+                    kind: 'approval',
+                    toolName,
+                    reason: isCommand
+                      ? `Codex requests permission to execute command: ${params.command || '(command)'}`
+                      : 'Codex requests permission to modify workspace files',
+                    detail: JSON.stringify(params),
+                    rawInput: params,
+                  });
               result = { decision: decision?.allow ? 'accept' : 'decline' };
             } else {
               helpers.writeLine({
@@ -330,37 +378,77 @@ export function createCodexDriver(options = {}) {
       const bootTurn = (async () => {
         await proc.rpc('initialize', {
           clientInfo: { name: 'dsh-external-agents', version: '0.1.0' },
+          capabilities: { experimentalApi: true },
         });
         proc.writeLine({ method: 'initialized' });
 
         const mcpConfig = {};
         if (input.mcpServers && typeof input.mcpServers === 'object') {
           for (const [name, server] of Object.entries(input.mcpServers)) {
+            if (isPlanMode && name !== HOST_MCP_SERVER_NAME) continue;
             mcpConfig[`mcp_servers.${name}`] = server;
           }
         }
+        const instructionParts = [];
+        if (typeof input.systemPromptAppend === 'string' && input.systemPromptAppend.trim()) {
+          instructionParts.push(input.systemPromptAppend.trim());
+        }
+        if (isPlanMode) {
+          instructionParts.push(CODEX_PLAN_DIRECTIVE);
+        }
+        const developerInstructions =
+          instructionParts.length > 0 ? instructionParts.join('\n\n') : undefined;
         const setup = {
           cwd: input.cwd,
           ...(input.model ? { model: input.model } : {}),
+          ...(developerInstructions ? { developerInstructions } : {}),
           ...(Object.keys(mcpConfig).length > 0 ? { config: mcpConfig } : {}),
           sandbox:
-            input.permission === 'readOnly'
+            isReadOnly || isPlanMode
               ? 'read-only'
               : input.permission === 'full'
                 ? 'danger-full-access'
                 : 'workspace-write',
-          approvalPolicy: input.permission === 'default' || !input.permission ? 'on-request' : 'never',
+          approvalPolicy:
+            isReadOnly || isPlanMode
+              ? 'on-request'
+              : input.permission === 'default' || !input.permission
+                ? 'on-request'
+                : 'never',
         };
         const thread = input.externalSessionId
           ? await proc.rpc('thread/resume', { ...setup, threadId: input.externalSessionId })
           : await proc.rpc('thread/start', setup);
         activeThreadId = thread.thread.id;
         sink.emit({ type: 'session_bound', sessionId: activeThreadId });
-        const started = await proc.rpc('turn/start', {
+        const baseTurnParams = {
           threadId: activeThreadId,
           input: buildCodexInput(input.prompt, input.attachments || []),
           ...(input.reasoningEffort ? { effort: input.reasoningEffort } : {}),
-        });
+        };
+        const resolvedModel = input.model || thread?.model || thread?.thread?.model;
+        let started;
+        if (isPlanMode && resolvedModel) {
+          try {
+            started = await proc.rpc('turn/start', {
+              ...baseTurnParams,
+              collaborationMode: {
+                mode: 'plan',
+                settings: {
+                  model: resolvedModel,
+                  reasoning_effort: input.reasoningEffort || null,
+                  developer_instructions: developerInstructions || null,
+                },
+              },
+            });
+          } catch {
+            // Fallback cleanly for Codex versions without experimental `collaborationMode`;
+            // `sandbox: 'read-only'` + `developerInstructions` still enforce plan mode.
+            started = await proc.rpc('turn/start', baseTurnParams);
+          }
+        } else {
+          started = await proc.rpc('turn/start', baseTurnParams);
+        }
         activeTurnId = started?.turn?.id ?? null;
         bootFinished = true;
         if (completedBeforeBoot) {
