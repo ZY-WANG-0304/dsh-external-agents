@@ -10,7 +10,7 @@
  */
 
 import { createHash, randomUUID } from 'node:crypto';
-import { Service } from '@deepseek-ai/cordis';
+import { Service, symbols as cordisSymbols } from '@deepseek-ai/cordis';
 import { ToolCallId } from '@deepseek-ai/dsh-llm';
 import { ToolExecutionPipeline, executeToolBatch } from '@deepseek-ai/dsh-tools/pipeline';
 import z from '@deepseek-ai/schemastery';
@@ -45,6 +45,25 @@ const MAX_TRACKED_CONTEXT_SESSIONS = 256;
 
 function sha256(text) {
   return createHash('sha256').update(String(text || '')).digest('hex');
+}
+
+function unwrapCordisService(service) {
+  let current = service;
+  for (
+    let depth = 0;
+    depth < 8 && current && (typeof current === 'object' || typeof current === 'function');
+    depth += 1
+  ) {
+    const original = current[cordisSymbols.original];
+    if (!original || original === current) break;
+    current = original;
+  }
+  return current;
+}
+
+function isSameCordisService(left, right) {
+  if (!left || !right) return false;
+  return left === right || unwrapCordisService(left) === unwrapCordisService(right);
 }
 
 export class ExternalHostBridgeService extends Service {
@@ -275,9 +294,15 @@ export class ExternalHostBridgeService extends Service {
           agent: parentAgent,
           ...(toolSet ? { toolSet } : {}),
         };
-        const batch = pipeline
-          ? await executeToolBatch(batchInput, pipeline, () => 10)
-          : await toolsService.execute(batchInput);
+        const runBatch = () =>
+          pipeline
+            ? executeToolBatch(batchInput, pipeline, () => 10)
+            : toolsService.execute(batchInput);
+        const agentsService = parentAgent?.ctx?.get?.('agents') ?? this.hostCtx.get?.('agents');
+        const batch =
+          typeof agentsService?.withInitiator === 'function'
+            ? await agentsService.withInitiator(parentAgent, runBatch)
+            : await runBatch();
         const outcome = batch?.results?.[0];
         if (!outcome) {
           return {
@@ -302,11 +327,11 @@ export class ExternalHostBridgeService extends Service {
 
   getDirectPipeline(parentAgent, toolsService) {
     const targetCtx =
-      parentAgent?.ctx && parentAgent.ctx.get?.('tools') === toolsService
+      parentAgent?.ctx && isSameCordisService(parentAgent.ctx.get?.('tools'), toolsService)
         ? parentAgent.ctx
-        : toolsService?.ctx && toolsService.ctx.get?.('tools') === toolsService
+        : toolsService?.ctx && isSameCordisService(toolsService.ctx.get?.('tools'), toolsService)
           ? toolsService.ctx
-          : this.hostCtx.get?.('tools') === toolsService
+          : isSameCordisService(this.hostCtx.get?.('tools'), toolsService)
             ? this.hostCtx
             : null;
     if (!targetCtx) return null;
