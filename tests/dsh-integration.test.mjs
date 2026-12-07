@@ -712,6 +712,7 @@ test('Third-party zero-@deepseek-ai driver plugin + TurnContributor LIFO cleanup
               ui: {
                 shortLabel: 'OpenCode',
                 iconSvg: '<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="6" fill="currentColor"/></svg>',
+                iconUrl: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
                 order: 40,
               },
               capabilities: {
@@ -740,7 +741,8 @@ test('Third-party zero-@deepseek-ai driver plugin + TurnContributor LIFO cleanup
                   // Forward-compatibility checks: unknown event ignored, unknown request returns { supported: false }
                   sink.emit({ type: 'future_event_v2', foo: 'bar' });
                   unknownRequestResult = await sink.request({ kind: 'future_prompt_v2', question: '?' });
-                  sink.emit({ type: 'session_bound', sessionId: 'opencode-sess-1' });
+                  // Verify backward/alias support for `externalSessionId` in `session_bound`
+                  sink.emit({ type: 'session_bound', externalSessionId: 'opencode-sess-1' });
                   sink.emit({ type: 'text_delta', text: `OpenCode ran with env=${input.env.CUSTOM_FLAG}` });
                   sink.emit({ type: 'usage', usage: { inputTokens: 15, outputTokens: 5, contextWindow: 128000 } });
                 })();
@@ -786,6 +788,11 @@ test('Third-party zero-@deepseek-ai driver plugin + TurnContributor LIFO cleanup
       const driverMeta = ctx.externalAgents.listDrivers().find((d) => d.id === 'opencode');
       assert.equal(driverMeta?.shortLabel, 'OpenCode');
       assert.match(driverMeta?.iconSvg || '', /^<svg/);
+      assert.match(driverMeta?.iconUrl || '', /^data:image\/png;base64,/);
+      assert.equal(typeof ctx.externalAgents.runtimeKit?.findBinaryExecutable, 'function');
+      assert.equal(typeof ctx.externalAgents.runtimeKit?.spawnJsonLineProcess, 'function');
+      assert.equal(typeof ctx.externalAgents.runtimeKit?.stopProcess, 'function');
+      assert.equal(typeof ctx.externalAgents.runtimeKit?.searchPaths, 'function');
 
       const sessionId = SessionId('external-agents-3p-session');
       const handle = await ctx.agents.create({
@@ -803,6 +810,7 @@ test('Third-party zero-@deepseek-ai driver plugin + TurnContributor LIFO cleanup
       assert.match(turnInputs[0].prompt, /Hello third-party driver$/);
       assert.deepEqual(contributorOrder, ['prepare:extra-1', 'cleanup:extra-1']);
       assert.deepEqual(unknownRequestResult, { supported: false });
+      assert.equal(readCliBinding(handle.agent.session)?.externalSessionId, 'opencode-sess-1');
 
       // Verify TurnContributor turnContext is strictly purified (no live agent/session/driver internals)
       assert.equal(observedTurnContexts.length, 1);
@@ -1683,6 +1691,123 @@ test('Attachments via ctx.attachments, approval req.detail, and per-scope ToolEx
 
       await handle.dispose();
       disposeDriver();
+    } finally {
+      await ctx.fiber.dispose();
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('registry validates iconUrl/iconSvg caps, external-driver accepts notice text/message, and host-context omits tool:* sections when mcpServers is false', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-contract-polish-'));
+  const workspaceDir = join(root, 'workspace');
+  const sessionsDir = join(root, 'sessions');
+  mkdirSync(workspaceDir, { recursive: true });
+  mkdirSync(sessionsDir, { recursive: true });
+
+  try {
+    const { ctx } = await bootTestHarness(workspaceDir, sessionsDir);
+    try {
+      ctx.tools.register({
+        name: 'plugin_manager',
+        description: 'Manage plugins',
+        parameters: { type: 'object', properties: {}, additionalProperties: false },
+        output: {
+          schema: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'], additionalProperties: false },
+          render: (_args, out) => [{ type: 'text', text: out.text }],
+        },
+        execute: async () => ({ text: 'ok' }),
+      });
+      ctx.systemPrompt.section({
+        name: 'tool:plugin-manager',
+        order: 50,
+        text: 'PLUGIN_MANAGER_TOOL_GUIDANCE_SHOULD_BE_OMITTED_WITHOUT_MCP',
+      });
+
+      let capturedSystemAppend = '';
+      const oversizedSvg = `<svg xmlns="http://www.w3.org/2000/svg">${'a'.repeat(70 * 1024)}</svg>`;
+      const validPng = 'data:image/png;base64,iVBORw0KGgo=';
+      const svgDataUrl = 'data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=';
+
+      const disposeBadIcons = ctx.externalAgents.registerDriver(
+        {
+          contractVersion: 1,
+          id: 'bad-icon-driver',
+          provider: { id: 'local-bad-icon', displayName: 'Bad Icon' },
+          ui: {
+            iconUrl: svgDataUrl,
+            iconSvg: oversizedSvg,
+          },
+          capabilities: { mcpServers: false, systemPromptAppend: true, permissions: ['default'] },
+          initialModels: [{ id: 'm1', name: 'm1' }],
+          startTurn(input, sink) {
+            capturedSystemAppend = input.systemPromptAppend || '';
+            const done = (async () => {
+              sink.emit({ type: 'notice', text: 'notice-via-text' });
+              sink.emit({ type: 'notice', message: 'notice-via-message' });
+              sink.emit({ type: 'text_delta', text: 'done' });
+            })();
+            return { done };
+          },
+        },
+        { discoverOnStart: false, exposeUnavailable: true },
+      );
+
+      const disposeGoodIcon = ctx.externalAgents.registerDriver(
+        {
+          contractVersion: 1,
+          id: 'good-icon-driver',
+          provider: { id: 'local-good-icon', displayName: 'Good Icon' },
+          ui: {
+            iconUrl: validPng,
+            iconSvg: '<svg viewBox="0 0 16 16"></svg>',
+          },
+          capabilities: { mcpServers: false, systemPromptAppend: true, permissions: ['default'] },
+          initialModels: [{ id: 'm1', name: 'm1' }],
+          startTurn(_input, sink) {
+            return { done: Promise.resolve().then(() => sink.emit({ type: 'text_delta', text: 'ok' })) };
+          },
+        },
+        { discoverOnStart: false, exposeUnavailable: true },
+      );
+
+      const badSummary = ctx.externalAgents.listDrivers().find((d) => d.id === 'bad-icon-driver');
+      assert.equal(badSummary.iconUrl, undefined, 'data:image/svg+xml iconUrl must be rejected');
+      assert.equal(badSummary.iconSvg, undefined, 'Oversized iconSvg (>64 KiB) must be rejected');
+
+      const goodSummary = ctx.externalAgents.listDrivers().find((d) => d.id === 'good-icon-driver');
+      assert.equal(goodSummary.iconUrl, validPng);
+      assert.equal(goodSummary.iconSvg, '<svg viewBox="0 0 16 16"></svg>');
+
+      const handle = await ctx.agents.create({
+        sessionId: SessionId('contract-polish-1'),
+        meta: { cwd: workspaceDir },
+        agentOptions: { provider: 'local-bad-icon', model: 'm1' },
+      });
+      handle.agent.followup(userTextMessage('hello'));
+      await handle.agent.whenIdle();
+
+      // When mcpServers: false, tool:* guidance sections for unbridged tools must not be injected
+      assert.ok(capturedSystemAppend.includes('<dsh-host-environment>'));
+      assert.ok(
+        !capturedSystemAppend.includes('PLUGIN_MANAGER_TOOL_GUIDANCE_SHOULD_BE_OMITTED_WITHOUT_MCP'),
+        'Unbridged tool:* section should not leak when mcpServers is false',
+      );
+
+      // Both notice.text and legacy notice.message should surface as reasoning blocks
+      const assistantEvents = handle.agent.session.snapshotEvents().filter((e) => e.type === 'assistant/message');
+      const reasoningText = assistantEvents
+        .flatMap((e) => e.data?.message?.content || [])
+        .filter((b) => b.type === 'reasoning' || b.type === 'thinking')
+        .map((b) => b.text || b.thinking || '')
+        .join('\n');
+      assert.match(reasoningText, /notice-via-text/);
+      assert.match(reasoningText, /notice-via-message/);
+
+      await handle.dispose();
+      disposeBadIcons();
+      disposeGoodIcon();
     } finally {
       await ctx.fiber.dispose();
     }

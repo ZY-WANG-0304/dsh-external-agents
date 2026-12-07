@@ -196,9 +196,38 @@ window.__ModuleLoader__.load({
       );
     }
 
+    const MAX_ICON_PAYLOAD_LENGTH = 64 * 1024;
+    const SAFE_RASTER_DATA_URL_RE = /^data:image\/(?:png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$/i;
+
+    function isSafeRasterDataUrl(url) {
+      const trimmed = typeof url === 'string' ? url.trim() : '';
+      return Boolean(trimmed) && trimmed.length <= MAX_ICON_PAYLOAD_LENGTH && SAFE_RASTER_DATA_URL_RE.test(trimmed);
+    }
+
+    function CustomImageIcon({ url }) {
+      const trimmed = typeof url === 'string' ? url.trim() : '';
+      if (!isSafeRasterDataUrl(trimmed)) {
+        return h(GenericTerminalIcon);
+      }
+      return h('img', {
+        src: trimmed,
+        alt: '',
+        width: 16,
+        height: 16,
+        draggable: false,
+        'aria-hidden': 'true',
+        style: { display: 'block', width: 16, height: 16, objectFit: 'contain', borderRadius: 3 },
+      });
+    }
+
     function CustomSvgIcon({ svg }) {
       const trimmed = typeof svg === 'string' ? svg.trim() : '';
-      if (!trimmed.startsWith('<svg') || !trimmed.endsWith('</svg>')) {
+      if (
+        !trimmed ||
+        trimmed.length > MAX_ICON_PAYLOAD_LENGTH ||
+        !trimmed.startsWith('<svg') ||
+        !trimmed.endsWith('</svg>')
+      ) {
         return h(GenericTerminalIcon);
       }
       const withXmlns = /\bxmlns=/.test(trimmed)
@@ -306,6 +335,7 @@ window.__ModuleLoader__.load({
       if (iconKey === 'codex') return h(CodexIcon);
       if (iconKey === 'claude') return h(ClaudeIcon);
       if (iconKey === 'antigravity') return h(AntigravityIcon, { uid });
+      if (isSafeRasterDataUrl(driver?.iconUrl)) return h(CustomImageIcon, { url: driver.iconUrl });
       if (driver?.iconSvg) return h(CustomSvgIcon, { svg: driver.iconSvg });
       return h(GenericTerminalIcon);
     }

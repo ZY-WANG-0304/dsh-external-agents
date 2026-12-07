@@ -821,7 +821,12 @@ export async function executeExternalCliTurn(params) {
         if (turnClosed || !event || typeof event !== 'object') return;
         switch (event.type) {
           case 'session_bound': {
-            const externalSessionId = event.sessionId;
+            const externalSessionId =
+              typeof event.sessionId === 'string' && event.sessionId
+                ? event.sessionId
+                : typeof event.externalSessionId === 'string' && event.externalSessionId
+                  ? event.externalSessionId
+                  : '';
             if (!externalSessionId) return;
             const changed = externalSessionId !== boundSessionId;
             boundSessionId = externalSessionId;
@@ -883,8 +888,9 @@ export async function executeExternalCliTurn(params) {
             return;
           }
           case 'notice': {
-            if (typeof event.text === 'string' && event.text) {
-              pushStreamText('reasoning', event.text);
+            const noticeText = typeof event.text === 'string' ? event.text : event.message;
+            if (typeof noticeText === 'string' && noticeText) {
+              pushStreamText('reasoning', noticeText);
             }
             return;
           }

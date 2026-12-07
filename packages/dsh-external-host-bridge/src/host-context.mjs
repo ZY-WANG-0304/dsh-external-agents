@@ -216,10 +216,10 @@ export async function buildDshHostEnvironmentBlock(params) {
     }
   } catch {}
 
-  const bridgedDshNames = new Set(dshToMcp.keys());
+  const bridgedDshNames = mcpBridged ? new Set(dshToMcp.keys()) : new Set();
   const [{ personaParts, extraSections }, skills] = await Promise.all([
     collectPresetAndPluginGuidance(hostCtx, parentAgent, toolSet, bridgedDshNames, turnContext.signal),
-    bridgedDshNames.has('skill') || !mcpBridged
+    bridgedDshNames.has('skill') || (!mcpBridged && dshToMcp.has('skill'))
       ? collectVisibleSkills(hostCtx, parentAgent, turnContext.cwd, turnContext.signal)
       : Promise.resolve([]),
   ]);

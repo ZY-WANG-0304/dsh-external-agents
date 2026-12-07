@@ -986,3 +986,16 @@ test('packages enforce tight public exports allowlists and pack subpath locales'
   );
   assert.deepEqual(Object.keys(hybridPkg.exports).sort(), ['.', './locale/*.json', './package.json']);
 });
+
+test('runtime-kit.mjs copies in hybrid-agent-loop and external-agent-providers stay byte-identical and zero-@deepseek-ai/*', () => {
+  const hybridRuntimeKit = readFileSync(
+    new URL('../packages/dsh-hybrid-agent-loop/src/runtime-kit.mjs', import.meta.url),
+    'utf8',
+  );
+  const providersRuntimeKit = readFileSync(
+    new URL('../packages/dsh-external-agent-providers/src/runtime-kit.mjs', import.meta.url),
+    'utf8',
+  );
+  assert.equal(hybridRuntimeKit, providersRuntimeKit, 'Both runtime-kit.mjs copies must stay identical');
+  assert.doesNotMatch(hybridRuntimeKit, /\b(?:import|from|require)\b[^\n]*@deepseek-ai\//);
+});

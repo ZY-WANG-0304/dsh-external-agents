@@ -41,6 +41,9 @@ window.__ModuleLoader__.load({
         'status.minimal.label': '仅 {engine} 原生工具',
         'status.minimal.detail':
           '仅使用 {engine} 自带能力，不接入 Harness 插件、技能与环境上下文。',
+        'status.context_only.label': '{engine} · 仅宿主上下文',
+        'status.context_only.detail':
+          '{engine} 暂不支持按轮挂载 Harness MCP 工具；仅注入当前环境上下文，文件读写与终端由 {engine} 原生执行。',
         'status.custom.label': '{engine} + 当前模式工具',
         'status.custom.detail':
           '文件读写与终端由 {engine} 执行；同时可使用「{preset}」模式与已安装插件提供的 Harness 工具。',
@@ -58,6 +61,9 @@ window.__ModuleLoader__.load({
         'status.minimal.label': '{engine} native tools only',
         'status.minimal.detail':
           'Uses only {engine} native tools without Harness plugins, skills, or host context.',
+        'status.context_only.label': '{engine} · host context only',
+        'status.context_only.detail':
+          '{engine} does not support per-turn Harness MCP tools yet; only host environment context is injected while file editing and shell run natively in {engine}.',
         'status.custom.label': '{engine} + Mode tools',
         'status.custom.detail':
           'File editing and shell run natively in {engine}; Harness tools from the "{preset}" mode and installed plugins are also available.',
@@ -193,7 +199,9 @@ window.__ModuleLoader__.load({
       );
     }
 
-    function presetStatusKey(presetId) {
+    function presetStatusKey(presetId, supportsMcpServers = true) {
+      if (presetId === 'minimal') return 'minimal';
+      if (supportsMcpServers === false) return 'context_only';
       switch (presetId) {
         case 'standard':
           return 'standard';
@@ -201,8 +209,6 @@ window.__ModuleLoader__.load({
           return 'cordis';
         case 'ptc':
           return 'ptc';
-        case 'minimal':
-          return 'minimal';
         default:
           return 'custom';
       }
@@ -287,7 +293,8 @@ window.__ModuleLoader__.load({
           ? sessionPreset
           : defaultPresetId || 'standard';
 
-      const key = presetStatusKey(presetId);
+      const supportsMcpServers = activeDriver.capabilities?.mcpServers !== false;
+      const key = presetStatusKey(presetId, supportsMcpServers);
       const params = { engine: engineLabel, preset: presetId };
       const label = translate(`status.${key}.label`, params);
       const detail = translate(`status.${key}.detail`, params);
@@ -300,12 +307,13 @@ window.__ModuleLoader__.load({
           'data-surface': surface,
           'data-preset': presetId,
           'data-provider': currentProvider,
+          'data-bridge-mode': key,
           title: Tooltip ? undefined : detail,
         },
         h(
           'span',
           { className: 'dsh-host-bridge-hint-icon', 'aria-hidden': 'true' },
-          h(BridgeIcon, { muted: key === 'minimal' }),
+          h(BridgeIcon, { muted: key === 'minimal' || key === 'context_only' }),
         ),
         h('span', { className: 'dsh-host-bridge-hint-text' }, label),
       );

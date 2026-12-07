@@ -17,12 +17,44 @@
 
 import { Service } from '@deepseek-ai/cordis';
 import { LlmAdapter, LlmError, ReasoningEffortId } from '@deepseek-ai/dsh-llm';
+import {
+  findBinaryExecutable,
+  searchPaths,
+  spawnJsonLineProcess,
+  stopProcess,
+} from './runtime-kit.mjs';
 
 export const DRIVERS_LIST_PATH = '/api/dsh-external-agents/drivers';
 export const EXTERNAL_AGENTS_CONTRACT_VERSION = 1;
 export const SUPPORTED_CONTRACT_VERSIONS = Object.freeze([1]);
+export const EXTERNAL_AGENTS_RUNTIME_KIT = Object.freeze({
+  searchPaths,
+  findBinaryExecutable,
+  stopProcess,
+  spawnJsonLineProcess,
+});
 
 const DEFAULT_CONTEXT_WINDOW = 200000;
+const MAX_ICON_PAYLOAD_BYTES = 64 * 1024;
+const SAFE_RASTER_DATA_URL_RE = /^data:image\/(?:png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$/i;
+
+export function normalizeIconUrl(value) {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  if (!trimmed || Buffer.byteLength(trimmed, 'utf8') > MAX_ICON_PAYLOAD_BYTES) {
+    return undefined;
+  }
+  return SAFE_RASTER_DATA_URL_RE.test(trimmed) ? trimmed : undefined;
+}
+
+export function normalizeIconSvg(value) {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  if (!trimmed || Buffer.byteLength(trimmed, 'utf8') > MAX_ICON_PAYLOAD_BYTES) {
+    return undefined;
+  }
+  return trimmed.startsWith('<svg') && trimmed.endsWith('</svg>') ? trimmed : undefined;
+}
 
 /**
  * Format a human-readable effort display name.
@@ -304,13 +336,16 @@ class DriverRecord {
   toPublicSummary() {
     const ui = this.driver.ui && typeof this.driver.ui === 'object' ? this.driver.ui : {};
     const capabilities = normalizeCapabilities(this.driver.capabilities);
+    const iconSvg = normalizeIconSvg(ui.iconSvg);
+    const iconUrl = normalizeIconUrl(ui.iconUrl);
     return {
       id: this.driver.id,
       providerId: this.providerId,
       displayName: this.driver.provider.displayName,
       shortLabel: typeof ui.shortLabel === 'string' && ui.shortLabel ? ui.shortLabel : this.driver.provider.displayName,
       iconKey: typeof ui.iconKey === 'string' && ui.iconKey ? ui.iconKey : undefined,
-      iconSvg: typeof ui.iconSvg === 'string' && ui.iconSvg ? ui.iconSvg : undefined,
+      iconSvg,
+      iconUrl,
       order: typeof ui.order === 'number' ? ui.order : 100,
       available: this.isAvailable(),
       binaryPath: this.binaryPath(),
@@ -336,6 +371,7 @@ export class ExternalAgentsService extends Service {
     super(ctx, 'externalAgents');
     this.contractVersion = EXTERNAL_AGENTS_CONTRACT_VERSION;
     this.supportedContractVersions = SUPPORTED_CONTRACT_VERSIONS;
+    this.runtimeKit = EXTERNAL_AGENTS_RUNTIME_KIT;
     /**
      * Keep the host service's own Context explicitly separate from Cordis's
      * caller-shadowed `this.ctx` inside proxied service methods!
