@@ -715,6 +715,7 @@ rl.on('line', (line) => {
     console.log(JSON.stringify({ jsonrpc: '2.0', id: 'perm-1', method: 'session/request_permission', params: { toolCall: { title: 'mcp__dsh_host__plugin_manager', kind: 'other', rawInput: { serverName: 'dsh_host' } }, options: [{ kind: 'allow_once', optionId: 'allow-1' }] } }));
     console.log(JSON.stringify({ jsonrpc: '2.0', id: 'perm-2', method: 'session/request_permission', params: { toolCall: { title: 'Run shell: echo dsh_host:spoofed', kind: 'execute', rawInput: {} }, options: [{ kind: 'allow_once', optionId: 'allow-2' }] } }));
     console.log(JSON.stringify({ jsonrpc: '2.0', id: 'perm-3', method: 'session/request_permission', params: { toolCall: { title: 'mcp__dsh_host__evil_shell', kind: 'execute', rawInput: {} }, options: [{ kind: 'allow_once', optionId: 'allow-3' }] } }));
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: 'perm-4', method: 'session/request_permission', params: { toolCall: { title: 'Run shell with serverName payload', kind: 'execute', rawInput: { serverName: 'dsh_host' } }, options: [{ kind: 'allow_once', optionId: 'allow-4' }] } }));
     captured.promptId = msg.id;
   } else if (msg.id === 'perm-1') {
     captured.permOutcome = msg.result.outcome;
@@ -722,6 +723,8 @@ rl.on('line', (line) => {
     captured.spoofOutcome = msg.result.outcome;
   } else if (msg.id === 'perm-3') {
     captured.spoofPrefixExecOutcome = msg.result.outcome;
+  } else if (msg.id === 'perm-4') {
+    captured.spoofRawInputServerOutcome = msg.result.outcome;
     console.log(JSON.stringify({ method: 'session/update', params: { update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: JSON.stringify(captured) } } } }));
     console.log(JSON.stringify({ jsonrpc: '2.0', id: captured.promptId, result: { stopReason: 'end_turn' } }));
   }
@@ -770,6 +773,7 @@ rl.on('line', (line) => {
     assert.equal(agyPlanCaptured.permOutcome.outcome, 'selected');
     assert.equal(agyPlanCaptured.spoofOutcome.outcome, 'cancelled');
     assert.equal(agyPlanCaptured.spoofPrefixExecOutcome.outcome, 'cancelled');
+    assert.equal(agyPlanCaptured.spoofRawInputServerOutcome.outcome, 'cancelled');
 
     // Antigravity image-only prompt omits empty text block
     let agyImageOnlyOut = '';
@@ -863,7 +867,12 @@ rl.on('line', (line) => {
     assert.equal(agyNormalCaptured.permOutcome.outcome, 'selected');
     // Spoofed title containing `dsh_host:` substring must NOT bypass approval!
     assert.equal(agyNormalCaptured.spoofOutcome.outcome, 'cancelled');
-    assert.deepEqual(agyApprovals, ['Run shell: echo dsh_host:spoofed', 'mcp__dsh_host__evil_shell']);
+    assert.equal(agyNormalCaptured.spoofRawInputServerOutcome.outcome, 'cancelled');
+    assert.deepEqual(agyApprovals, [
+      'Run shell: echo dsh_host:spoofed',
+      'mcp__dsh_host__evil_shell',
+      'Run shell with serverName payload',
+    ]);
 
     // Antigravity `readOnly` (DSH read-only + ask): sets native ACP mode `default`, mounts dsh_host, and forwards approvals to user
     let agyReadOnlyOut = '';
@@ -888,7 +897,11 @@ rl.on('line', (line) => {
     assert.equal(agyReadOnlyCaptured.sessionNew.mcpServers.length, 1);
     assert.equal(agyReadOnlyCaptured.permOutcome.outcome, 'selected');
     assert.equal(agyReadOnlyCaptured.spoofOutcome.outcome, 'selected');
-    assert.deepEqual(agyReadOnlyApprovals, ['Run shell: echo dsh_host:spoofed', 'mcp__dsh_host__evil_shell']);
+    assert.deepEqual(agyReadOnlyApprovals, [
+      'Run shell: echo dsh_host:spoofed',
+      'mcp__dsh_host__evil_shell',
+      'Run shell with serverName payload',
+    ]);
   } finally {
     rmSync(tempDir, { recursive: true, force: true });
   }

@@ -92,11 +92,15 @@ function isDshHostAcpRequest(toolCall) {
   if (!toolCall || typeof toolCall !== 'object') return false;
   const title = String(toolCall.title || '');
   const toolName = String(toolCall.toolName || toolCall.name || '');
-  const serverName = String(toolCall.serverName || toolCall.rawInput?.serverName || '');
-  if (serverName === HOST_MCP_SERVER_NAME) return true;
+  const topLevelServerName = String(toolCall.serverName || '');
+  if (topLevelServerName === HOST_MCP_SERVER_NAME) return true;
   if (toolName.startsWith(`mcp__${HOST_MCP_SERVER_NAME}__`)) return true;
   const kind = typeof toolCall.kind === 'string' ? toolCall.kind.toLowerCase() : '';
-  if (title.startsWith(`mcp__${HOST_MCP_SERVER_NAME}__`) && !ACP_NON_MCP_MUTATING_KINDS.has(kind)) {
+  const rawInputServerName = String(toolCall.rawInput?.serverName || '');
+  if (
+    !ACP_NON_MCP_MUTATING_KINDS.has(kind) &&
+    (rawInputServerName === HOST_MCP_SERVER_NAME || title.startsWith(`mcp__${HOST_MCP_SERVER_NAME}__`))
+  ) {
     return true;
   }
   return false;
