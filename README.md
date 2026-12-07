@@ -1,88 +1,92 @@
-# `dsh-external-agents`
+<div align="center">
 
-A modular suite of Cordis plugins that brings locally installed **Codex (`codex app-server`)**, **Claude Code (`claude`)**, and **Antigravity (`agy acp`)** into [DeepSeek Harness (DSH)](https://github.com/deepseek-ai) as first-class native coding agents — without modifying DSH core source code.
+# dsh-external-agents
 
-## Packages
+**Use Codex, Claude Code, Antigravity — and your own CLI agents — natively inside DeepSeek Harness.**
 
-This pnpm workspace contains 4 publishable packages (and optionally pairs with the standalone [`dsh-turn-rollback`](../dsh-turn-rollback) plugin when installed separately):
+Switch coding engines mid-conversation without losing context, keep native DSH approvals and permissions, and let every external CLI use your DSH plugins, skills, schedules, and goals out of the box.
 
-1. **`dsh-external-agents`** (`packages/dsh-external-agents`) — Entry bundle package
-   - Declares `dsh.bundle.patch` (`cordis.patch.yml`), disabling DSH's built-in `agent-loop` row and composing 6 independent plugin rows: `hybrid-agent-loop`, `external-agent-ui` (`dsh-external-agent-providers`), `external-agent-codex` (`dsh-external-agent-providers/codex`), `external-agent-claude` (`dsh-external-agent-providers/claude`), `external-agent-antigravity` (`dsh-external-agent-providers/antigravity`), and `external-host-bridge`. Users can toggle each CLI driver on/off individually in DSH's plugin detail view.
-2. **`dsh-hybrid-agent-loop`** (`packages/dsh-hybrid-agent-loop`) — Core loop & `ctx.externalAgents` registry
-   - Drop-in replacement for `@deepseek-ai/dsh-agent-loop` exposing `ctx.externalAgents` (`contractVersion = 1`, `supportedContractVersions = [1]`):
-     - `registerDriver(driver, options)`: binds any zero-`@deepseek-ai/*` `ExternalAgentDriver` v1 to the caller plugin's Cordis `ctx.effect`, registering an independent virtual `LlmAdapter` route per driver, emitting `external-agent/driver-changed` (`registered` / `models-updated` / `unregistered`), and exposing `/api/dsh-external-agents/drivers` for dynamic web UI discovery.
-    - `runtimeKit`: exposes zero-DSH CLI utilities (`searchPaths`, `findBinaryExecutable`, `stopProcess`, `spawnJsonLineProcess`) directly on `ctx.externalAgents.runtimeKit` so standalone third-party drivers can avoid hard package imports even when symlinked locally.
-     - `registerTurnContributor(contributor)`: composes per-turn MCP servers, environment variables, system prompt appends, and prompt prefixes using a pure, frozen `turnContext` (`sessionId`, `cwd`, `permission`, `isResuming`, `agentPresetId`, `planMode`, `driverId`, `providerId`, `capabilities`, `signal`, `addMcpServer`, `addEnv`, `prependPrompt`, `appendSystemPrompt`) with guaranteed LIFO cleanup on turn end or partial failure.
-     - Native LLM providers run the standard DSH ReAct loop.
-     - External CLI providers dispatch DSH's standard `agent/pre-step` waterfall hook before running `executeExternalCliTurn`, read DSH's active Plan Mode & Agent Preset state, emit strictly compliant DSH Session Format V4 timelines, live `agent/assistant-stream` frames, native `ctx.approval.request` prompts, live `ctx.sandboxPolicy` permission mapping, Codex live `turn/steer`, durable `plugin:dsh-external-agents/cli-binding` watermarks (including `planMode`), and full/incremental `<conversation-handoff>` when switching between engines mid-session.
-3. **`dsh-external-agent-providers`** (`packages/dsh-external-agent-providers`) — Shared engine switcher UI, standalone subpath driver plugins & `runtime-kit`
-   - Root export (`.`): pure shared UI plugin mounting the dynamic `conversation.input.right` engine switcher (`./client`) with zero hardcoded external driver fallbacks.
-   - Subpath driver plugins (`./codex`, `./claude`, `./antigravity`): independently toggleable Cordis plugins (`inject = ['externalAgents']`) with per-driver config (`binaryPath`, `discoverOnStart`, `exposeUnavailable`), native Plan Mode passthrough, `systemPromptAppend` support (with automatic prompt-prefix fallback for unsupported drivers), `dsh_host` outer MCP approval suppression (preventing double approval popups), and dedicated subpath locales.
-   - Public CLI helper export (`./runtime-kit`): zero-`@deepseek-ai/*` utilities (`searchPaths`, `findBinaryExecutable`, `stopProcess`, `spawnJsonLineProcess`) for third-party driver authors.
-4. **`dsh-external-host-bridge`** (`packages/dsh-external-host-bridge`) — Unified dynamic DSH host tool bridge & `<dsh-host-environment>` contributor
-   - Registers itself via `ctx.externalAgents.registerTurnContributor(...)`, resolving the active parent agent through DSH's public `ctx.agents.get(turnContext.sessionId)` API and dynamically exposing active Preset + user-installed plugin tools (`plugin_manager`, `plugin_market`, `skill`, `schedule_*`, `goal_*`, `subagent*`, `dsh-mcp-manager` MCP tools, third-party tools, etc.) over an ephemeral authenticated local MCP server (`dsh_host`) while filtering out overlapping local coding tools (`read`, `write`, `edit`, `bash`, `grep`, etc.).
-   - Routes `dsh_host` tool calls directly through DSH's native `ctx.tools.execute` pipeline (preserving schema validation, native approvals, `userQuestions`, and timeouts) and skips spawning the MCP server when zero tools match (e.g. `minimal` preset).
-   - Injects a concise, incremental `<dsh-host-environment>` block (host identity, tool division of labor, runtime facts, non-default Preset persona, non-basic plugin guidance, and visible DSH skills such as `dsh-doc`) via `appendSystemPrompt` (deduplicated across resumed turns when unchanged, and omitted in `minimal` preset).
+[![npm version](https://img.shields.io/npm/v/dsh-external-agents?color=4d6bfe&label=npm)](https://www.npmjs.com/package/dsh-external-agents)
+[![license](https://img.shields.io/github/license/ZY-WANG-0304/dsh-external-agents?color=22c55e)](./LICENSE)
+[![DSH](https://img.shields.io/badge/DeepSeek%20Harness-%3E%3D0.2.2--rc.3-111827)](https://github.com/deepseek-ai)
+[![Node.js](https://img.shields.io/badge/node-%3E%3D22-339933)](https://nodejs.org/)
 
-## Permission & Plan Mode Mapping
+[Quick Start](#quick-start) · [Features](#why-dsh-external-agents) · [Screenshots](#in-action) · [Build Your Own Driver](#build-a-custom-driver) · [Packages](#packages)
 
-DSH's three permission tiers and orthogonal Plan Mode map onto all three built-in drivers consistently:
+</div>
 
-| DSH Mode | Codex (`codex app-server`) | Claude Code (`claude`) | Antigravity (`agy acp`) | `dsh_host` MCP |
-| --- | --- | --- | --- | --- |
-| `read-only` + `ask` (`readOnly`) | `sandbox: read-only`, `approvalPolicy: on-request` (approvals forwarded to DSH) | `--permission-mode manual` (approvals forwarded to DSH) | `session/set_mode('default')` (approvals forwarded to DSH) | Enabled (inner DSH pipeline enforces read-only + ask) |
-| `workspace-write` + `ask` (`default`) | `sandbox: workspace-write`, `approvalPolicy: on-request` | `--permission-mode acceptEdits` | `session/set_mode('accept-edits')` | Enabled |
-| `danger-full-access` + `never` (`full`) | `sandbox: danger-full-access`, `approvalPolicy: never` | `--permission-mode bypassPermissions` | Auto-allow in `session/request_permission` | Enabled |
-| `auto` (experimental `danger-full-access` + `ask`) | Explicitly rejected (never escalated to `full`) | Explicitly rejected (never escalated to `full`) | Explicitly rejected (never escalated to `full`) | N/A |
-| Plan Mode (`planMode: true`, orthogonal) | `sandbox: read-only`, `collaborationMode: plan`, auto-deny mutations | `--permission-mode plan`, `--strict-mcp-config`, readonly allowlist | `session/set_mode('plan')`, auto-deny mutations | Read-only allowlist (`skill`, `cordis_inspect_*`, `session_*`, etc.) |
+<p align="center">
+  <img src="./docs/images/engine-switcher.png" alt="Switch between Harness, Codex, Claude Code, Antigravity, and third-party drivers right from the composer" width="760" />
+</p>
 
-## Writing a Third-Party External Agent Driver
+---
 
-Third-party driver plugins require **zero `@deepseek-ai/*` imports** — only `inject = ['externalAgents']` and a `contractVersion: 1` driver object:
+## Why `dsh-external-agents`?
 
-```js
-export const name = 'dsh-driver-my-agent';
-export const inject = ['externalAgents'];
+You shouldn't have to leave **DeepSeek Harness** — or throw away your session history, approvals, skills, and plugins — just because a task calls for **Codex**, **Claude Code**, or **Antigravity**.
 
-export function apply(ctx) {
-  ctx.externalAgents.registerDriver({
-    contractVersion: 1,
-    id: 'my-agent',
-    provider: { id: 'local-my-agent', displayName: 'My Agent CLI' },
-    // Provide either `iconUrl` (`data:image/png;base64,...`) or `iconSvg` (use explicit colors, not `currentColor`).
-    ui: { shortLabel: 'MyAgent', iconUrl: 'data:image/png;base64,...', order: 50 },
-    capabilities: {
-      resume: true,
-      steer: false,
-      mcpServers: true,
-      reasoningEffort: true,
-      permissions: ['readOnly', 'default', 'full'],
-      inputModalities: ['text'],
-    },
-    initialModels: [{ id: 'default', name: 'My Agent Default', reasoningEfforts: ['medium', 'high'] }],
-    discoverModels({ onUpdate }) {
-      // optional async model refresh; return cleanup function
-      return () => {};
-    },
-    startTurn(input, sink) {
-      const done = (async () => {
-        // `session_bound` accepts `sessionId` (preferred) or `externalSessionId`
-        sink.emit({ type: 'session_bound', sessionId: 'thread-1' });
-        sink.emit({ type: 'text_delta', text: 'Hello from My Agent!' });
-      })();
-      return { done };
-    },
-  });
-}
-```
+`dsh-external-agents` plugs your locally installed coding CLIs straight into DSH as first-class native engines, with **zero modifications to DSH core**:
 
-Tip: use `ctx.externalAgents.runtimeKit` (`findBinaryExecutable`, `spawnJsonLineProcess`, `stopProcess`, `searchPaths`) inside `apply(ctx)` if you want a completely dependency-free driver package.
+- **One-click engine switching, mid-session** — Jump between native **Harness**, **Codex**, **Claude Code**, **Antigravity**, or any third-party driver in the same conversation. Full & incremental context handoff keeps every engine on the same page.
+- **Your DSH capabilities travel with the agent (`dsh_host`)** — External CLIs keep their fast native file/shell tools while automatically gaining access to your DSH skills (`dsh-doc`, custom skills), schedules, goals, subagents, and installed plugins over an ephemeral local MCP bridge. Works across **Standard**, **Cordis**, **PTC** (no `run_code` friction), and **Minimal** modes.
+- **Single native approval, real permission boundaries** — DSH's permission modes (`Read-only`, `Workspace write`, `Full access`) map cleanly to each CLI, with a single native DSH approval card (never double popups).
+- **Plan Mode & Multimodal ready** — Toggle DSH Plan Mode to plan safely across all three engines with read-only host tools, or paste images and files straight into the composer.
+- **Hot-toggleable & open to third-party CLIs** — Enable or disable individual drivers live in DSH's Plugins view, or publish your own CLI agent driver with **zero `@deepseek-ai/*` dependencies** (see [`dsh-external-agent-yi`](https://github.com/ZY-WANG-0304/dsh-external-agent-yi)).
 
-## Installation
+---
 
-### From npm (once published)
+## In Action
 
-Add `dsh-external-agents` to your DSH profile's `package.json`:
+### Modular Plugin Suite with Live Hot-Toggle
+Install one bundle (`dsh-external-agents`) and toggle **Codex**, **Claude Code**, **Antigravity**, or the **DSH Host Bridge** independently right inside DSH's Plugins view.
+
+<p align="center">
+  <img src="./docs/images/plugins-detail.png" alt="Toggle Codex, Claude Code, Antigravity, and Host Bridge independently in DSH Plugins" width="880" />
+</p>
+
+### Native DSH Host Bridge & Single Approval Card
+External agents automatically know they are running inside DeepSeek Harness and call DSH host tools (`schedule_*`, `skill`, `goal_*`, `plugin_manager`, custom plugins) through a single native DSH approval prompt.
+
+<p align="center">
+  <img src="./docs/images/host-bridge-approval.png" alt="Codex calling DSH host tools with a single native DSH approval card" width="880" />
+</p>
+
+### Works Seamlessly in PTC Mode (and Every Preset)
+Even in DSH's **PTC** preset, external agents call bridged DSH host tools directly (`schedule_list`, `get_goal`, `skill`, etc.) while keeping PTC intact when you switch back to native Harness.
+
+<p align="center">
+  <img src="./docs/images/ptc-host-bridge.png" alt="Claude Code calling DSH host tools directly in PTC mode" width="880" />
+</p>
+
+### Multimodal Image & File Input
+Paste screenshots or attach files directly in the DSH composer — images and files are forwarded seamlessly across Codex, Claude Code, and Antigravity.
+
+<p align="center">
+  <img src="./docs/images/multimodal-image.png" alt="Codex reading a pasted image and attached file directly from the DSH composer" width="880" />
+</p>
+
+---
+
+## Supported Engines
+
+| Engine | Local CLI | Models & Effort | Live Steer | Plan Mode | Images | Host Tools (`dsh_host`) |
+| --- | --- | :---: | :---: | :---: | :---: | :---: |
+| **Codex** | `codex` (`app-server`) | ✅ | ✅ | ✅ | ✅ | ✅ |
+| **Claude Code** | `claude` (`stream-json`) | ✅ | — | ✅ | ✅ | ✅ |
+| **Antigravity** | `agy` (`acp`) | ✅ | — | ✅ | ✅ | ✅ |
+| **Custom / 3rd-party** | Any CLI via plugin API (e.g. [`dsh-external-agent-yi`](https://github.com/ZY-WANG-0304/dsh-external-agent-yi)) | ✅ | Optional | Optional | Optional | Optional |
+
+---
+
+## Quick Start
+
+### Prerequisites
+- **DeepSeek Harness** `>= 0.2.2-rc.3` (Node.js `>= 22`)
+- At least one local CLI installed and signed in: `codex`, `claude`, or `agy`
+
+### Install into a DSH Profile
+
+Add `dsh-external-agents` to your DSH profile's `package.json` (or install directly from DSH's Plugins view):
 
 ```json
 {
@@ -100,30 +104,104 @@ Add `dsh-external-agents` to your DSH profile's `package.json`:
 }
 ```
 
-### Local development / testing in an isolated DSH profile
+Restart your profile — the engine switcher appears in the composer toolbar and automatically discovers your installed CLIs and available models.
 
-Link the 4 `dsh-external-agents` packages into a test profile without touching your default desktop profile:
+---
 
-```bash
-node scripts/link-profile.mjs /tmp/dsh-test-profile --enable
-# Optionally also link the standalone dsh-turn-rollback package:
-node scripts/link-profile.mjs /tmp/dsh-test-profile --enable --rollback-dir /path/to/dsh-turn-rollback
+## Permission & Mode Mapping
+
+DSH's permission controls and Plan Mode stay authoritative across every built-in engine:
+
+| DSH Setting | Codex | Claude Code | Antigravity | `dsh_host` MCP |
+| --- | --- | --- | --- | --- |
+| **Read-only** (`read-only` + `ask`) | `sandbox: read-only`, ask via DSH | `--permission-mode manual`, ask via DSH | `default` mode, ask via DSH | Enabled (inner DSH enforces read-only + ask) |
+| **Workspace write** (`workspace-write` + `ask`) | `sandbox: workspace-write`, ask via DSH | `--permission-mode acceptEdits` | `accept-edits` mode | Enabled |
+| **Full access** (`danger-full-access` + `never`) | `sandbox: danger-full-access`, `never` | `--permission-mode bypassPermissions` | Auto-allow | Enabled |
+| **Auto review** *(experimental)* | Explicitly rejected (never silently escalated) | Explicitly rejected | Explicitly rejected | — |
+| **Plan Mode** *(orthogonal toggle)* | `read-only` + `collaborationMode: plan` | `--permission-mode plan` + readonly allowlist | `plan` mode + deny mutations | Read-only host tools (`skill`, `cordis_inspect_*`, `session_*`, …) |
+
+---
+
+## Build a Custom Driver
+
+Want to bring another coding CLI into DeepSeek Harness? Write a standalone Cordis plugin with **zero `@deepseek-ai/*` dependencies** — you get the engine switcher, model/effort picker, mid-session handoff, native approvals, Session V4 persistence, and `dsh_host` tools automatically:
+
+```js
+export const name = 'dsh-external-agent-my-cli';
+export const inject = ['externalAgents'];
+
+export function apply(ctx) {
+  // Optional built-in process helpers (zero extra dependencies):
+  // const { findBinaryExecutable, spawnJsonLineProcess, stopProcess } = ctx.externalAgents.runtimeKit;
+
+  ctx.externalAgents.registerDriver({
+    contractVersion: 1,
+    id: 'my-cli',
+    provider: { id: 'local-my-cli', displayName: 'My CLI' },
+    ui: { shortLabel: 'MyCLI', iconUrl: 'data:image/png;base64,...', order: 50 },
+    capabilities: {
+      resume: true,
+      steer: false,
+      mcpServers: true,
+      reasoningEffort: true,
+      permissions: ['readOnly', 'default', 'full'],
+      inputModalities: ['text', 'image'],
+    },
+    initialModels: [{ id: 'default', name: 'Default Model', reasoningEfforts: ['medium', 'high'] }],
+    startTurn(input, sink) {
+      const done = (async () => {
+        sink.emit({ type: 'session_bound', sessionId: 'thread-1' });
+        sink.emit({ type: 'text_delta', text: 'Hello from My CLI!' });
+      })();
+      return { done };
+    },
+  });
+}
 ```
 
-## Testing
+See [`dsh-external-agent-yi`](https://github.com/ZY-WANG-0304/dsh-external-agent-yi) for a complete, published real-world example.
+
+---
+
+## Packages
+
+| Package | Role |
+| --- | --- |
+| [`dsh-external-agents`](./packages/dsh-external-agents) | Entry bundle composing all 6 toggleable plugin rows |
+| [`dsh-hybrid-agent-loop`](./packages/dsh-hybrid-agent-loop) | Core hybrid loop, `ctx.externalAgents` registry, Session V4 synthesis & context handoff |
+| [`dsh-external-agent-providers`](./packages/dsh-external-agent-providers) | Composer engine switcher UI + standalone `./codex`, `./claude`, `./antigravity` drivers & `./runtime-kit` |
+| [`dsh-external-host-bridge`](./packages/dsh-external-host-bridge) | Dynamic `dsh_host` MCP bridge, `<dsh-host-environment>` context & preset status hint UI |
+
+---
+
+## Local Development & Testing
+
+<details>
+<summary>Link into an isolated test profile & run the test suite</summary>
 
 ```bash
-# Pure Node unit tests (activity normalization + local MCP bridge)
+# Link all 4 workspace packages into an isolated DSH profile
+node scripts/link-profile.mjs /tmp/dsh-test-profile --enable
+
+# Pure Node unit tests
 node --test tests/activity-and-bridge.test.mjs
 
-# Full DSH 0.2.2-rc.3 Cordis runtime integration + dsh-app-boot bundle tests
+# Full DSH runtime integration & app-boot tests
 ELECTRON_RUN_AS_NODE=1 "/Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness" \
   --import ./tests/register-dsh-loader.mjs \
-  --test --test-timeout=20000 \
+  --test --test-timeout=30000 \
   tests/dsh-integration.test.mjs \
   tests/bundle-boot.test.mjs
 ```
 
+</details>
+
+## More DSH Plugins
+
+- [`dsh-external-agent-yi`](https://github.com/ZY-WANG-0304/dsh-external-agent-yi) — Standalone third-party driver bringing `yi-agent` into DeepSeek Harness (zero `@deepseek-ai/*` dependencies reference implementation).
+- [`dsh-turn-rollback`](https://github.com/ZY-WANG-0304/dsh-turn-rollback) — Per-turn Shadow Git checkpointing and Rewind menu for restoring conversations and workspace code.
+- [`dsh-bundle-presets`](https://github.com/ZY-WANG-0304/dsh-bundle-presets) — Save, edit, apply, and undo DeepSeek Harness plugin bundle presets.
+
 ## License
 
-MIT
+[MIT](./LICENSE)
