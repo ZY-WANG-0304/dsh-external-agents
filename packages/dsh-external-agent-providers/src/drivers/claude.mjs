@@ -124,9 +124,12 @@ const INITIAL_CLAUDE_MODELS = [
  * @param {() => string | undefined} resolveBinary
  * @param {(models: any[]) => void} onUpdate
  */
-function probeClaudeModels(resolveBinary, onUpdate) {
+function probeClaudeModels(resolveBinary, onUpdate, onDone) {
   const binary = resolveBinary();
-  if (!binary) return () => {};
+  if (!binary) {
+    onDone?.();
+    return () => {};
+  }
   const child = spawn(
     binary,
     ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose'],
@@ -153,6 +156,7 @@ function probeClaudeModels(resolveBinary, onUpdate) {
   child.once('close', () => {
     clearTimeout(timer);
     lines.close();
+    onDone?.();
   });
   lines.on('line', (line) => {
     try {
@@ -224,8 +228,8 @@ export function createClaudeDriver(options = {}) {
     getBinaryPath: () => resolveBinary() ?? null,
     describeModel: ({ available }) =>
       available ? 'Local CLI (claude)' : 'Local CLI (claude — not installed)',
-    discoverModels({ onUpdate }) {
-      return probeClaudeModels(resolveBinary, onUpdate);
+    discoverModels({ onUpdate, onDone }) {
+      return probeClaudeModels(resolveBinary, onUpdate, onDone);
     },
     startTurn(input, sink) {
       const binary = resolveBinary();

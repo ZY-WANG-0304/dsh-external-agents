@@ -118,9 +118,12 @@ function isAcpMutatingToolCall(toolCall) {
  * @param {() => string | undefined} resolveBinary
  * @param {(models: any[]) => void} onUpdate
  */
-function probeAntigravityModels(resolveBinary, onUpdate) {
+function probeAntigravityModels(resolveBinary, onUpdate, onDone) {
   const binary = resolveBinary();
-  if (!binary) return () => {};
+  if (!binary) {
+    onDone?.();
+    return () => {};
+  }
   const abort = new AbortController();
   execFile(
     binary,
@@ -132,27 +135,31 @@ function probeAntigravityModels(resolveBinary, onUpdate) {
       env: { ...process.env, PATH: searchPaths().join(delimiter) },
     },
     (error, stdout) => {
-      if (error) return;
-      const labels = {};
-      const reasoningMap = {};
-      for (const line of stdout.split(/\r?\n/)) {
-        if (!line.includes('\t')) continue;
-        const [rawId, rawLabel] = line.split('\t');
-        const id = rawId.trim();
-        if (!id) continue;
-        const match = /^(.*):(low|medium|high|xhigh|max)$/.exec(id);
-        const key = match?.[1] || id;
-        labels[key] =
-          rawLabel?.trim().replace(/\s*\((low|medium|high|xhigh|max)\)$/i, '') || key;
-        const efforts = (reasoningMap[key] ??= []);
-        if (match && !efforts.includes(match[2])) efforts.push(match[2]);
+      try {
+        if (error) return;
+        const labels = {};
+        const reasoningMap = {};
+        for (const line of stdout.split(/\r?\n/)) {
+          if (!line.includes('\t')) continue;
+          const [rawId, rawLabel] = line.split('\t');
+          const id = rawId.trim();
+          if (!id) continue;
+          const match = /^(.*):(low|medium|high|xhigh|max)$/.exec(id);
+          const key = match?.[1] || id;
+          labels[key] =
+            rawLabel?.trim().replace(/\s*\((low|medium|high|xhigh|max)\)$/i, '') || key;
+          const efforts = (reasoningMap[key] ??= []);
+          if (match && !efforts.includes(match[2])) efforts.push(match[2]);
+        }
+        const models = Object.keys(reasoningMap).map((id) => ({
+          id,
+          name: labels[id] || id,
+          reasoningEfforts: reasoningMap[id],
+        }));
+        if (models.length > 0) onUpdate(models);
+      } finally {
+        onDone?.();
       }
-      const models = Object.keys(reasoningMap).map((id) => ({
-        id,
-        name: labels[id] || id,
-        reasoningEfforts: reasoningMap[id],
-      }));
-      if (models.length > 0) onUpdate(models);
     },
   );
   return () => {
@@ -195,8 +202,8 @@ export function createAntigravityDriver(options = {}) {
     getBinaryPath: () => resolveBinary() ?? null,
     describeModel: ({ available }) =>
       available ? 'Local CLI (agy)' : 'Local CLI (agy — not installed)',
-    discoverModels({ onUpdate }) {
-      return probeAntigravityModels(resolveBinary, onUpdate);
+    discoverModels({ onUpdate, onDone }) {
+      return probeAntigravityModels(resolveBinary, onUpdate, onDone);
     },
     startTurn(input, sink) {
       const binary = resolveBinary();

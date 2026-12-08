@@ -105,9 +105,12 @@ export function readCodexModelsCache() {
  * @param {() => string | undefined} resolveBinary
  * @param {(models: any[]) => void} onUpdate
  */
-function probeCodexModels(resolveBinary, onUpdate) {
+function probeCodexModels(resolveBinary, onUpdate, onDone) {
   const binary = resolveBinary();
-  if (!binary) return () => {};
+  if (!binary) {
+    onDone?.();
+    return () => {};
+  }
   const child = spawn(binary, ['app-server'], {
     detached: process.platform !== 'win32',
     windowsHide: true,
@@ -130,6 +133,7 @@ function probeCodexModels(resolveBinary, onUpdate) {
   child.once('close', () => {
     clearTimeout(timer);
     lines.close();
+    onDone?.();
   });
 
   const entries = [];
@@ -219,10 +223,10 @@ export function createCodexDriver(options = {}) {
     getBinaryPath: () => resolveBinary() ?? null,
     describeModel: ({ available }) =>
       available ? 'Local CLI (codex)' : 'Local CLI (codex — not installed)',
-    discoverModels({ onUpdate }) {
+    discoverModels({ onUpdate, onDone }) {
       const cached = readCodexModelsCache();
       if (cached.length > 0) onUpdate(cached);
-      return probeCodexModels(resolveBinary, onUpdate);
+      return probeCodexModels(resolveBinary, onUpdate, onDone);
     },
     startTurn(input, sink) {
       const binary = resolveBinary();
