@@ -32,6 +32,7 @@ window.__ModuleLoader__.load({
     const EMPTY_DRIVERS_SNAPSHOT = Object.freeze({ drivers: [], loaded: true });
     const LOCALE_NS = 'dsh-external-agent-providers';
     const DRIVERS_API_PATH = '/api/dsh-external-agents/drivers';
+    const DRIVERS_REFRESH_MODELS_API_PATH = '/api/dsh-external-agents/refresh-models';
 
     const DICTIONARIES = {
       zh: {
@@ -40,6 +41,7 @@ window.__ModuleLoader__.load({
         'tooltip.currentSingle': '当前执行引擎：{engine}',
         'menu.title': '执行引擎',
         'aria.trigger': '执行引擎，当前 {engine}',
+        'models.syncing': '同步模型中…',
       },
       en: {
         'engine.native': 'Harness',
@@ -47,6 +49,7 @@ window.__ModuleLoader__.load({
         'tooltip.currentSingle': 'Active runtime engine: {engine}',
         'menu.title': 'Runtime Engine',
         'aria.trigger': 'Runtime engine, current {engine}',
+        'models.syncing': 'Syncing models…',
       },
     };
 
@@ -83,6 +86,9 @@ window.__ModuleLoader__.load({
       '.dsh-ext-engine-chevron{display:inline-flex;align-items:center;flex:none;color:var(--dsw-alias-label-caption);transition:transform 120ms ease}',
       '.dsh-ext-engine-chevron svg{width:12px;height:12px;display:block}',
       '.dsh-ext-engine-trigger[aria-expanded="true"] .dsh-ext-engine-chevron{transform:rotate(180deg)}',
+      '@keyframes dsh-ext-spin{to{transform:rotate(360deg)}}',
+      '.dsh-ext-model-sync{order:-1;display:flex;align-items:center;gap:6px;padding:4px 10px 6px;margin:0 0 4px;border-bottom:1px solid var(--dsw-alias-border-l2,rgba(128,128,128,0.16));font-size:11px;line-height:1.4;color:var(--dsw-alias-label-tertiary,rgba(128,128,128,0.8));user-select:none;pointer-events:none}',
+      '.dsh-ext-model-sync-spinner{width:10px;height:10px;flex:none;border-radius:50%;border:1.5px solid currentColor;border-top-color:transparent;animation:dsh-ext-spin .75s linear infinite}',
     ].join('');
 
     function ensureStyles() {
@@ -102,18 +108,38 @@ window.__ModuleLoader__.load({
      * `/api/dsh-external-agents/drivers` and refreshes automatically on
      * `llm/adapters-updated`, `llm/models-updated`, or `connection/reset`.
      */
-    function resolveDriversApiUrl() {
-      const relPath = DRIVERS_API_PATH.replace(/^\/+/, '');
+    function resolveApiUrl(apiPath) {
+      const relPath = String(apiPath || '').replace(/^\/+/, '');
       if (typeof document !== 'undefined' && typeof document.baseURI === 'string' && document.baseURI) {
         try {
           return new URL(relPath, document.baseURI).href;
         } catch {}
       }
-      return DRIVERS_API_PATH;
+      return apiPath;
+    }
+
+    function triggerDriverModelsRefresh(driverId) {
+      if (typeof window === 'undefined' || typeof window.fetch !== 'function') {
+        return Promise.resolve({ refreshed: [], refreshing: false });
+      }
+      const body = typeof driverId === 'string' && driverId.trim() ? { driverId: driverId.trim() } : {};
+      return window
+        .fetch(resolveApiUrl(DRIVERS_REFRESH_MODELS_API_PATH), {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(body),
+        })
+        .then((res) => (res && res.ok ? res.json() : null))
+        .then((payload) => ({
+          refreshed: Array.isArray(payload?.refreshed) ? payload.refreshed : [],
+          refreshing: Boolean(payload?.refreshing),
+        }))
+        .catch(() => ({ refreshed: [], refreshing: false }));
     }
 
     function createDriversStore() {
-      let snapshot = { drivers: [], loaded: false };
+      let snapshot = { drivers: [], loaded: false, refreshing: false };
       let inFlight = null;
       let pendingRefresh = false;
       const listeners = new Set();
@@ -127,7 +153,7 @@ window.__ModuleLoader__.load({
       const refresh = () => {
         if (typeof window === 'undefined' || typeof window.fetch !== 'function') {
           if (!snapshot.loaded) {
-            snapshot = { drivers: snapshot.drivers, loaded: true };
+            snapshot = { drivers: snapshot.drivers, loaded: true, refreshing: false };
             notify();
           }
           return Promise.resolve(snapshot);
@@ -137,21 +163,25 @@ window.__ModuleLoader__.load({
           return inFlight;
         }
         inFlight = window
-          .fetch(resolveDriversApiUrl(), { method: 'GET', credentials: 'same-origin' })
+          .fetch(resolveApiUrl(DRIVERS_API_PATH), { method: 'GET', credentials: 'same-origin' })
           .then((res) => (res && res.ok ? res.json() : null))
           .then((payload) => {
             if (payload && Array.isArray(payload.drivers)) {
-              snapshot = { drivers: payload.drivers, loaded: true };
+              const refreshing =
+                typeof payload.refreshing === 'boolean'
+                  ? payload.refreshing
+                  : payload.drivers.some((d) => Boolean(d?.refreshing));
+              snapshot = { drivers: payload.drivers, loaded: true, refreshing };
               notify();
             } else if (!snapshot.loaded) {
-              snapshot = { drivers: snapshot.drivers, loaded: true };
+              snapshot = { drivers: snapshot.drivers, loaded: true, refreshing: false };
               notify();
             }
             return snapshot;
           })
           .catch(() => {
             if (!snapshot.loaded) {
-              snapshot = { drivers: snapshot.drivers, loaded: true };
+              snapshot = { drivers: snapshot.drivers, loaded: true, refreshing: false };
               notify();
             }
             return snapshot;
@@ -356,18 +386,17 @@ window.__ModuleLoader__.load({
       );
     }
 
+    function fallbackTranslate(key, params) {
+      const template = DICTIONARIES.en[key] || key;
+      if (!params) return template;
+      return template.replace(/\{(\w+)\}/g, (match, name) =>
+        name in params ? String(params[name]) : match,
+      );
+    }
+
     function EngineIndicator(props) {
       const { available, directory, driversStore, load, select } = props;
-      const translate =
-        typeof props.t === 'function'
-          ? props.t
-          : (key, params) => {
-              const template = DICTIONARIES.en[key] || key;
-              if (!params) return template;
-              return template.replace(/\{(\w+)\}/g, (match, name) =>
-                name in params ? String(params[name]) : match,
-              );
-            };
+      const translate = typeof props.t === 'function' ? props.t : fallbackTranslate;
 
       const state = React.useSyncExternalStore(
         (cb) => (directory ? directory.subscribe(cb) : () => {}),
@@ -512,6 +541,9 @@ window.__ModuleLoader__.load({
         setOpen(false);
         const item = engineChoices.find((choice) => choice.key === id);
         if (!item?.selection || item.key === currentEngine || typeof select !== 'function') return;
+        if (item.driver?.id) {
+          void triggerDriverModelsRefresh(item.driver.id);
+        }
         try {
           await select(item.selection);
         } catch {}
@@ -535,8 +567,11 @@ window.__ModuleLoader__.load({
           title: Tooltip ? undefined : tooltipLabel,
           onClick: () => {
             if (!canSwitch || busy) return;
-            if (!open && typeof load === 'function') load();
-            if (!open && driversStore) driversStore.refresh();
+            if (!open) {
+              if (typeof load === 'function') load();
+              if (driversStore) driversStore.refresh();
+              void triggerDriverModelsRefresh();
+            }
             setOpen(!open);
           },
         },
@@ -597,6 +632,126 @@ window.__ModuleLoader__.load({
       );
     }
 
+    const MODEL_SYNC_DELAY_MS = 150;
+    const MODEL_SYNC_POLL_MS = 400;
+    const MODEL_SYNC_MAX_MS = 12000;
+
+    function ModelOptionsSyncBanner(props) {
+      const { available, directory, driversStore, t } = props;
+      ensureStyles();
+      const translate = typeof t === 'function' ? t : fallbackTranslate;
+      const dirState = React.useSyncExternalStore(
+        (cb) => (directory ? directory.subscribe(cb) : () => {}),
+        () => (directory ? directory.getSnapshot() : EMPTY_DIRECTORY_SNAPSHOT),
+      );
+      const driversState = React.useSyncExternalStore(
+        (cb) => (driversStore ? driversStore.subscribe(cb) : () => {}),
+        () => (driversStore ? driversStore.getSnapshot() : EMPTY_DRIVERS_SNAPSHOT),
+      );
+      const [syncing, setSyncing] = React.useState(false);
+      const [visible, setVisible] = React.useState(false);
+      const stopTimersRef = React.useRef(() => {});
+
+      React.useEffect(() => {
+        if (!available) return;
+        let cancelled = false;
+        let showTimer = null;
+        let pollTimer = null;
+        let maxTimer = null;
+
+        const stopTimers = () => {
+          if (showTimer) { clearTimeout(showTimer); showTimer = null; }
+          if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+          if (maxTimer) { clearTimeout(maxTimer); maxTimer = null; }
+        };
+        stopTimersRef.current = stopTimers;
+
+        const finish = () => {
+          stopTimers();
+          if (!cancelled) {
+            setSyncing(false);
+            setVisible(false);
+          }
+        };
+
+        const currentProvider = dirState?.current?.provider;
+        const drivers = Array.isArray(driversState?.drivers) ? driversState.drivers : [];
+        const matchedDriver = currentProvider
+          ? drivers.find((d) => d && d.providerId === currentProvider)
+          : null;
+        const targetDriverId = matchedDriver?.id;
+
+        void triggerDriverModelsRefresh(targetDriverId).then((result) => {
+          if (cancelled) return;
+          const active = Boolean(result?.refreshing);
+          if (!active) {
+            finish();
+            return;
+          }
+          setSyncing(true);
+          showTimer = setTimeout(() => {
+            if (!cancelled) setVisible(true);
+          }, MODEL_SYNC_DELAY_MS);
+          maxTimer = setTimeout(finish, MODEL_SYNC_MAX_MS);
+          if (driversStore && typeof driversStore.refresh === 'function') {
+            void driversStore.refresh();
+            pollTimer = setInterval(() => {
+              if (cancelled) return;
+              void driversStore.refresh().then((snap) => {
+                if (cancelled) return;
+                const stillRefreshing = targetDriverId
+                  ? Boolean(snap?.drivers?.find((d) => d?.id === targetDriverId)?.refreshing)
+                  : Boolean(snap?.refreshing);
+                if (!stillRefreshing) finish();
+              });
+            }, MODEL_SYNC_POLL_MS);
+          }
+        });
+
+        return () => {
+          cancelled = true;
+          stopTimers();
+          stopTimersRef.current = () => {};
+        };
+      }, [available]);
+
+      const driversSnapshotRef = React.useRef(driversState);
+      React.useEffect(() => {
+        const prev = driversSnapshotRef.current;
+        driversSnapshotRef.current = driversState;
+        if (!syncing) return;
+        // Only react to fresh snapshots arriving after syncing began so a stale
+        // pre-refresh snapshot (refreshing: false) cannot prematurely hide the banner.
+        if (prev === driversState) return;
+        const currentProvider = dirState?.current?.provider;
+        const drivers = Array.isArray(driversState?.drivers) ? driversState.drivers : [];
+        const matchedDriver = currentProvider
+          ? drivers.find((d) => d && d.providerId === currentProvider)
+          : null;
+        const stillRefreshing = matchedDriver
+          ? Boolean(matchedDriver.refreshing)
+          : Boolean(driversState?.refreshing);
+        if (driversState?.loaded && !stillRefreshing) {
+          stopTimersRef.current();
+          setSyncing(false);
+          setVisible(false);
+        }
+      }, [syncing, driversState, dirState?.current?.provider]);
+
+      if (!available || !syncing || !visible) return null;
+
+      return h(
+        'div',
+        {
+          className: 'dsh-ext-model-sync',
+          'data-dsh-model-sync': 'true',
+          'aria-live': 'polite',
+        },
+        h('span', { className: 'dsh-ext-model-sync-spinner', 'aria-hidden': 'true' }),
+        h('span', null, translate('models.syncing')),
+      );
+    }
+
     return {
         inject: ['slots', 'locale', 'sessions', 'modelDirectories'],
       apply(ctx) {
@@ -612,9 +767,13 @@ window.__ModuleLoader__.load({
               const offModels = remoteCtx.remote.$on('llm/models-updated', () => {
                 driversStore.refresh();
               });
+              const offDriverChanged = remoteCtx.remote.$on('external-agent/driver-changed', () => {
+                driversStore.refresh();
+              });
               return () => {
                 try { offAdapters?.(); } catch {}
                 try { offModels?.(); } catch {}
+                try { offDriverChanged?.(); } catch {}
               };
             }, 'dsh-external-agent-providers: remote driver refresh');
           });
@@ -652,6 +811,28 @@ window.__ModuleLoader__.load({
               },
             },
             EngineIndicator,
+          ),
+        );
+        ctx.slots.inject('conversation.input.model.options', () =>
+          ctx.slots.register(
+            {
+              name: 'conversation.input.model.options',
+              id: 'dsh-external-agent-providers/model-options-sync',
+              order: -1,
+              locale: LOCALE_NS,
+              inject: (sessionId) => {
+                const models = ctx.modelDirectories;
+                const sessions = ctx.sessions;
+                const available = sessions.subagentAddress(sessionId) === undefined;
+                const directory = models.directoryFor(sessionId);
+                return {
+                  available,
+                  directory: directory.store,
+                  driversStore,
+                };
+              },
+            },
+            ModelOptionsSyncBanner,
           ),
         );
       },

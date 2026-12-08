@@ -25,6 +25,7 @@ import {
 } from './runtime-kit.mjs';
 
 export const DRIVERS_LIST_PATH = '/api/dsh-external-agents/drivers';
+export const DRIVERS_REFRESH_MODELS_PATH = '/api/dsh-external-agents/refresh-models';
 export const EXTERNAL_AGENTS_CONTRACT_VERSION = 1;
 export const SUPPORTED_CONTRACT_VERSIONS = Object.freeze([1]);
 export const EXTERNAL_AGENTS_RUNTIME_KIT = Object.freeze({
@@ -35,6 +36,8 @@ export const EXTERNAL_AGENTS_RUNTIME_KIT = Object.freeze({
 });
 
 const DEFAULT_CONTEXT_WINDOW = 200000;
+const DEFAULT_REFRESH_COOLDOWN_MS = 8000;
+const MAX_DISCOVERY_INFLIGHT_MS = 15000;
 const MAX_ICON_PAYLOAD_BYTES = 64 * 1024;
 const SAFE_RASTER_DATA_URL_RE = /^data:image\/(?:png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$/i;
 
@@ -111,6 +114,37 @@ export function normalizeCapabilities(rawCapabilities) {
     ),
     inputModalities: Object.freeze(normalizeModalities(cap.inputModalities)),
   });
+}
+
+function areNormalizedModelsEqual(prevModels, nextModels) {
+  if (!Array.isArray(prevModels) || !Array.isArray(nextModels)) return false;
+  if (prevModels.length !== nextModels.length) return false;
+  for (let i = 0; i < prevModels.length; i += 1) {
+    const a = prevModels[i];
+    const b = nextModels[i];
+    if (
+      a.id !== b.id ||
+      a.name !== b.name ||
+      a.description !== b.description ||
+      a.contextWindow !== b.contextWindow ||
+      a.defaultReasoningEffort !== b.defaultReasoningEffort
+    ) {
+      return false;
+    }
+    if (
+      a.reasoningEfforts.length !== b.reasoningEfforts.length ||
+      a.reasoningEfforts.some((v, idx) => v !== b.reasoningEfforts[idx])
+    ) {
+      return false;
+    }
+    if (
+      a.inputModalities.length !== b.inputModalities.length ||
+      a.inputModalities.some((v, idx) => v !== b.inputModalities[idx])
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function normalizeDriverModels(rawModels, driver) {
@@ -234,7 +268,11 @@ class DriverRecord {
     this.defaultModalities = normalizeModalities(driver.capabilities?.inputModalities);
     this.models = normalizeDriverModels(driver.initialModels || [], driver);
     this.stopDiscovery = null;
+    this.discoveryInFlight = false;
+    this.discoverySeq = 0;
+    this.lastDiscoveryAt = 0;
     this.disposeLlm = null;
+    this.adapter = null;
     this.disposed = false;
   }
 
@@ -264,8 +302,19 @@ class DriverRecord {
     return Boolean(this.options.exposeUnavailable) || this.isAvailable();
   }
 
+  isRefreshing(now = Date.now()) {
+    return Boolean(
+      this.discoveryInFlight &&
+      this.lastDiscoveryAt > 0 &&
+      now - this.lastDiscoveryAt < MAX_DISCOVERY_INFLIGHT_MS,
+    );
+  }
+
   updateModels(nextModels) {
-    this.models = normalizeDriverModels(nextModels, this.driver);
+    const normalized = normalizeDriverModels(nextModels, this.driver);
+    const changed = !areNormalizedModelsEqual(this.models, normalized);
+    this.models = normalized;
+    return changed;
   }
 
   listLlmModels(provider) {
@@ -349,6 +398,7 @@ class DriverRecord {
       order: typeof ui.order === 'number' ? ui.order : 100,
       available: this.isAvailable(),
       binaryPath: this.binaryPath(),
+      refreshing: this.isRefreshing(),
       capabilities: {
         resume: capabilities.resume,
         steer: capabilities.steer,
@@ -387,6 +437,7 @@ export class ExternalAgentsService extends Service {
     this.driversByProvider = new Map();
     /** @type {Set<any>} */
     this.contributors = new Set();
+    this.refreshCooldownMs = DEFAULT_REFRESH_COOLDOWN_MS;
   }
 
   async [Service.init]() {
@@ -396,13 +447,179 @@ export class ExternalAgentsService extends Service {
         methods: ['GET'],
         requestBody: 'buffered',
         fetch: async () => {
+          const drivers = this.listDrivers();
           return Response.json(
-            { drivers: this.listDrivers() },
+            { drivers, refreshing: drivers.some((d) => d.refreshing) },
+            { headers: { 'cache-control': 'no-store' } },
+          );
+        },
+      });
+      connCtx.connection.fetch.register({
+        path: DRIVERS_REFRESH_MODELS_PATH,
+        methods: ['POST'],
+        requestBody: 'buffered',
+        fetch: async (request) => {
+          let driverId;
+          let force = false;
+          try {
+            const body = await request.json();
+            if (typeof body?.driverId === 'string' && body.driverId.trim()) {
+              driverId = body.driverId.trim();
+            }
+            if (body?.force === true) {
+              force = true;
+            }
+          } catch {
+            // Empty or non-JSON body refreshes all registered drivers.
+          }
+          const refreshed = this.refreshDriverModels(driverId, { force });
+          const refreshing = this.isRefreshing(driverId);
+          return Response.json(
+            { refreshed, refreshing },
             { headers: { 'cache-control': 'no-store' } },
           );
         },
       });
     });
+  }
+
+  /**
+   * Whether one driver or any registered driver currently has an active in-flight
+   * model discovery probe.
+   *
+   * @param {string} [driverId]
+   * @returns {boolean}
+   */
+  isRefreshing(driverId) {
+    const now = Date.now();
+    if (driverId) {
+      const record = this.driversById.get(driverId);
+      return Boolean(record && record.isRefreshing(now));
+    }
+    for (const record of this.driversById.values()) {
+      if (record.isRefreshing(now)) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Re-trigger `discoverModels()` for one driver or all registered drivers.
+   * By default, skips drivers that already have an in-flight probe or were refreshed
+   * within `refreshCooldownMs`. Pass `{ force: true }` to bypass cooldown and restart
+   * any in-flight probe.
+   *
+   * @param {string} [driverId]
+   * @param {{ force?: boolean; cooldownMs?: number }} [options]
+   * @returns {string[]} driver IDs whose discovery was triggered
+   */
+  refreshDriverModels(driverId, options = {}) {
+    const force = Boolean(options?.force);
+    const cooldownMs =
+      typeof options?.cooldownMs === 'number' && Number.isFinite(options.cooldownMs) && options.cooldownMs >= 0
+        ? options.cooldownMs
+        : this.refreshCooldownMs;
+    const now = Date.now();
+    const targets = driverId
+      ? [this.driversById.get(driverId)].filter(Boolean)
+      : [...this.driversById.values()];
+    const refreshed = [];
+    for (const record of targets) {
+      if (!force) {
+        if (record.isRefreshing(now)) {
+          continue;
+        }
+        if (record.lastDiscoveryAt > 0 && now - record.lastDiscoveryAt < cooldownMs) continue;
+      }
+      if (this._startDiscovery(record, now)) {
+        refreshed.push(record.driver.id);
+      }
+    }
+    return refreshed;
+  }
+
+  /**
+   * @param {DriverRecord} record
+   * @param {number} [now]
+   * @returns {boolean}
+   */
+  _startDiscovery(record, now = Date.now()) {
+    if (!record || record.disposed) return false;
+    const { driver, providerId } = record;
+    if (typeof driver.discoverModels !== 'function') return false;
+    if (!record.isAvailable()) return false;
+    if (record.stopDiscovery) {
+      try { record.stopDiscovery(); } catch {}
+      record.stopDiscovery = null;
+    }
+    const seq = ++record.discoverySeq;
+    record.discoveryInFlight = true;
+    record.lastDiscoveryAt = now;
+    const hostCtx = this.hostCtx;
+    let inSyncCall = true;
+    let settled = false;
+    const settle = () => {
+      if (settled || record.discoverySeq !== seq) return;
+      settled = true;
+      record.discoveryInFlight = false;
+    };
+    const notifyComplete = (changed) => {
+      hostCtx.emit('external-agent/driver-changed', {
+        action: changed ? 'models-updated' : 'models-refreshed',
+        changed: Boolean(changed),
+        driverId: driver.id,
+        providerId,
+      });
+    };
+    let sawAsyncUpdate = false;
+    try {
+      const stop = driver.discoverModels({
+        onUpdate: (nextModels) => {
+          if (record.disposed || record.discoverySeq !== seq) return;
+          if (!inSyncCall) {
+            sawAsyncUpdate = true;
+            settle();
+          }
+          const changed = record.updateModels(nextModels);
+          let adapterRegistered = false;
+          if (!record.disposeLlm && record.shouldExposeRoute() && record.adapter) {
+            try {
+              record.disposeLlm = hostCtx.llm.registerAdapter([providerId], record.adapter);
+              adapterRegistered = true;
+            } catch (error) {
+              hostCtx.logger?.warn(`externalAgents: registerAdapter failed for "${driver.id}":`, error);
+            }
+          } else if (record.disposeLlm && changed) {
+            hostCtx.emit('llm/models-updated', providerId);
+          }
+          notifyComplete(changed || adapterRegistered);
+        },
+        onDone: () => {
+          if (record.disposed || record.discoverySeq !== seq) return;
+          const wasSettled = settled;
+          settle();
+          if (!wasSettled && !sawAsyncUpdate) {
+            notifyComplete(false);
+          }
+        },
+      });
+      inSyncCall = false;
+      if (typeof stop === 'function') {
+        if (record.disposed || record.discoverySeq !== seq) {
+          settle();
+          try { stop(); } catch {}
+        } else {
+          record.stopDiscovery = stop;
+        }
+      } else {
+        settle();
+      }
+      return true;
+    } catch (error) {
+      inSyncCall = false;
+      settle();
+      hostCtx.logger?.warn(`externalAgents: discoverModels failed for "${driver.id}":`, error);
+      return false;
+    }
   }
 
   /**
@@ -435,6 +652,7 @@ export class ExternalAgentsService extends Service {
 
     const hostCtx = this.hostCtx;
     const adapter = new DriverVirtualLlmAdapter(() => (record.disposed ? null : record));
+    record.adapter = adapter;
 
     const dispose = callerCtx.effect(() => {
       let registered = false;
@@ -445,6 +663,8 @@ export class ExternalAgentsService extends Service {
           try { record.stopDiscovery(); } catch {}
           record.stopDiscovery = null;
         }
+        record.discoverySeq += 1;
+        record.discoveryInFlight = false;
         if (record.disposeLlm) {
           try { record.disposeLlm(); } catch {}
           record.disposeLlm = null;
@@ -483,38 +703,8 @@ export class ExternalAgentsService extends Service {
         providerId,
       });
 
-      if (!record.disposed && record.options.discoverOnStart && typeof driver.discoverModels === 'function') {
-        try {
-          const stop = driver.discoverModels({
-            onUpdate: (nextModels) => {
-              if (record.disposed) return;
-              record.updateModels(nextModels);
-              if (!record.disposeLlm && record.shouldExposeRoute()) {
-                try {
-                  record.disposeLlm = hostCtx.llm.registerAdapter([providerId], adapter);
-                } catch (error) {
-                  hostCtx.logger?.warn(`externalAgents: registerAdapter failed for "${driverId}":`, error);
-                }
-              } else if (record.disposeLlm) {
-                hostCtx.emit('llm/models-updated', providerId);
-              }
-              hostCtx.emit('external-agent/driver-changed', {
-                action: 'models-updated',
-                driverId,
-                providerId,
-              });
-            },
-          });
-          if (typeof stop === 'function') {
-            if (record.disposed) {
-              try { stop(); } catch {}
-            } else {
-              record.stopDiscovery = stop;
-            }
-          }
-        } catch (error) {
-          hostCtx.logger?.warn(`externalAgents: discoverModels failed for "${driverId}":`, error);
-        }
+      if (!record.disposed && record.options.discoverOnStart) {
+        this._startDiscovery(record);
       }
 
       return cleanupRecord;

@@ -27,6 +27,7 @@ export { HybridLoopAgent } from './hybrid-agent.mjs';
 export { inboxProjectionDefinition, HybridLoopInbox } from './inbox.mjs';
 export {
   DRIVERS_LIST_PATH,
+  DRIVERS_REFRESH_MODELS_PATH,
   DriverVirtualLlmAdapter,
   EXTERNAL_AGENTS_CONTRACT_VERSION,
   ExternalAgentsService,

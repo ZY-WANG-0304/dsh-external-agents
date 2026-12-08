@@ -999,3 +999,327 @@ test('runtime-kit.mjs copies in hybrid-agent-loop and external-agent-providers s
   assert.equal(hybridRuntimeKit, providersRuntimeKit, 'Both runtime-kit.mjs copies must stay identical');
   assert.doesNotMatch(hybridRuntimeKit, /\b(?:import|from|require)\b[^\n]*@deepseek-ai\//);
 });
+
+test('external-agent-providers client triggers on-demand refresh-models on menu open and engine switch', () => {
+  const clientSource = readFileSync(
+    new URL('../packages/dsh-external-agent-providers/src/client.js', import.meta.url),
+    'utf8',
+  );
+  const fetchCalls = [];
+  const registeredSlots = new Map();
+
+  const React = {
+    createElement(type, props, ...children) {
+      return { type, props: props || {}, children };
+    },
+    useSyncExternalStore(_sub, getSnapshot) {
+      return getSnapshot();
+    },
+    useState(init) {
+      return [typeof init === 'function' ? init() : init, () => {}];
+    },
+    useRef(init) {
+      return { current: init };
+    },
+    useEffect() {},
+    useMemo(fn) {
+      return fn();
+    },
+  };
+  const Menu = function Menu(props) {
+    return { type: 'Menu', props };
+  };
+
+  const prevWindow = globalThis.window;
+  try {
+    globalThis.window = {
+      fetch(url, init) {
+        fetchCalls.push({ url: String(url), init: init || {} });
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            drivers: [
+              {
+                id: 'codex',
+                providerId: 'local-codex',
+                displayName: 'Codex',
+                shortLabel: 'Codex',
+                available: true,
+              },
+            ],
+          }),
+        });
+      },
+      __ModuleLoader__: {
+        load(mod) {
+          const plugin = mod.factory((id) => {
+            if (id === 'react') return React;
+            if (id === '@deepseek-ai/dsh-client-ui-primitives') return { Menu };
+            throw new Error(`unexpected require: ${id}`);
+          });
+          plugin.apply({
+            inject() {},
+            effect() {},
+            on() {
+              return () => {};
+            },
+            locale: { register() { return () => {}; } },
+            sessions: { subagentAddress: () => undefined },
+            modelDirectories: {
+              directoryFor: () => ({
+                store: { subscribe: () => () => {}, getSnapshot: () => ({ current: null, groups: [], status: 'idle' }) },
+                load: () => Promise.resolve(),
+                select: () => Promise.resolve(),
+              }),
+            },
+            slots: {
+              inject(_name, fn) { fn(); },
+              register(meta, Comp) { registeredSlots.set(meta.name, { meta, Comp }); },
+            },
+          });
+        },
+      },
+    };
+
+    new Function(clientSource)();
+    const engineSlot = registeredSlots.get('conversation.input.right');
+    const modelOptionsSlot = registeredSlots.get('conversation.input.model.options');
+    assert.ok(engineSlot, 'EngineIndicator slot should be registered');
+    assert.ok(modelOptionsSlot, 'ModelOptionsSyncBanner slot should be registered');
+    assert.equal(modelOptionsSlot.meta.order, -1);
+
+    const directorySnapshot = {
+      current: { provider: 'utopia', model: 'gpt-5' },
+      groups: [
+        { id: 'utopia', models: [{ id: 'gpt-5', name: 'GPT-5' }] },
+        { id: 'local-codex', models: [{ id: 'gpt-5-codex', name: 'GPT-5 Codex' }] },
+      ],
+      status: 'idle',
+    };
+    const tree = engineSlot.Comp({
+      available: true,
+      directory: { subscribe: () => () => {}, getSnapshot: () => directorySnapshot },
+      driversStore: {
+        subscribe: () => () => {},
+        getSnapshot: () => ({
+          loaded: true,
+          drivers: [{ id: 'codex', providerId: 'local-codex', displayName: 'Codex', shortLabel: 'Codex' }],
+        }),
+        refresh: () => Promise.resolve(),
+      },
+      load: () => {},
+      select: () => Promise.resolve(),
+    });
+
+    const menuEl = tree.children[0];
+    assert.equal(menuEl.type, Menu);
+    const triggerBtn = menuEl.props.anchor;
+    fetchCalls.length = 0;
+
+    triggerBtn.props.onClick();
+    assert.equal(fetchCalls.length, 1);
+    assert.equal(fetchCalls[0].url, '/api/dsh-external-agents/refresh-models');
+    assert.equal(fetchCalls[0].init.method, 'POST');
+    assert.equal(fetchCalls[0].init.body, '{}');
+
+    menuEl.props.onSelect('codex');
+    assert.equal(fetchCalls.length, 2);
+    assert.equal(fetchCalls[1].url, '/api/dsh-external-agents/refresh-models');
+    assert.equal(fetchCalls[1].init.method, 'POST');
+    assert.equal(fetchCalls[1].init.body, JSON.stringify({ driverId: 'codex' }));
+  } finally {
+    if (prevWindow === undefined) delete globalThis.window;
+    else globalThis.window = prevWindow;
+  }
+});
+
+test('conversation.input.model.options slot triggers refresh on mount and shows/hides top sync banner with 150ms debounce', async () => {
+  const clientSource = readFileSync(
+    new URL('../packages/dsh-external-agent-providers/src/client.js', import.meta.url),
+    'utf8',
+  );
+  const prevWindow = globalThis.window;
+  try {
+    const registeredSlots = new Map();
+    const fetchCalls = [];
+    const stateValues = [];
+    let stateCursor = 0;
+    const refValues = [];
+    let refCursor = 0;
+    const effectSlots = [];
+    let effectCursor = 0;
+    const activeCleanups = [];
+    let currentDriversSnap = {
+      loaded: true,
+      refreshing: false,
+      drivers: [{ id: 'codex', providerId: 'local-codex', displayName: 'Codex', refreshing: false }],
+    };
+
+    const React = {
+      createElement(type, props, ...children) {
+        return { type, props: props || {}, children };
+      },
+      useState(initial) {
+        const idx = stateCursor++;
+        if (idx >= stateValues.length) {
+          stateValues.push(typeof initial === 'function' ? initial() : initial);
+        }
+        return [
+          stateValues[idx],
+          (next) => {
+            stateValues[idx] = typeof next === 'function' ? next(stateValues[idx]) : next;
+          },
+        ];
+      },
+      useRef(initial) {
+        const idx = refCursor++;
+        if (idx >= refValues.length) {
+          refValues.push({ current: initial });
+        }
+        return refValues[idx];
+      },
+      useEffect(fn, deps) {
+        const idx = effectCursor++;
+        const prev = effectSlots[idx];
+        const changed =
+          !prev ||
+          !Array.isArray(deps) ||
+          !Array.isArray(prev.deps) ||
+          deps.length !== prev.deps.length ||
+          deps.some((d, i) => !Object.is(d, prev.deps[i]));
+        effectSlots[idx] = { fn, deps, changed, cleanup: prev?.cleanup };
+      },
+      useSyncExternalStore(_sub, getSnap) {
+        return getSnap();
+      },
+    };
+
+    const refreshResponse = { refreshed: ['codex'], refreshing: true };
+    globalThis.window = {
+      fetch(url, init) {
+        fetchCalls.push({ url: String(url), init: init || {} });
+        if (String(url).includes('/refresh-models')) {
+          return Promise.resolve({
+            ok: true,
+            json: async () => refreshResponse,
+          });
+        }
+        return Promise.resolve({
+          ok: true,
+          json: async () => currentDriversSnap,
+        });
+      },
+      __ModuleLoader__: {
+        load(mod) {
+          const plugin = mod.factory((id) => {
+            if (id === 'react') return React;
+            if (id === '@deepseek-ai/dsh-client-ui-primitives') return {};
+            throw new Error(`unexpected require: ${id}`);
+          });
+          plugin.apply({
+            inject() {},
+            effect() {},
+            on() { return () => {}; },
+            locale: { register() { return () => {}; } },
+            sessions: { subagentAddress: () => undefined },
+            modelDirectories: {
+              directoryFor: () => ({
+                store: { subscribe: () => () => {}, getSnapshot: () => ({ current: { provider: 'local-codex', model: 'gpt-5' }, groups: [], status: 'idle' }) },
+                load: () => Promise.resolve(),
+                select: () => Promise.resolve(),
+              }),
+            },
+            slots: {
+              inject(_name, fn) { fn(); },
+              register(meta, Comp) { registeredSlots.set(meta.name, { meta, Comp }); },
+            },
+          });
+        },
+      },
+    };
+
+    new Function(clientSource)();
+    const modelOptionsSlot = registeredSlots.get('conversation.input.model.options');
+    assert.ok(modelOptionsSlot);
+
+    const directoryStore = {
+      subscribe: () => () => {},
+      getSnapshot: () => ({ current: { provider: 'local-codex', model: 'gpt-5' }, groups: [], status: 'idle' }),
+    };
+    let driversRefreshCount = 0;
+    const driversStore = {
+      subscribe: () => () => {},
+      getSnapshot: () => currentDriversSnap,
+      refresh: () => {
+        driversRefreshCount += 1;
+        return Promise.resolve(currentDriversSnap);
+      },
+    };
+    const renderBanner = (runEffects = true) => {
+      stateCursor = 0;
+      refCursor = 0;
+      effectCursor = 0;
+      const out = modelOptionsSlot.Comp({
+        available: true,
+        directory: directoryStore,
+        driversStore,
+      });
+      if (runEffects) {
+        for (const slot of effectSlots) {
+          if (!slot.changed) continue;
+          if (typeof slot.cleanup === 'function') slot.cleanup();
+          const cleanup = slot.fn();
+          slot.cleanup = typeof cleanup === 'function' ? cleanup : undefined;
+          if (slot.cleanup) activeCleanups.push(slot.cleanup);
+        }
+      }
+      return out;
+    };
+
+    fetchCalls.length = 0;
+    // Initial mount: returns null immediately (before 150ms debounce) and triggers POST for active codex driver.
+    const initialTree = renderBanner(true);
+    assert.equal(initialTree, null);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(fetchCalls.length, 1);
+    assert.equal(fetchCalls[0].url, '/api/dsh-external-agents/refresh-models');
+    assert.equal(fetchCalls[0].init.body, JSON.stringify({ driverId: 'codex' }));
+
+    // Still before 150ms: hidden.
+    assert.equal(renderBanner(false), null);
+
+    // Keep refreshing past 150ms: banner becomes visible with non-interactive status element.
+    currentDriversSnap = {
+      loaded: true,
+      refreshing: true,
+      drivers: [{ id: 'codex', providerId: 'local-codex', displayName: 'Codex', refreshing: true }],
+    };
+    await new Promise((r) => setTimeout(r, 180));
+    const visibleTree = renderBanner(false);
+    assert.ok(visibleTree, 'Sync banner should render after 150ms when still refreshing');
+    assert.equal(visibleTree.props.className, 'dsh-ext-model-sync');
+    assert.equal(visibleTree.props.role, undefined, 'Sync banner must not set role=menuitem');
+    assert.equal(visibleTree.props['data-dsh-model-sync'], 'true');
+
+    // Mark refresh complete via new snapshot -> banner hides immediately.
+    currentDriversSnap = {
+      loaded: true,
+      refreshing: false,
+      drivers: [{ id: 'codex', providerId: 'local-codex', displayName: 'Codex', refreshing: false }],
+    };
+    renderBanner(true);
+    assert.equal(renderBanner(false), null, 'Sync banner should hide once refreshing becomes false');
+    const refreshCountAfterHide = driversRefreshCount;
+    await new Promise((r) => setTimeout(r, 500));
+    assert.equal(
+      driversRefreshCount,
+      refreshCountAfterHide,
+      '400ms polling timer must be cleared once banner hides via snapshot update',
+    );
+
+    for (const cleanup of activeCleanups) cleanup();
+  } finally {
+    if (prevWindow === undefined) delete globalThis.window;
+    else globalThis.window = prevWindow;
+  }
+});

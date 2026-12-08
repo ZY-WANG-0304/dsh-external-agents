@@ -1815,3 +1815,177 @@ test('registry validates iconUrl/iconSvg caps, external-driver accepts notice te
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('refreshDriverModels enforces cooldown & in-flight dedup, supports force, and updates routes', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-hybrid-refresh-'));
+  try {
+    const ctx = await createRuntimeContext(root);
+    try {
+      let probeCount = 0;
+      let cancelledCount = 0;
+      let pendingUpdate = null;
+      const modelsUpdatedEvents = [];
+      const driverChangedEvents = [];
+      ctx.on('llm/models-updated', (providerId) => {
+        modelsUpdatedEvents.push(providerId);
+      });
+      ctx.on('external-agent/driver-changed', (event) => {
+        driverChangedEvents.push(event);
+      });
+
+      const disposeDriver = ctx.externalAgents.registerDriver(
+        ctx,
+        {
+          contractVersion: 1,
+          id: 'refreshable-driver',
+          provider: { id: 'local-refreshable', displayName: 'Refreshable' },
+          capabilities: { mcpServers: false, systemPromptAppend: true, permissions: ['default'] },
+          initialModels: [{ id: 'v1', name: 'v1' }],
+          discoverModels({ onUpdate }) {
+            probeCount += 1;
+            const currentProbe = probeCount;
+            pendingUpdate = (overrideModels) => {
+              onUpdate(
+                overrideModels ?? [{ id: `v${currentProbe + 1}`, name: `Model v${currentProbe + 1}` }],
+              );
+            };
+            return () => {
+              cancelledCount += 1;
+            };
+          },
+          startTurn(_input, sink) {
+            return { done: Promise.resolve().then(() => sink.emit({ type: 'text_delta', text: 'ok' })) };
+          },
+        },
+        { discoverOnStart: true, exposeUnavailable: true },
+      );
+
+      assert.equal(probeCount, 1);
+      assert.equal(cancelledCount, 0);
+      assert.equal(ctx.externalAgents.isRefreshing('refreshable-driver'), true);
+      assert.equal(ctx.externalAgents.listDrivers()[0].refreshing, true);
+
+      // While probe #1 is still in-flight, non-forced refresh is skipped.
+      assert.deepEqual(ctx.externalAgents.refreshDriverModels(), []);
+      assert.equal(probeCount, 1);
+      assert.equal(cancelledCount, 0);
+
+      // Complete probe #1; immediate non-forced refresh is still skipped by cooldown.
+      pendingUpdate();
+      assert.equal(ctx.externalAgents.isRefreshing('refreshable-driver'), false);
+      assert.equal(ctx.externalAgents.listDrivers()[0].refreshing, false);
+      assert.deepEqual(ctx.externalAgents.refreshDriverModels('refreshable-driver'), []);
+      assert.equal(probeCount, 1);
+
+      // With cooldownMs: 0 after completion, non-forced refresh triggers probe #2.
+      assert.deepEqual(
+        ctx.externalAgents.refreshDriverModels('refreshable-driver', { cooldownMs: 0 }),
+        ['refreshable-driver'],
+      );
+      assert.equal(probeCount, 2);
+      assert.equal(cancelledCount, 1);
+
+      // Force bypasses both in-flight guard and cooldown, cancelling probe #2 and starting #3.
+      const refreshedSingle = ctx.externalAgents.refreshDriverModels('refreshable-driver', { force: true });
+      assert.deepEqual(refreshedSingle, ['refreshable-driver']);
+      assert.equal(probeCount, 3);
+      assert.equal(cancelledCount, 2);
+      pendingUpdate();
+      const updatedCountBeforeNoop = modelsUpdatedEvents.length;
+
+      // When probe #4 returns identical models, llm/models-updated must NOT fire
+      // (avoiding model dropdown flicker), while driver-changed emits models-refreshed.
+      assert.deepEqual(
+        ctx.externalAgents.refreshDriverModels('refreshable-driver', { force: true }),
+        ['refreshable-driver'],
+      );
+      pendingUpdate([{ id: 'v4', name: 'Model v4' }]);
+      assert.equal(modelsUpdatedEvents.length, updatedCountBeforeNoop);
+      const lastDriverEvent = driverChangedEvents[driverChangedEvents.length - 1];
+      assert.equal(lastDriverEvent.action, 'models-refreshed');
+      assert.equal(lastDriverEvent.changed, false);
+
+      const refreshedUnknown = ctx.externalAgents.refreshDriverModels('does-not-exist', { force: true });
+      assert.deepEqual(refreshedUnknown, []);
+      assert.equal(probeCount, 4);
+
+      assert.ok(modelsUpdatedEvents.includes('local-refreshable'));
+      disposeDriver();
+
+      // 1. Codex-like warm cache (synchronous onUpdate followed by async probe)
+      //    must keep isRefreshing() === true until the async probe finishes.
+      let warmAsyncUpdate = null;
+      let warmDone = null;
+      const disposeWarm = ctx.externalAgents.registerDriver(
+        ctx,
+        {
+          contractVersion: 1,
+          id: 'warm-cache-driver',
+          provider: { id: 'local-warm', displayName: 'Warm' },
+          capabilities: { permissions: ['default'] },
+          initialModels: [],
+          discoverModels({ onUpdate, onDone }) {
+            onUpdate([{ id: 'cached-m1', name: 'Cached M1' }]);
+            warmAsyncUpdate = onUpdate;
+            warmDone = onDone;
+            return () => {};
+          },
+          startTurn(_input, sink) {
+            return { done: Promise.resolve().then(() => sink.emit({ type: 'text_delta', text: 'ok' })) };
+          },
+        },
+        { discoverOnStart: true, exposeUnavailable: true },
+      );
+      assert.equal(ctx.externalAgents.isRefreshing('warm-cache-driver'), true);
+
+      // 2. Stale callback from a cancelled probe must be ignored (discoverySeq guard).
+      const staleUpdate = warmAsyncUpdate;
+      const staleDone = warmDone;
+      assert.deepEqual(
+        ctx.externalAgents.refreshDriverModels('warm-cache-driver', { force: true }),
+        ['warm-cache-driver'],
+      );
+      assert.equal(ctx.externalAgents.isRefreshing('warm-cache-driver'), true);
+      staleUpdate([{ id: 'stale-model', name: 'Stale' }]);
+      staleDone();
+      assert.equal(ctx.externalAgents.isRefreshing('warm-cache-driver'), true);
+      warmAsyncUpdate([{ id: 'fresh-model', name: 'Fresh' }]);
+      assert.equal(ctx.externalAgents.isRefreshing('warm-cache-driver'), false);
+      assert.deepEqual(
+        ctx.externalAgents.listDrivers().find((d) => d.id === 'warm-cache-driver')?.models,
+        ['fresh-model'],
+      );
+      disposeWarm();
+
+      // 3. Unavailable drivers (!isAvailable()) must be skipped and never stuck refreshing.
+      let unavailableProbes = 0;
+      const disposeUnavailable = ctx.externalAgents.registerDriver(
+        ctx,
+        {
+          contractVersion: 1,
+          id: 'missing-cli-driver',
+          provider: { id: 'local-missing', displayName: 'Missing' },
+          capabilities: { permissions: ['default'] },
+          isAvailable: () => false,
+          discoverModels() {
+            unavailableProbes += 1;
+            return () => {};
+          },
+          startTurn() {
+            return { done: Promise.resolve() };
+          },
+        },
+        { discoverOnStart: true, exposeUnavailable: true },
+      );
+      assert.equal(unavailableProbes, 0);
+      assert.equal(ctx.externalAgents.isRefreshing('missing-cli-driver'), false);
+      assert.deepEqual(ctx.externalAgents.refreshDriverModels('missing-cli-driver', { force: true }), []);
+      assert.equal(unavailableProbes, 0);
+      disposeUnavailable();
+    } finally {
+      await ctx.fiber.dispose();
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
