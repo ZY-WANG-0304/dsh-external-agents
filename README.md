@@ -163,13 +163,44 @@ See [`dsh-external-agent-yi`](https://github.com/ZY-WANG-0304/dsh-external-agent
 
 ---
 
+## Import External Sessions
+
+The bundle includes a toggleable **Import External Sessions** plugin. In the sidebar’s main navigation, open **More → Import external session**, choose an Agent, and select one or more source projects. Each selected project registers or reuses a Harness workspace for its local directory. The first page of sessions is selected when you pick a project that has not been loaded. Adjust the selection in the session pane, or clear the session selection to import only the workspace. Import results let you open workspaces and sessions or retry failures. Importing an existing session again attaches it to the workspace without duplicating it.
+
+Providers can register a history adapter alongside their existing driver. The importer contract is independent of the driver contract and uses the calling Cordis plugin's lifetime.
+
+```js
+ctx.externalAgents.registerSessionImporter({
+  contractVersion: 1,
+  providerId: 'local-my-cli',
+  sourceId: 'default',
+  displayName: 'My CLI',
+  async listProjects({ signal }) {
+    // Each project has an opaque id, a title, and a local directory path for workspace import.
+    return listMyProjects({ signal });
+  },
+  async listSessions({ projectId, cursor, signal }) {
+    // Each summary has id, title, cwd, and optionally updatedAt (epoch milliseconds or ISO).
+    return { sessions: await listMySessions({ projectId, cursor, signal }), cursor: null };
+  },
+  async readSession({ sessionId, signal }) {
+    // Return the full ordered text snapshot and its source metadata.
+    const { title, cwd, model, messages } = await readMySession(sessionId, signal);
+    return { id: sessionId, title, cwd, model, messages };
+  },
+});
+```
+
+Use a stable `sourceId` for each provider installation or account. Project IDs, session IDs, and pagination cursors are opaque strings. Session IDs are unique within a source. Return an absolute host working directory and ordered `{ role: 'user' | 'assistant', text }` messages. Resolve provider-specific history formats in the adapter. The [Yi adapter](https://github.com/ZY-WANG-0304/dsh-external-agent-yi) uses the local app-server as its source.
+
 ## Packages
 
 | Package | Role |
 | --- | --- |
-| [`dsh-external-agents`](./packages/dsh-external-agents) | Entry bundle composing all 6 toggleable plugin rows |
+| [`dsh-external-agents`](./packages/dsh-external-agents) | Entry bundle composing the toggleable plugin rows |
 | [`dsh-hybrid-agent-loop`](./packages/dsh-hybrid-agent-loop) | Core hybrid loop, `ctx.externalAgents` registry, Session V4 synthesis & context handoff |
 | [`dsh-external-agent-providers`](./packages/dsh-external-agent-providers) | Composer engine switcher UI + standalone `./codex`, `./claude`, `./antigravity` drivers & `./runtime-kit` |
+| [`dsh-external-session-import`](./packages/dsh-external-session-import) | Shared import workflow and sidebar UI for registered providers |
 | [`dsh-external-host-bridge`](./packages/dsh-external-host-bridge) | Dynamic `dsh_host` MCP bridge, `<dsh-host-environment>` context & preset status hint UI |
 
 ---
@@ -180,7 +211,7 @@ See [`dsh-external-agent-yi`](https://github.com/ZY-WANG-0304/dsh-external-agent
 <summary>Link into an isolated test profile & run the test suite</summary>
 
 ```bash
-# Link all 4 workspace packages into an isolated DSH profile
+# Link the workspace packages into an isolated DSH profile
 node scripts/link-profile.mjs /tmp/dsh-test-profile --enable
 
 # Pure Node unit tests

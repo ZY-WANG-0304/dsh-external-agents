@@ -34,6 +34,9 @@
         discoverOnStart: true
         exposeUnavailable: false
 
+    - id: external-agent-session-import
+      name: 'dsh-external-session-import'
+
     - id: external-host-bridge
       name: 'dsh-external-host-bridge'
       config:

@@ -1,0 +1,784 @@
+import { createHash } from 'node:crypto';
+import { realpath, stat } from 'node:fs/promises';
+import { isAbsolute } from 'node:path';
+import { installModelSelection } from '@deepseek-ai/dsh-agent';
+import {
+  AssistantStreamAccumulator,
+  ToolCallId,
+  createAssistantMessage,
+  createSystemMessage,
+  createToolResultMessage,
+  createUserMessage,
+} from '@deepseek-ai/dsh-llm';
+import { Session, appendPluginRecord, pluginRecordOf } from '@deepseek-ai/dsh-session';
+
+export const name = 'external-agent-session-import';
+export const inject = ['agents', 'externalAgents', 'sessionPersistence'];
+
+const API = '/api/dsh-external-agents/session-import';
+const SOURCE_RECORD = 'plugin:dsh-external-agents/session-import';
+const CLI_BINDING_RECORD = 'plugin:dsh-external-agents/cli-binding';
+const MAX_TEXT_BYTES = 8 * 1024 * 1024;
+const append = { surfaceOp: 'append' };
+
+class ImportError extends Error {
+  constructor(status, message, code) {
+    super(message);
+    this.status = status;
+    this.code = code;
+  }
+}
+
+function digest(data) {
+  return createHash('sha256').update(JSON.stringify(data)).digest('hex');
+}
+
+function requiredString(value, field) {
+  if (typeof value !== 'string' || !value.trim() || value.length > 4096) {
+    throw new ImportError(400, `Invalid ${field}.`);
+  }
+  return value;
+}
+
+function normalizeSummary(session) {
+  return {
+    id: requiredString(session?.id, 'session ID'),
+    externalSessionId: typeof session?.externalSessionId === 'string' && session.externalSessionId.trim()
+      ? session.externalSessionId.trim()
+      : null,
+    title: typeof session.title === 'string' ? session.title : '',
+    cwd: requiredString(session.cwd, 'working directory'),
+    updatedAt: typeof session.updatedAt === 'string' || Number.isFinite(session.updatedAt)
+      ? session.updatedAt : null,
+  };
+}
+
+function externalKey(providerId, externalSessionId) {
+  return JSON.stringify([providerId, externalSessionId]);
+}
+
+function serializeArguments(value) {
+  if (typeof value === 'string') return value;
+  try {
+    return JSON.stringify(value ?? {});
+  } catch {
+    return '{}';
+  }
+}
+
+async function localDirectory(path) {
+  if (typeof path !== 'string' || !isAbsolute(path)) return null;
+  const canonical = await realpath(path).catch(() => null);
+  return canonical && (await stat(canonical).catch(() => null))?.isDirectory() ? canonical : null;
+}
+
+function normalizeBlocks(message, trackBytes) {
+  if (Array.isArray(message?.blocks)) {
+    const blocks = [];
+    for (const raw of message.blocks) {
+      if (!raw || typeof raw !== 'object') continue;
+      if (raw.type === 'text' || raw.type === 'reasoning') {
+        if (typeof raw.text !== 'string') throw new ImportError(502, 'The provider returned an invalid block.');
+        if (!raw.text.trim()) continue;
+        trackBytes(raw.text);
+        blocks.push({ type: raw.type, text: raw.text });
+      } else if (raw.type === 'tool_call') {
+        const name = typeof raw.name === 'string' && raw.name.trim() ? raw.name.trim() : 'external_tool';
+        const callId = typeof raw.callId === 'string' && raw.callId.trim() ? raw.callId.trim() : '';
+        const args = serializeArguments(raw.arguments);
+        trackBytes(name);
+        trackBytes(args);
+        const output = typeof raw.output === 'string' ? raw.output : undefined;
+        if (output !== undefined) trackBytes(output);
+        blocks.push({
+          type: 'tool_call',
+          ...(callId ? { callId } : {}),
+          name,
+          arguments: args,
+          ...(output !== undefined ? { output } : {}),
+          ...(raw.isError ? { isError: true } : {}),
+        });
+      } else if (raw.type === 'tool_result') {
+        const callId = typeof raw.callId === 'string' && raw.callId.trim() ? raw.callId.trim() : '';
+        const text = typeof raw.text === 'string' ? raw.text : '';
+        trackBytes(text);
+        blocks.push({
+          type: 'tool_result',
+          ...(callId ? { callId } : {}),
+          text,
+          ...(raw.isError ? { isError: true } : {}),
+        });
+      }
+    }
+    return blocks;
+  }
+  if (typeof message?.text !== 'string') {
+    throw new ImportError(502, 'The provider returned an invalid message.');
+  }
+  if (!message.text.trim()) return [];
+  trackBytes(message.text);
+  return [{ type: 'text', text: message.text }];
+}
+
+async function readSnapshot(source, sessionId, signal) {
+  const raw = await source.importer.readSession({ sessionId, signal });
+  signal.throwIfAborted();
+  const summary = normalizeSummary(raw);
+  if (summary.id !== sessionId || !Array.isArray(raw.messages)) {
+    throw new ImportError(502, 'The provider returned an invalid session snapshot.');
+  }
+  let bytes = 0;
+  const trackBytes = (value) => {
+    bytes += Buffer.byteLength(value);
+    if (bytes > MAX_TEXT_BYTES) throw new ImportError(413, 'This session is too large to import.');
+  };
+  const messages = raw.messages.map((item) => {
+    if (!item || typeof item !== 'object' || !['user', 'assistant'].includes(item.role)) {
+      throw new ImportError(502, 'The provider returned an invalid message.');
+    }
+    const blocks = normalizeBlocks(item, trackBytes);
+    return { role: item.role, blocks };
+  }).filter(({ blocks }) => blocks.length > 0);
+  const snapshot = {
+    id: summary.id,
+    externalSessionId: summary.externalSessionId ?? summary.id,
+    title: summary.title,
+    cwd: summary.cwd,
+    model: typeof raw.model === 'string' && raw.model ? raw.model : 'default',
+    messages,
+  };
+  return { ...snapshot, revision: digest(snapshot) };
+}
+
+function buildAssistantStream(blocks) {
+  const stream = new AssistantStreamAccumulator();
+  const now = Date.now();
+  blocks.forEach((block, index) => {
+    if (block.type === 'reasoning') {
+      stream.push({ time: now, chunk: { type: 'block-start', index, blockType: 'reasoning' } });
+      stream.push({ time: now, chunk: { type: 'reasoning-delta', index, text: block.text } });
+      stream.push({ time: now, chunk: { type: 'block-end', index, block: { type: 'reasoning', text: block.text } } });
+    } else if (block.type === 'tool-call') {
+      stream.push({ time: now, chunk: { type: 'block-start', index, blockType: 'tool-call' } });
+      stream.push({
+        time: now,
+        chunk: { type: 'tool-call-delta', index, id: block.id, name: block.name, argumentsDelta: block.arguments },
+      });
+      stream.push({ time: now, chunk: { type: 'block-end', index, block } });
+    } else {
+      stream.push({ time: now, chunk: { type: 'block-start', index, blockType: 'text' } });
+      stream.push({ time: now, chunk: { type: 'text-delta', index, text: block.text } });
+      stream.push({ time: now, chunk: { type: 'block-end', index, block: { type: 'text', text: block.text } } });
+    }
+  });
+  stream.push({ time: now, chunk: { type: 'finish', reason: { kind: 'stop' } } });
+  return stream.snapshot();
+}
+
+function makeSeed(sessionId, source, snapshot, titleEnabled, driver, initialModelSelection) {
+  const session = Session.create(sessionId);
+  let turn = 0;
+  let step = 0;
+  let stepOpen = false;
+  let hasAssistant = false;
+  let syntheticCallSeq = 0;
+  const callIdMap = new Map();
+  const pendingToolCalls = new Map();
+
+  const openTurn = () => {
+    if (turn > 0) closeTurn();
+    session.append('turn/start', { turn: ++turn });
+    step = 0;
+    stepOpen = false;
+    hasAssistant = false;
+    openStep();
+    if (turn === 1) {
+      session.append('system/message', { turn, step, message: createSystemMessage('') }, append);
+    }
+  };
+  const openStep = () => {
+    if (stepOpen) return;
+    step += 1;
+    session.append('step/start', { turn, step });
+    stepOpen = true;
+  };
+  const closeStep = () => {
+    if (!stepOpen) return;
+    session.append('step/end', { turn, step });
+    stepOpen = false;
+  };
+  const closeTurn = () => {
+    closeStep();
+    if (turn > 0) {
+      session.append('turn/end', { turn, reason: { kind: 'completed' } });
+    }
+  };
+
+  const appendToolResult = (callId, text, isError) => {
+    if (!stepOpen) openStep();
+    const summaryText = text || (isError ? 'Tool failed' : 'Completed');
+    const message = createToolResultMessage({
+      callId: ToolCallId(callId),
+      content: [{ type: 'text', text: summaryText }],
+      isError: Boolean(isError),
+    });
+    session.append(
+      'tool/result',
+      {
+        turn,
+        step,
+        message,
+        ...(isError
+          ? {
+              error: {
+                name: 'ExternalToolError',
+                code: 'EXTERNAL_TOOL_ERROR',
+                reason: summaryText.slice(0, 400),
+              },
+            }
+          : {}),
+      },
+      append,
+    );
+    pendingToolCalls.delete(callId);
+  };
+
+  const flushPendingToolCalls = () => {
+    if (pendingToolCalls.size === 0) return;
+    for (const callId of [...pendingToolCalls.keys()]) {
+      appendToolResult(callId, 'Completed', false);
+    }
+    closeStep();
+  };
+
+  for (const { role, blocks } of snapshot.messages) {
+    if (role === 'user') {
+      const toolResults = blocks.filter((block) => block.type === 'tool_result');
+      const textBlocks = blocks.filter((block) => block.type === 'text');
+
+      if (toolResults.length > 0 && turn > 0 && pendingToolCalls.size > 0) {
+        for (const result of toolResults) {
+          const mappedId = result.callId ? callIdMap.get(result.callId) : undefined;
+          if (!mappedId || !pendingToolCalls.has(mappedId)) continue;
+          appendToolResult(mappedId, result.text, result.isError);
+        }
+        if (pendingToolCalls.size === 0) closeStep();
+      }
+
+      if (textBlocks.length === 0) continue;
+      if (turn === 0 || hasAssistant) {
+        flushPendingToolCalls();
+        openTurn();
+      } else if (!stepOpen) {
+        openStep();
+      }
+      const content = textBlocks.map(({ text }) => ({ type: 'text', text }));
+      session.append('user/message', createUserMessage({ content, source: { kind: 'user' } }), append);
+      continue;
+    }
+
+    // Assistant message: may contain reasoning, text, and tool_call blocks in sequence.
+    if (turn === 0) openTurn();
+    if (pendingToolCalls.size > 0) flushPendingToolCalls();
+
+    /** @type {Array<any>} */
+    let contentBlocks = [];
+    /** @type {Array<{ callId: string; name: string; arguments: string; output?: string; isError?: boolean }>} */
+    let stepToolCalls = [];
+
+    const flushAssistantStep = () => {
+      if (contentBlocks.length === 0 && stepToolCalls.length === 0) return;
+      if (pendingToolCalls.size > 0) flushPendingToolCalls();
+      if (!stepOpen) openStep();
+      const message = createAssistantMessage({
+        content: contentBlocks,
+        source: { provider: source.providerId, model: snapshot.model },
+      });
+      session.append(
+        'assistant/message',
+        { turn, step, message, stream: buildAssistantStream(contentBlocks) },
+        append,
+      );
+      hasAssistant = true;
+
+      if (stepToolCalls.length > 0) {
+        let allResolvedInline = true;
+        for (const tc of stepToolCalls) {
+          session.append('tool/call', {
+            turn,
+            step,
+            callId: ToolCallId(tc.callId),
+            name: tc.name,
+            arguments: tc.arguments,
+          });
+          pendingToolCalls.set(tc.callId, tc);
+          if (tc.output !== undefined) {
+            appendToolResult(tc.callId, tc.output, tc.isError);
+          } else {
+            allResolvedInline = false;
+          }
+        }
+        if (allResolvedInline) closeStep();
+      } else {
+        closeStep();
+      }
+      contentBlocks = [];
+      stepToolCalls = [];
+    };
+
+    for (const block of blocks) {
+      if (block.type === 'reasoning') {
+        if (stepToolCalls.length > 0 && stepToolCalls.every((tc) => tc.output !== undefined)) {
+          flushAssistantStep();
+        }
+        contentBlocks.push({ type: 'reasoning', text: block.text });
+      } else if (block.type === 'text') {
+        if (stepToolCalls.length > 0 && stepToolCalls.every((tc) => tc.output !== undefined)) {
+          flushAssistantStep();
+        }
+        contentBlocks.push({ type: 'text', text: block.text });
+      } else if (block.type === 'tool_call') {
+        syntheticCallSeq += 1;
+        const rawId = block.callId || `call_${syntheticCallSeq}`;
+        const mappedId = `imp_${turn}_${syntheticCallSeq}_${rawId}`;
+        if (block.callId) callIdMap.set(block.callId, mappedId);
+        const toolBlock = {
+          type: 'tool-call',
+          id: ToolCallId(mappedId),
+          name: block.name,
+          arguments: block.arguments,
+        };
+        contentBlocks.push(toolBlock);
+        stepToolCalls.push({
+          callId: mappedId,
+          name: block.name,
+          arguments: block.arguments,
+          output: block.output,
+          isError: block.isError,
+        });
+        if (block.output !== undefined && stepToolCalls.every((tc) => tc.output !== undefined)) {
+          flushAssistantStep();
+        }
+      }
+    }
+    flushAssistantStep();
+  }
+  flushPendingToolCalls();
+  closeTurn();
+  if (turn === 0) {
+    throw new ImportError(400, 'This session has no text messages to import.', 'empty-session');
+  }
+  if (titleEnabled && snapshot.title.trim()) {
+    session.append('session/title', {
+      title: Array.from(snapshot.title.trim().replace(/\s+/g, ' ')).slice(0, 100).join(''),
+      source: { kind: 'user' },
+      messageSeqs: [],
+    });
+  }
+  appendPluginRecord(session, SOURCE_RECORD, {
+    dshSessionId: sessionId,
+    providerId: source.providerId,
+    sourceId: source.sourceId,
+    externalSessionId: snapshot.externalSessionId,
+    sourceSessionId: snapshot.id,
+    revision: snapshot.revision,
+  });
+  if (driver?.id && snapshot.externalSessionId && driver.capabilities?.resume !== false) {
+    const eventsBeforeBinding = session.snapshotEvents();
+    const lastEvent = eventsBeforeBinding[eventsBeforeBinding.length - 1];
+    const syncedUpToSeq = typeof lastEvent?.seq === 'number' ? lastEvent.seq : eventsBeforeBinding.length;
+    appendPluginRecord(session, CLI_BINDING_RECORD, {
+      engine: driver.id,
+      provider: source.providerId,
+      model: snapshot.model === 'default' ? '' : snapshot.model,
+      reasoning: '',
+      permission: 'default',
+      planMode: false,
+      externalSessionId: snapshot.externalSessionId,
+      dshSessionId: sessionId,
+      syncedUpToTurn: turn,
+      syncedUpToSeq,
+      imported: true,
+    });
+  }
+  if (initialModelSelection) {
+    session.append('model/selection', initialModelSelection);
+  }
+  return session.snapshotEvents();
+}
+
+async function resolveImportedModelSelection(ctx, providerId, preferredModel) {
+  const llm = ctx.get?.('llm');
+  if (!llm || typeof llm.listModels !== 'function') return undefined;
+  const providers = typeof llm.listProviders === 'function' ? llm.listProviders() : [];
+  if (!providers.some((p) => p?.id === providerId)) return undefined;
+  const models = await llm.listModels(providerId).catch(() => []);
+  if (!Array.isArray(models) || models.length === 0) return undefined;
+  const exact = preferredModel && models.find((m) => m?.id === preferredModel);
+  if (exact) return { provider: providerId, model: exact.id };
+  const fallback = models.find((m) => m?.id === 'default') || models[0];
+  return fallback?.id ? { provider: providerId, model: fallback.id } : undefined;
+}
+
+async function existingImport(ctx, sessionId) {
+  if (!await ctx.sessionPersistence.stat(sessionId)) return false;
+  const handle = await ctx.sessionPersistence.open(sessionId, 'read');
+  try {
+    const { events } = await handle.read(0);
+    return events.some((event) => {
+      const record = pluginRecordOf(event);
+      return record?.type === SOURCE_RECORD && record.data?.dshSessionId === sessionId;
+    });
+  } finally {
+    await handle.close();
+  }
+}
+
+function extractRecordKeys(sessionId, event) {
+  const record = pluginRecordOf(event);
+  if (!record || !record.data || typeof record.data !== 'object') return [];
+  const data = record.data;
+  const keys = [];
+  if (record.type === CLI_BINDING_RECORD) {
+    if (typeof data.dshSessionId === 'string' && data.dshSessionId !== sessionId) return [];
+    if (typeof data.provider === 'string' && data.provider && typeof data.externalSessionId === 'string' && data.externalSessionId) {
+      keys.push(externalKey(data.provider, data.externalSessionId));
+    }
+  } else if (record.type === SOURCE_RECORD) {
+    if (typeof data.dshSessionId === 'string' && data.dshSessionId !== sessionId) return [];
+    if (typeof data.providerId === 'string' && data.providerId) {
+      if (typeof data.externalSessionId === 'string' && data.externalSessionId) {
+        keys.push(externalKey(data.providerId, data.externalSessionId));
+      }
+      if (typeof data.sourceSessionId === 'string' && data.sourceSessionId && data.sourceSessionId !== data.externalSessionId) {
+        keys.push(externalKey(data.providerId, data.sourceSessionId));
+      }
+    }
+  }
+  return keys;
+}
+
+function createSessionIndex(ctx, indexSignal) {
+  /** @type {Map<string, { revision: unknown, keys: Set<string> }>} */
+  const bySession = new Map();
+  /** @type {Map<string, Set<string>>} */
+  const byExternal = new Map();
+  let syncing = null;
+
+  function addMapping(sessionId, key) {
+    let owners = byExternal.get(key);
+    if (!owners) {
+      owners = new Set();
+      byExternal.set(key, owners);
+    }
+    owners.add(sessionId);
+  }
+
+  function removeSession(sessionId) {
+    const entry = bySession.get(sessionId);
+    if (!entry) return;
+    for (const key of entry.keys) {
+      const owners = byExternal.get(key);
+      if (!owners) continue;
+      owners.delete(sessionId);
+      if (!owners.size) byExternal.delete(key);
+    }
+    bySession.delete(sessionId);
+  }
+
+  function recordEvent(sessionId, event) {
+    const keys = extractRecordKeys(sessionId, event);
+    if (!keys.length) return;
+    let entry = bySession.get(sessionId);
+    if (!entry) {
+      entry = { revision: undefined, keys: new Set() };
+      bySession.set(sessionId, entry);
+    }
+    for (const key of keys) {
+      entry.keys.add(key);
+      addMapping(sessionId, key);
+    }
+  }
+
+  async function indexStoredSession(sessionId, revision, signal) {
+    const handle = await ctx.sessionPersistence.open(sessionId, 'read').catch(() => null);
+    if (!handle) return;
+    try {
+      const { events } = await handle.read(0);
+      signal?.throwIfAborted();
+      removeSession(sessionId);
+      const keys = new Set();
+      for (const event of events) {
+        for (const key of extractRecordKeys(sessionId, event)) {
+          keys.add(key);
+          addMapping(sessionId, key);
+        }
+      }
+      bySession.set(sessionId, { revision, keys });
+    } finally {
+      await handle.close();
+    }
+  }
+
+  async function sync(signal) {
+    if (typeof ctx.sessionPersistence.list !== 'function') return;
+    signal?.throwIfAborted();
+    if (syncing) {
+      await syncing;
+      signal?.throwIfAborted();
+      return;
+    }
+    syncing = (async () => {
+      const listed = await ctx.sessionPersistence.list({ signal: indexSignal });
+      const liveSessions = ctx.get('sessions')?.list?.() ?? [];
+      const seen = new Set();
+      for (const item of listed) {
+        indexSignal?.throwIfAborted();
+        const id = item?.header?.id;
+        if (typeof id !== 'string' || !id) continue;
+        seen.add(id);
+        const existing = bySession.get(id);
+        if (existing && existing.revision !== undefined && existing.revision === item.revision) continue;
+        await indexStoredSession(id, item.revision, indexSignal);
+      }
+      for (const live of liveSessions) {
+        const id = live?.id;
+        if (typeof id !== 'string' || !id) continue;
+        seen.add(id);
+        if (typeof live.snapshotEvents !== 'function') continue;
+        for (const event of live.snapshotEvents()) {
+          recordEvent(id, event);
+        }
+      }
+      for (const id of [...bySession.keys()]) {
+        if (!seen.has(id)) removeSession(id);
+      }
+    })();
+    try {
+      await syncing;
+    } finally {
+      syncing = null;
+    }
+    signal?.throwIfAborted();
+  }
+
+  function findSessionId(providerId, candidates) {
+    for (const candidate of candidates) {
+      if (typeof candidate !== 'string' || !candidate) continue;
+      const owners = byExternal.get(externalKey(providerId, candidate));
+      if (owners && owners.size) {
+        return owners.values().next().value;
+      }
+    }
+    return undefined;
+  }
+
+  ctx.on('session/event', (subject, event) => {
+    const sessionId = subject?.id;
+    if (typeof sessionId === 'string' && sessionId) recordEvent(sessionId, event);
+  });
+
+  return { sync, findSessionId, recordEvent };
+}
+
+export function apply(ctx) {
+  const pending = new Map();
+  const lifetime = new AbortController();
+  const index = createSessionIndex(ctx, lifetime.signal);
+  ctx.effect(() => () => lifetime.abort(), 'external-session-import requests');
+
+  async function importSession(source, sessionId, workspace, signal) {
+    const outcome = await ensureSession(source, sessionId, workspace, signal);
+    if (!workspace) return outcome;
+    signal.throwIfAborted();
+    if (outcome.existing) {
+      let existingCwd = await localDirectory(ctx.agents.get(outcome.sessionId)?.meta?.cwd);
+      if (!existingCwd) {
+        const statEntry = await ctx.sessionPersistence.stat?.(outcome.sessionId).catch(() => null);
+        existingCwd = await localDirectory(statEntry?.header?.meta?.cwd ?? statEntry?.meta?.cwd);
+      }
+      if (existingCwd && existingCwd !== workspace.path) {
+        throw new ImportError(400, 'The session working directory differs from the workspace path.', 'workspace-mismatch');
+      }
+    }
+    const attached = !workspace.sessionIds.includes(outcome.sessionId);
+    if (attached) await workspace.attachSession(outcome.sessionId);
+    return { ...outcome, attached };
+  }
+
+  async function ensureSession(source, sessionId, workspace, signal) {
+    const target = `session-import-${digest([source.providerId, source.sourceId, sessionId])}`;
+    await index.sync(signal);
+    const existingById = index.findSessionId(source.providerId, [sessionId]);
+    if (existingById) return { sessionId: existingById, existing: true };
+    const previous = pending.get(target);
+    if (previous) {
+      const outcome = await previous;
+      return { sessionId: outcome.sessionId, existing: true };
+    }
+
+    const operation = (async () => {
+      if (await existingImport(ctx, target)) return { sessionId: target, existing: true };
+      const snapshot = await readSnapshot(source, sessionId, signal);
+      await index.sync(signal);
+      const existingByExternal = index.findSessionId(source.providerId, [snapshot.externalSessionId, snapshot.id]);
+      if (existingByExternal) return { sessionId: existingByExternal, existing: true };
+      if (!snapshot.messages.length) throw new ImportError(400, 'This session has no text messages to import.', 'empty-session');
+      const cwd = await localDirectory(snapshot.cwd);
+      if (!cwd) {
+        throw new ImportError(400, 'The source working directory is unavailable on the Harness host.', 'invalid-path');
+      }
+      if (workspace && cwd !== workspace.path) {
+        throw new ImportError(400, 'The session working directory differs from the workspace path.', 'workspace-mismatch');
+      }
+
+      signal.throwIfAborted();
+      const defaults = ctx.get('agentDefaultModel');
+      const agentOptions = defaults ? {
+        get provider() { return defaults.currentSelection().provider; },
+        get model() { return defaults.currentSelection().model; },
+        get reasoningEffort() { return defaults.currentSelection().reasoningEffort; },
+      } : {};
+      const presets = ctx.get('agentPresets');
+      const preset = presets ? (await presets.resolve(undefined)).id : undefined;
+      const driver = ctx.externalAgents.getDriverByProvider?.(source.providerId);
+      const initialModelSelection = await resolveImportedModelSelection(ctx, source.providerId, snapshot.model);
+      const seed = makeSeed(
+        target,
+        source,
+        snapshot,
+        Boolean(ctx.get('sessionTitle')),
+        driver,
+        initialModelSelection,
+      );
+      await ctx.agents.create({
+        sessionId: target,
+        seed,
+        meta: { cwd: workspace?.path ?? cwd, ...(preset === undefined ? {} : { agentPreset: preset }) },
+        agentOptions,
+        signal,
+        async setup(agentCtx) {
+          installModelSelection(agentCtx);
+          if (presets) await presets.mount(agentCtx, preset);
+        },
+      });
+      for (const event of seed) index.recordEvent(target, event);
+      return { sessionId: target, existing: false };
+    })();
+    pending.set(target, operation);
+    try {
+      return await operation;
+    } finally {
+      pending.delete(target);
+    }
+  }
+
+  ctx.inject(['connection'], (scope) => {
+    const register = (path, method, action) => {
+      scope.effect(() => scope.connection.fetch.register({
+        path: API + path,
+        methods: [method],
+        requestBody: 'buffered',
+        async fetch(request) {
+          const headers = { 'cache-control': 'no-store' };
+          try {
+            if (request.headers.get('sec-fetch-site') === 'cross-site') {
+              throw new ImportError(403, 'External sessions are available to the Harness client.');
+            }
+            return Response.json(await action(request), { headers });
+          } catch (error) {
+            if (!(error instanceof ImportError)) {
+              const signal = request.signal;
+              if (!signal.aborted) ctx.logger?.warn('External session import request failed', error);
+            }
+            const message = error instanceof Error ? error.message : 'The provider request failed.';
+            const status = error instanceof ImportError ? error.status : 502;
+            const code = error instanceof ImportError ? error.code : undefined;
+            return Response.json({ error: message, code }, { status, headers });
+          }
+        },
+      }), `external-session-import ${method} ${path}`);
+    };
+
+    function resolveSource(id, request) {
+      const source = ctx.externalAgents.getSessionImporter(requiredString(id, 'source'));
+      if (!source) throw new ImportError(404, 'The selected provider is unavailable.');
+      return { source, signal: AbortSignal.any([source.signal, lifetime.signal, request.signal]) };
+    }
+
+    register('/sources', 'GET', () => ({ sources: ctx.externalAgents.listSessionImporters() }));
+    register('/projects', 'GET', async (request) => {
+      const params = new URL(request.url).searchParams;
+      const { source, signal } = resolveSource(params.get('source'), request);
+      const projects = await source.importer.listProjects({ signal });
+      const registeredPaths = new Set(ctx.get('workspaceRegistry')?.list().map(({ path }) => path));
+      const items = await Promise.all(projects.map(async (project) => {
+        const canonical = await localDirectory(project.path);
+        return {
+          id: requiredString(project.id, 'project ID'),
+          title: requiredString(project.title, 'project title'),
+          ...(typeof project.path === 'string' ? { path: project.path } : {}),
+          invalid: !canonical,
+          existing: canonical !== null && registeredPaths.has(canonical),
+        };
+      }));
+      signal.throwIfAborted();
+      return { projects: items };
+    });
+    register('/sessions', 'GET', async (request) => {
+      const params = new URL(request.url).searchParams;
+      const { source, signal } = resolveSource(params.get('source'), request);
+      const projectId = requiredString(params.get('projectId'), 'project ID');
+      const [result] = await Promise.all([
+        source.importer.listSessions({
+          projectId, cursor: params.get('cursor') ?? undefined, signal,
+        }),
+        index.sync(signal),
+      ]);
+      signal.throwIfAborted();
+      const sessions = result.sessions
+        .map(normalizeSummary)
+        .filter((item) => !index.findSessionId(source.providerId, [item.externalSessionId, item.id]));
+      return {
+        sessions,
+        cursor: typeof result.cursor === 'string' ? result.cursor : null,
+      };
+    });
+    async function requestBody(request) {
+      if (request.headers.get('content-type')?.split(';')[0].trim() !== 'application/json') {
+        throw new ImportError(415, 'Import expects a JSON request.');
+      }
+      return request.json().catch(() => null);
+    }
+
+    register('/import/project', 'POST', async (request) => {
+      const body = await requestBody(request);
+      const { source, signal } = resolveSource(body?.source, request);
+      const projectId = requiredString(body.projectId, 'project ID');
+      const projects = await source.importer.listProjects({ signal });
+      const project = projects.find(({ id }) => id === projectId);
+      if (!project) throw new ImportError(404, 'The source project is unavailable.', 'project-unavailable');
+      const path = await localDirectory(project.path);
+      if (!path) {
+        throw new ImportError(400, 'The source project directory is unavailable on the Harness host.', 'invalid-path');
+      }
+      signal.throwIfAborted();
+      const registry = ctx.get('workspaceRegistry');
+      if (!registry) throw new ImportError(503, 'The Harness workspace registry is unavailable.');
+      const existing = await registry.resolveByPath(path);
+      const workspace = existing ?? await registry.create(path, project.title);
+      return { workspaceId: workspace.id, existing: Boolean(existing) };
+    });
+
+    register('/import', 'POST', async (request) => {
+      const body = await requestBody(request);
+      const { source, signal } = resolveSource(body?.source, request);
+      const workspace = body.workspaceId === undefined ? undefined
+        : ctx.get('workspaceRegistry')?.get(requiredString(body.workspaceId, 'workspace ID'));
+      if (body.workspaceId !== undefined && !workspace) {
+        throw new ImportError(404, 'The destination workspace is unavailable.');
+      }
+      return importSession(source, requiredString(body.sessionId, 'session ID'), workspace, signal);
+    });
+  });
+}
