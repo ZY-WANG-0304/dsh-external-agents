@@ -326,7 +326,8 @@ test('ExternalAgentsService persists provider config overrides and hot-toggles L
       isAvailable: () => Boolean(currentBinary),
       getBinaryPath: () => currentBinary || null,
       setBinaryPath: (next) => {
-        currentBinary = next || '/usr/local/bin/mock-cli';
+        if (next === '/nonexistent/mock-cli') currentBinary = '';
+        else currentBinary = next || '/usr/local/bin/mock-cli';
       },
       discoverModels: ({ onUpdate, onDone }) => {
         discoverCount += 1;
@@ -364,8 +365,26 @@ test('ExternalAgentsService persists provider config overrides and hot-toggles L
     assert.equal(updated.configuredBinaryPath, '/opt/custom/mock-cli');
     assert.equal(updated.binaryPath, '/opt/custom/mock-cli');
     assert.equal(updated.exposeUnavailable, true);
+    assert.equal(updated.hasOverride, true);
     assert.equal(llm1.listProviders().some((p) => p.id === 'local-mock-cli'), true);
     assert.equal(discoverCount, 1);
+
+    // Switching to an unavailable binary clears stale discovered models back to initialModels
+    const broken = ext1.updateDriverConfig('mock-cli', { binaryPath: '/nonexistent/mock-cli' });
+    assert.equal(broken.models.includes('mock-1'), true);
+    assert.equal(broken.available, false);
+
+    // Explicit reset clears overrides cleanly
+    const resetResult = ext1.updateDriverConfig('mock-cli', { reset: true });
+    assert.equal(resetResult.hasOverride, false);
+    assert.equal(resetResult.exposeUnavailable, false);
+    assert.equal(resetResult.configuredBinaryPath, '');
+
+    // Re-apply custom override to verify persistence reload on next instance
+    ext1.updateDriverConfig('mock-cli', {
+      binaryPath: '/opt/custom/mock-cli',
+      exposeUnavailable: true,
+    });
 
     await ctx1.fiber.dispose();
 

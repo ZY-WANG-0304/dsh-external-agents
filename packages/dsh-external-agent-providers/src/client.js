@@ -178,6 +178,7 @@ window.__ModuleLoader__.load({
       '.dsh-ext-settings-head-actions{display:flex;align-items:center;gap:6px;flex:none}',
       '.dsh-ext-settings-link{display:inline-flex;align-items:center;gap:4px;height:28px;padding:0 10px;border:0.5px solid var(--dsw-alias-border-l3,rgba(128,128,128,0.25));border-radius:var(--dsw-radius-sm,8px);background:transparent;color:var(--dsw-alias-label-secondary);font-size:12px;line-height:16px;text-decoration:none;cursor:pointer;transition:background-color 100ms ease,color 100ms ease}',
       '@media (hover:hover){.dsh-ext-settings-link:hover{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}}',
+      '.dsh-ext-settings-link:focus-visible,.dsh-ext-settings-btn:focus-visible,.dsh-ext-settings-switch:focus-visible{outline:none;box-shadow:0 0 0 2px var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary,#4d6bfe))}',
       '.dsh-ext-settings-link svg{width:12px;height:12px;flex:none}',
       '.dsh-ext-settings-list{list-style:none;margin:4px 0 0;padding:0;display:flex;flex-direction:column;gap:8px}',
       '.dsh-ext-settings-card{border:0.5px solid var(--dsw-alias-settings-card-stroke,var(--dsw-alias-border-l2));background:var(--dsw-alias-settings-card-fill,var(--dsw-alias-bg-secondary));border-radius:var(--dsw-radius-xl,12px);padding:12px 14px;display:flex;flex-direction:column;gap:10px}',
@@ -933,6 +934,7 @@ window.__ModuleLoader__.load({
       const [exposeDraft, setExposeDraft] = React.useState(Boolean(driver.exposeUnavailable));
       const [saving, setSaving] = React.useState(false);
       const [toggling, setToggling] = React.useState(false);
+      const [refreshingLocal, setRefreshingLocal] = React.useState(false);
       const [feedback, setFeedback] = React.useState(null);
 
       React.useEffect(() => {
@@ -976,7 +978,7 @@ window.__ModuleLoader__.load({
       };
 
       const handleSave = async () => {
-        if (saving) return;
+        if (saving || toggling) return;
         setSaving(true);
         setFeedback(null);
         try {
@@ -998,15 +1000,11 @@ window.__ModuleLoader__.load({
       };
 
       const handleReset = async () => {
-        if (saving) return;
+        if (saving || toggling) return;
         setSaving(true);
         setFeedback(null);
         try {
-          const patch = { exposeUnavailable: false };
-          if (driver.supportsBinaryPathOverride) {
-            patch.binaryPath = '';
-          }
-          await updateDriverConfigRequest(driver.id, patch);
+          await updateDriverConfigRequest(driver.id, { reset: true });
           if (driversStore) await driversStore.refresh();
           setFeedback({ kind: 'ok', text: t('settings.saved') });
         } catch (err) {
@@ -1020,29 +1018,37 @@ window.__ModuleLoader__.load({
       };
 
       const handleRefreshDriver = async () => {
+        if (refreshingLocal) return;
+        setRefreshingLocal(true);
         setFeedback(null);
-        await triggerDriverModelsRefresh(driver.id, { force: true });
-        if (driversStore) await driversStore.refresh();
+        try {
+          await triggerDriverModelsRefresh(driver.id, { force: true });
+          if (driversStore) await driversStore.refresh();
+        } finally {
+          setRefreshingLocal(false);
+        }
       };
 
       const handleOpenSessionImport = () => {
         if (!driver.sessionImportSourceId) return;
-        if (typeof onCloseSettings === 'function') {
-          try { onCloseSettings(); } catch {}
-        }
+        let handled = false;
         if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
           const EventCtor = typeof window.CustomEvent === 'function' ? window.CustomEvent : null;
           if (EventCtor) {
-            window.dispatchEvent(
-              new EventCtor(OPEN_SESSION_IMPORT_EVENT, {
-                detail: {
-                  sourceId: driver.sessionImportSourceId,
-                  driverId: driver.id,
-                  providerId: driver.providerId,
-                },
-              }),
-            );
+            const ev = new EventCtor(OPEN_SESSION_IMPORT_EVENT, {
+              cancelable: true,
+              detail: {
+                sourceId: driver.sessionImportSourceId,
+                driverId: driver.id,
+                providerId: driver.providerId,
+              },
+            });
+            window.dispatchEvent(ev);
+            handled = Boolean(ev.defaultPrevented);
           }
+        }
+        if (handled && typeof onCloseSettings === 'function') {
+          try { onCloseSettings(); } catch {}
         }
       };
 
@@ -1122,10 +1128,10 @@ window.__ModuleLoader__.load({
               {
                 type: 'button',
                 className: 'dsh-ext-settings-btn',
-                disabled: !enabled || !driver.available || Boolean(driver.refreshing),
+                disabled: !enabled || !driver.available || Boolean(driver.refreshing) || refreshingLocal,
                 onClick: handleRefreshDriver,
               },
-              driver.refreshing ? t('settings.refreshing') : t('settings.refresh'),
+              driver.refreshing || refreshingLocal ? t('settings.refreshing') : t('settings.refresh'),
             ),
             h(
               'button',
@@ -1145,13 +1151,25 @@ window.__ModuleLoader__.load({
                 className: 'dsh-ext-settings-switch',
                 'aria-checked': enabled,
                 'aria-label': t('settings.toggle.aria', { name: driver.displayName || driver.id }),
-                disabled: toggling,
+                disabled: toggling || saving,
                 onClick: handleToggleEnabled,
               },
               h('span', { className: 'dsh-ext-settings-switch-thumb', 'aria-hidden': 'true' }),
             ),
           ),
         ),
+        !expanded && feedback?.kind === 'err'
+          ? h(
+              'div',
+              {
+                className: 'dsh-ext-settings-feedback',
+                'data-kind': 'err',
+                role: 'status',
+                'aria-live': 'polite',
+              },
+              feedback.text,
+            )
+          : null,
         expanded
           ? h(
               'div',
@@ -1240,7 +1258,12 @@ window.__ModuleLoader__.load({
                 { className: 'dsh-ext-settings-footer' },
                 h(
                   'span',
-                  { className: 'dsh-ext-settings-feedback', 'data-kind': feedback?.kind },
+                  {
+                    className: 'dsh-ext-settings-feedback',
+                    'data-kind': feedback?.kind,
+                    role: 'status',
+                    'aria-live': 'polite',
+                  },
                   feedback?.text || '',
                 ),
                 h(
@@ -1251,7 +1274,12 @@ window.__ModuleLoader__.load({
                     {
                       type: 'button',
                       className: 'dsh-ext-settings-btn',
-                      disabled: saving || (!driver.configuredBinaryPath && !driver.exposeUnavailable),
+                      disabled:
+                        saving ||
+                        toggling ||
+                        (typeof driver.hasOverride === 'boolean'
+                          ? !driver.hasOverride
+                          : !driver.configuredBinaryPath && !driver.exposeUnavailable),
                       onClick: handleReset,
                     },
                     t('settings.reset'),
@@ -1261,7 +1289,7 @@ window.__ModuleLoader__.load({
                     {
                       type: 'button',
                       className: 'dsh-ext-settings-btn dsh-ext-settings-btn-primary',
-                      disabled: saving || !dirty,
+                      disabled: saving || toggling || !dirty,
                       onClick: handleSave,
                     },
                     saving ? t('settings.saving') : t('settings.save'),
@@ -1294,6 +1322,7 @@ window.__ModuleLoader__.load({
     function ExternalAgentsSettingsSection(props) {
       const { driversStore, close } = props;
       const translate = typeof props.t === 'function' ? props.t : fallbackTranslate;
+      const [refreshingAll, setRefreshingAll] = React.useState(false);
       const driversSnapshot = React.useSyncExternalStore(
         (cb) => (driversStore ? driversStore.subscribe(cb) : () => {}),
         () => (driversStore ? driversStore.getSnapshot() : EMPTY_DRIVERS_SNAPSHOT),
@@ -1314,8 +1343,14 @@ window.__ModuleLoader__.load({
       const anyRefreshable = drivers.some((d) => d && d.enabled !== false && d.available);
 
       const handleRefreshAll = async () => {
-        await triggerDriverModelsRefresh(undefined, { force: true });
-        if (driversStore) await driversStore.refresh();
+        if (refreshingAll) return;
+        setRefreshingAll(true);
+        try {
+          await triggerDriverModelsRefresh(undefined, { force: true });
+          if (driversStore) await driversStore.refresh();
+        } finally {
+          setRefreshingAll(false);
+        }
       };
 
       return h(
@@ -1350,10 +1385,10 @@ window.__ModuleLoader__.load({
               {
                 type: 'button',
                 className: 'dsh-ext-settings-btn',
-                disabled: !anyRefreshable || anyRefreshing,
+                disabled: !anyRefreshable || anyRefreshing || refreshingAll,
                 onClick: handleRefreshAll,
               },
-              anyRefreshing ? translate('settings.refreshing') : translate('settings.refreshAll'),
+              anyRefreshing || refreshingAll ? translate('settings.refreshing') : translate('settings.refreshAll'),
             ),
           ),
         ),

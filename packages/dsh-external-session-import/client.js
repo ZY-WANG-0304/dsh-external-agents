@@ -742,6 +742,7 @@ window.__ModuleLoader__.load({
         if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
           ctx.effect(() => {
             const onOpen = (event) => {
+              if (typeof event?.preventDefault === 'function') event.preventDefault();
               const detail = event && typeof event === 'object' ? event.detail : null;
               openImport(typeof detail?.sourceId === 'string' ? detail.sourceId : null);
             };

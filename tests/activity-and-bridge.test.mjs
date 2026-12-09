@@ -1579,11 +1579,17 @@ test('settings.section & settings.section.icon render connected providers and po
         constructor(type, init) {
           this.type = type;
           this.detail = init?.detail;
+          this.cancelable = Boolean(init?.cancelable);
+          this.defaultPrevented = false;
+        }
+        preventDefault() {
+          if (this.cancelable) this.defaultPrevented = true;
         }
       },
       dispatchEvent: (ev) => {
         dispatchedEvents.push(ev);
-        return true;
+        ev.preventDefault();
+        return !ev.defaultPrevented;
       },
       fetch: async (url, init) => {
         fetchCalls.push({ url, init });

@@ -15,7 +15,8 @@
  *      so browser UI components can discover engines and icons dynamically.
  */
 
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { Service } from '@deepseek-ai/cordis';
@@ -100,9 +101,14 @@ function writePersistedConfig(filePath, providers) {
   const dir = dirname(filePath);
   mkdirSync(dir, { recursive: true });
   const payload = `${JSON.stringify({ version: CONFIG_SCHEMA_VERSION, providers }, null, 2)}\n`;
-  const tmpPath = `${filePath}.tmp-${process.pid}-${Date.now()}`;
-  writeFileSync(tmpPath, payload, 'utf8');
-  renameSync(tmpPath, filePath);
+  const tmpPath = `${filePath}.tmp-${process.pid}-${Date.now()}-${randomBytes(6).toString('hex')}`;
+  try {
+    writeFileSync(tmpPath, payload, 'utf8');
+    renameSync(tmpPath, filePath);
+  } catch (error) {
+    try { unlinkSync(tmpPath); } catch {}
+    throw error;
+  }
 }
 
 export function normalizeIconUrl(value) {
@@ -500,6 +506,7 @@ class DriverRecord {
       configuredBinaryPath: this.configuredBinaryPath(),
       supportsBinaryPathOverride: this.supportsBinaryPathOverride(),
       exposeUnavailable: this.effectiveExposeUnavailable(),
+      hasOverride: Object.keys(this.override || {}).length > 0,
       refreshing: this.isRefreshing(),
       capabilities: {
         resume: capabilities.resume,
@@ -655,14 +662,24 @@ export class ExternalAgentsService extends Service {
           } catch {
             return Response.json({ error: 'Invalid JSON request body' }, { status: 400 });
           }
+          if (!body || typeof body !== 'object' || Array.isArray(body)) {
+            return Response.json({ error: 'Request body must be a JSON object' }, { status: 400 });
+          }
           const driverId = typeof body?.driverId === 'string' ? body.driverId.trim() : '';
           if (!driverId) {
             return Response.json({ error: 'driverId is required' }, { status: 400 });
           }
-          if (!this.driversById.has(driverId)) {
+          const record = this.driversById.get(driverId);
+          if (!record) {
             return Response.json({ error: `Unknown driver "${driverId}"` }, { status: 404 });
           }
           const patch = {};
+          if ('reset' in body) {
+            if (typeof body.reset !== 'boolean') {
+              return Response.json({ error: 'reset must be a boolean' }, { status: 400 });
+            }
+            patch.reset = body.reset;
+          }
           if ('enabled' in body) {
             if (typeof body.enabled !== 'boolean') {
               return Response.json({ error: 'enabled must be a boolean' }, { status: 400 });
@@ -672,6 +689,12 @@ export class ExternalAgentsService extends Service {
           if ('binaryPath' in body) {
             if (typeof body.binaryPath !== 'string') {
               return Response.json({ error: 'binaryPath must be a string' }, { status: 400 });
+            }
+            if (!record.supportsBinaryPathOverride()) {
+              return Response.json(
+                { error: `Driver "${driverId}" does not support binaryPath override` },
+                { status: 400 },
+              );
             }
             patch.binaryPath = body.binaryPath;
           }
@@ -738,22 +761,27 @@ export class ExternalAgentsService extends Service {
     if (!record || record.disposed) {
       throw new Error(`externalAgents: unknown driver "${driverId}"`);
     }
-    const current = { ...(this.providerOverrides[driverId] || {}) };
     const prevBinaryPath = record.configuredBinaryPath();
     const prevEnabled = record.isEnabled();
+    let current = patch.reset === true ? {} : { ...(this.providerOverrides[driverId] || {}) };
 
-    if (typeof patch.enabled === 'boolean') {
-      if (patch.enabled) delete current.enabled;
-      else current.enabled = false;
-    }
-    if (typeof patch.binaryPath === 'string') {
-      const trimmed = patch.binaryPath.trim();
-      if (!trimmed || trimmed === record.baseBinaryPath) delete current.binaryPath;
-      else current.binaryPath = trimmed;
-    }
-    if (typeof patch.exposeUnavailable === 'boolean') {
-      if (patch.exposeUnavailable === record.baseExposeUnavailable) delete current.exposeUnavailable;
-      else current.exposeUnavailable = patch.exposeUnavailable;
+    if (patch.reset !== true) {
+      if (typeof patch.enabled === 'boolean') {
+        if (patch.enabled) delete current.enabled;
+        else current.enabled = false;
+      }
+      if (typeof patch.binaryPath === 'string') {
+        if (!record.supportsBinaryPathOverride()) {
+          throw new Error(`externalAgents: driver "${driverId}" does not support binaryPath override`);
+        }
+        const trimmed = patch.binaryPath.trim();
+        if (!trimmed || trimmed === record.baseBinaryPath) delete current.binaryPath;
+        else current.binaryPath = trimmed;
+      }
+      if (typeof patch.exposeUnavailable === 'boolean') {
+        if (patch.exposeUnavailable === record.baseExposeUnavailable) delete current.exposeUnavailable;
+        else current.exposeUnavailable = patch.exposeUnavailable;
+      }
     }
 
     const nextOverrides = { ...this.providerOverrides };
@@ -767,16 +795,22 @@ export class ExternalAgentsService extends Service {
     this.providerOverrides = nextOverrides;
     record.applyOverride(current);
 
-    if (!record.isEnabled() && record.stopDiscovery) {
-      try { record.stopDiscovery(); } catch {}
-      record.stopDiscovery = null;
+    const binaryChanged = prevBinaryPath !== record.configuredBinaryPath();
+    const reEnabled = !prevEnabled && record.isEnabled();
+
+    if (!record.isEnabled() || binaryChanged) {
+      if (record.stopDiscovery) {
+        try { record.stopDiscovery(); } catch {}
+        record.stopDiscovery = null;
+      }
       record.discoverySeq += 1;
       record.discoveryInFlight = false;
     }
+    if (binaryChanged && !record.isAvailable()) {
+      record.models = normalizeDriverModels(record.driver.initialModels || [], record.driver);
+    }
 
     const routeToggled = this._syncDriverRoute(record);
-    const binaryChanged = prevBinaryPath !== record.configuredBinaryPath();
-    const reEnabled = !prevEnabled && record.isEnabled();
 
     if (record.isEnabled() && record.isAvailable() && (binaryChanged || reEnabled)) {
       this._startDiscovery(record);
