@@ -159,7 +159,7 @@ export function apply(ctx) {
 }
 ```
 
-See [`dsh-external-agent-yi`](https://github.com/ZY-WANG-0304/dsh-external-agent-yi) for a complete, published real-world example.
+See the full copy-ready guide in [`docs/build-a-driver.md`](./docs/build-a-driver.md) (ready to paste directly to your coding agent) and [`dsh-external-agent-yi`](https://github.com/ZY-WANG-0304/dsh-external-agent-yi) for a complete, published real-world example.
 
 ---
 

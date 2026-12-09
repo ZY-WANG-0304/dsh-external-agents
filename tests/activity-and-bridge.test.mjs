@@ -1512,5 +1512,181 @@ rl.on('line', (line) => {
     ]);
   } finally {
     rmSync(tempRoot, { recursive: true, force: true });
+
+test('settings.section & settings.section.icon render connected providers and post config updates', async () => {
+  const clientSource = readFileSync(
+    new URL('../packages/dsh-external-agent-providers/src/client.js', import.meta.url),
+    'utf8',
+  );
+  const fetchCalls = [];
+  let driversState = [
+    {
+      id: 'codex',
+      providerId: 'local-codex',
+      displayName: 'Codex',
+      shortLabel: 'Codex',
+      iconKey: 'codex',
+      enabled: true,
+      available: true,
+      binaryPath: '/usr/local/bin/codex',
+      configuredBinaryPath: '',
+      supportsBinaryPathOverride: true,
+      exposeUnavailable: false,
+      refreshing: false,
+      capabilities: { resume: true, steer: true, mcpServers: true, reasoningEffort: true, inputModalities: ['text', 'image'] },
+      models: ['gpt-5', 'gpt-5-mini'],
+    },
+    {
+      id: 'antigravity',
+      providerId: 'local-antigravity',
+      displayName: 'Antigravity',
+      shortLabel: 'Antigravity',
+      iconKey: 'antigravity',
+      enabled: true,
+      available: false,
+      binaryPath: null,
+      configuredBinaryPath: '',
+      supportsBinaryPathOverride: true,
+      exposeUnavailable: false,
+      refreshing: false,
+      capabilities: { resume: true, steer: false, mcpServers: true, reasoningEffort: false, inputModalities: ['text'] },
+      models: [],
+    },
+  ];
+  const registeredSlots = new Map();
+  const prevWindow = globalThis.window;
+  try {
+    const fakeReact = {
+      Fragment: Symbol.for('react.fragment'),
+      createElement: (type, props, ...children) => ({
+        type,
+        props: props || {},
+        children: children.flat(),
+      }),
+      useSyncExternalStore: (_sub, getSnap) => getSnap(),
+      useState: (initial) => [typeof initial === 'function' ? initial() : initial, () => {}],
+      useRef: (initial) => ({ current: initial }),
+      useMemo: (fn) => fn(),
+      useEffect: () => {},
+    };
+    globalThis.window = {
+      fetch: async (url, init) => {
+        fetchCalls.push({ url, init });
+        if (url === '/api/dsh-external-agents/config' && init?.method === 'POST') {
+          const body = JSON.parse(init.body);
+          driversState = driversState.map((d) =>
+            d.id === body.driverId
+              ? {
+                  ...d,
+                  ...(typeof body.enabled === 'boolean' ? { enabled: body.enabled } : {}),
+                  ...(typeof body.binaryPath === 'string' ? { configuredBinaryPath: body.binaryPath } : {}),
+                  ...(typeof body.exposeUnavailable === 'boolean' ? { exposeUnavailable: body.exposeUnavailable } : {}),
+                }
+              : d,
+          );
+          return {
+            ok: true,
+            json: async () => ({
+              driver: driversState.find((d) => d.id === body.driverId),
+              drivers: driversState,
+              refreshing: false,
+            }),
+          };
+        }
+        if (url === '/api/dsh-external-agents/refresh-models') {
+          return { ok: true, json: async () => ({ refreshed: ['codex'], refreshing: false }) };
+        }
+        return { ok: true, json: async () => ({ drivers: driversState, refreshing: false }) };
+      },
+      __ModuleLoader__: {
+        load({ factory }) {
+          const plugin = factory((id) => {
+            if (id === 'react') return fakeReact;
+            throw new Error(`unexpected require: ${id}`);
+          });
+          plugin.apply({
+            effect: () => {},
+            on: () => () => {},
+            locale: {
+              register: () => () => {},
+              bind: () => (key) => key,
+            },
+            slots: {
+              inject: (_name, cb) => cb(),
+              register: (meta, Comp) => {
+                registeredSlots.set(meta.name, { meta, Comp });
+                return () => {};
+              },
+            },
+            sessions: { subagentAddress: () => undefined },
+            modelDirectories: { directoryFor: () => ({ store: {}, load: async () => {}, select: async () => {} }) },
+          });
+        },
+      },
+    };
+
+    new Function(clientSource)();
+    const sectionSlot = registeredSlots.get('settings.section');
+    const iconSlot = registeredSlots.get('settings.section.icon');
+    assert.ok(sectionSlot, 'settings.section must be registered');
+    assert.ok(iconSlot, 'settings.section.icon must be registered');
+    assert.equal(sectionSlot.meta.id, 'external-agents');
+    assert.equal(iconSlot.meta.id, 'external-agents');
+    assert.equal(sectionSlot.meta.label(), 'settings.nav');
+
+    const iconTree = iconSlot.Comp({ size: 16, active: true });
+    assert.equal(iconTree.type, 'svg');
+
+    const injected = sectionSlot.meta.inject();
+    await injected.driversStore.refresh();
+    const sectionTree = sectionSlot.Comp({ ...injected, t: (k) => k });
+    assert.equal(sectionTree.props['data-dsh-external-agents-settings'], 'true');
+
+    const findNodes = (node, pred, acc = []) => {
+      if (!node || typeof node !== 'object') return acc;
+      if (typeof node.type === 'function') {
+        return findNodes(node.type(node.props), pred, acc);
+      }
+      if (pred(node)) acc.push(node);
+      for (const child of node.children || []) findNodes(child, pred, acc);
+      return acc;
+    };
+
+    const providerCards = findNodes(sectionTree, (n) => Boolean(n.props?.['data-dsh-external-provider']));
+    assert.equal(providerCards.length, 2);
+    assert.deepEqual(
+      providerCards.map((c) => c.props['data-dsh-external-provider']),
+      ['codex', 'antigravity'],
+    );
+
+    // Click toggle switch on codex card -> POST /api/dsh-external-agents/config { driverId: 'codex', enabled: false }
+    const switches = findNodes(providerCards[0], (n) => n.props?.role === 'switch');
+    assert.equal(switches.length, 1);
+    fetchCalls.length = 0;
+    await switches[0].props.onClick();
+    const postCall = fetchCalls.find((c) => c.url === '/api/dsh-external-agents/config');
+    assert.ok(postCall, 'toggling provider switch must POST /api/dsh-external-agents/config');
+    assert.equal(postCall.init.method, 'POST');
+    assert.deepEqual(JSON.parse(postCall.init.body), { driverId: 'codex', enabled: false });
+
+    // Click refresh-all button -> POST /api/dsh-external-agents/refresh-models { force: true }
+    fetchCalls.length = 0;
+    const refreshAllBtn = findNodes(sectionTree, (n) => n.type === 'button' && n.children.includes('settings.refreshAll'))[0];
+    assert.ok(refreshAllBtn);
+    await refreshAllBtn.props.onClick();
+    const refreshCall = fetchCalls.find((c) => c.url === '/api/dsh-external-agents/refresh-models');
+    assert.ok(refreshCall);
+    assert.deepEqual(JSON.parse(refreshCall.init.body), { force: true });
+
+    const guideLink = findNodes(sectionTree, (n) => n.type === 'a' && n.props?.['data-dsh-external-agents-guide'] === 'true')[0];
+    assert.ok(guideLink, 'settings page should expose an external guide link for adding more agents');
+    assert.equal(
+      guideLink.props.href,
+      'https://github.com/ZY-WANG-0304/dsh-external-agents/blob/main/docs/build-a-driver.md',
+    );
+    assert.equal(guideLink.props.target, '_blank');
+  } finally {
+    if (prevWindow === undefined) delete globalThis.window;
+    else globalThis.window = prevWindow;
   }
 });

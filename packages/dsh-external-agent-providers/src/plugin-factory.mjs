@@ -25,6 +25,7 @@ export function createCliDriverPlugin({ name, createDriver, createSessionImporte
     ctx.externalAgents.registerDriver(driver, {
       discoverOnStart: config.discoverOnStart !== false,
       exposeUnavailable: Boolean(config.exposeUnavailable),
+      binaryPath: config.binaryPath || '',
     });
     if (typeof createSessionImporter === 'function') {
       ctx.externalAgents.registerSessionImporter?.(createSessionImporter(driver));

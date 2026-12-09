@@ -172,7 +172,8 @@ function probeAntigravityModels(resolveBinary, onUpdate, onDone) {
  * @param {{ binaryPath?: string }} [options]
  */
 export function createAntigravityDriver(options = {}) {
-  const resolveBinary = () => findBinaryExecutable('agy', options.binaryPath || undefined);
+  let configuredBinaryPath = typeof options.binaryPath === 'string' ? options.binaryPath.trim() : '';
+  const resolveBinary = () => findBinaryExecutable('agy', configuredBinaryPath || undefined);
 
   return {
     contractVersion: 1,
@@ -200,6 +201,9 @@ export function createAntigravityDriver(options = {}) {
     initialModels: [],
     isAvailable: () => Boolean(resolveBinary()),
     getBinaryPath: () => resolveBinary() ?? null,
+    setBinaryPath: (nextPath) => {
+      configuredBinaryPath = typeof nextPath === 'string' ? nextPath.trim() : '';
+    },
     describeModel: ({ available }) =>
       available ? 'Local CLI (agy)' : 'Local CLI (agy — not installed)',
     discoverModels({ onUpdate, onDone }) {

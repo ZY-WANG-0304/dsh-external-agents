@@ -33,6 +33,10 @@ window.__ModuleLoader__.load({
     const LOCALE_NS = 'dsh-external-agent-providers';
     const DRIVERS_API_PATH = '/api/dsh-external-agents/drivers';
     const DRIVERS_REFRESH_MODELS_API_PATH = '/api/dsh-external-agents/refresh-models';
+    const DRIVERS_CONFIG_API_PATH = '/api/dsh-external-agents/config';
+    const SETTINGS_SECTION_ID = 'external-agents';
+    const BUILD_DRIVER_DOC_URL =
+      'https://github.com/ZY-WANG-0304/dsh-external-agents/blob/main/docs/build-a-driver.md';
 
     const DICTIONARIES = {
       zh: {
@@ -42,6 +46,43 @@ window.__ModuleLoader__.load({
         'menu.title': '执行引擎',
         'aria.trigger': '执行引擎，当前 {engine}',
         'models.syncing': '同步模型中…',
+        'settings.nav': '外部智能体',
+        'settings.title': '外部智能体',
+        'settings.intro': '管理已接入的外部编码智能体 Provider、CLI 路径与模型目录。',
+        'settings.connectMore': '如何接入更多外部智能体',
+        'settings.refreshAll': '刷新全部模型',
+        'settings.refreshing': '刷新中…',
+        'settings.empty': '当前没有已注册的外部智能体 Provider。',
+        'settings.loading': '正在读取已接入的 Provider…',
+        'settings.status.ready': '已就绪',
+        'settings.status.unavailable': '未检测到 CLI',
+        'settings.status.disabled': '已停用',
+        'settings.status.refreshing': '同步模型中',
+        'settings.modelsCount': '{count} 个模型',
+        'settings.providerId': '路由 ID',
+        'settings.detectedPath': '当前路径',
+        'settings.detectedPathNone': '未检测到可执行文件',
+        'settings.capabilities': '能力',
+        'settings.cap.resume': '会话恢复',
+        'settings.cap.steer': '插话转向',
+        'settings.cap.mcp': 'MCP 桥接',
+        'settings.cap.reasoning': '推理强度',
+        'settings.cap.vision': '图片输入',
+        'settings.toggle.aria': '启用 {name}',
+        'settings.configure': '配置',
+        'settings.collapse': '收起',
+        'settings.refresh': '刷新模型',
+        'settings.binaryPath.label': 'CLI 可执行文件路径',
+        'settings.binaryPath.placeholder': '留空则自动从 PATH 探测',
+        'settings.binaryPath.hint': '留空时自动在 PATH、~/.local/bin、Homebrew 中探测；填写绝对路径可固定指定版本。',
+        'settings.exposeUnavailable.label': '未检测到 CLI 时仍显示路由',
+        'settings.exposeUnavailable.hint': '开启后，即使本机未检测到可执行文件，也会在模型列表中保留占位项。',
+        'settings.save': '保存',
+        'settings.saving': '保存中…',
+        'settings.reset': '恢复默认',
+        'settings.saved': '已保存并即时生效',
+        'settings.saveFailed': '保存失败：{reason}',
+        'settings.modelsPreview': '已发现模型',
       },
       en: {
         'engine.native': 'Harness',
@@ -50,6 +91,43 @@ window.__ModuleLoader__.load({
         'menu.title': 'Runtime Engine',
         'aria.trigger': 'Runtime engine, current {engine}',
         'models.syncing': 'Syncing models…',
+        'settings.nav': 'External Agents',
+        'settings.title': 'External Agents',
+        'settings.intro': 'Manage connected external coding agent providers, CLI binary paths, and model catalogs.',
+        'settings.connectMore': 'How to add more external agents',
+        'settings.refreshAll': 'Refresh all models',
+        'settings.refreshing': 'Refreshing…',
+        'settings.empty': 'No external coding agent providers are currently registered.',
+        'settings.loading': 'Loading connected providers…',
+        'settings.status.ready': 'Ready',
+        'settings.status.unavailable': 'CLI not found',
+        'settings.status.disabled': 'Disabled',
+        'settings.status.refreshing': 'Syncing models',
+        'settings.modelsCount': '{count} models',
+        'settings.providerId': 'Route ID',
+        'settings.detectedPath': 'Resolved path',
+        'settings.detectedPathNone': 'No executable detected',
+        'settings.capabilities': 'Capabilities',
+        'settings.cap.resume': 'Resume',
+        'settings.cap.steer': 'Steer',
+        'settings.cap.mcp': 'MCP',
+        'settings.cap.reasoning': 'Reasoning',
+        'settings.cap.vision': 'Vision',
+        'settings.toggle.aria': 'Enable {name}',
+        'settings.configure': 'Configure',
+        'settings.collapse': 'Collapse',
+        'settings.refresh': 'Refresh models',
+        'settings.binaryPath.label': 'CLI executable path',
+        'settings.binaryPath.placeholder': 'Leave blank to auto-detect from PATH',
+        'settings.binaryPath.hint': 'Auto-detects from PATH, ~/.local/bin, and Homebrew when empty. Set an absolute path to pin a specific binary.',
+        'settings.exposeUnavailable.label': 'Show route when CLI is unavailable',
+        'settings.exposeUnavailable.hint': 'Keep a placeholder entry in the model picker even when the binary is not detected locally.',
+        'settings.save': 'Save',
+        'settings.saving': 'Saving…',
+        'settings.reset': 'Reset',
+        'settings.saved': 'Saved and applied live',
+        'settings.saveFailed': 'Save failed: {reason}',
+        'settings.modelsPreview': 'Discovered models',
       },
     };
 
@@ -89,6 +167,57 @@ window.__ModuleLoader__.load({
       '@keyframes dsh-ext-spin{to{transform:rotate(360deg)}}',
       '.dsh-ext-model-sync{order:-1;display:flex;align-items:center;gap:6px;padding:4px 10px 6px;margin:0 0 4px;border-bottom:1px solid var(--dsw-alias-border-l2,rgba(128,128,128,0.16));font-size:11px;line-height:1.4;color:var(--dsw-alias-label-tertiary,rgba(128,128,128,0.8));user-select:none;pointer-events:none}',
       '.dsh-ext-model-sync-spinner{width:10px;height:10px;flex:none;border-radius:50%;border:1.5px solid currentColor;border-top-color:transparent;animation:dsh-ext-spin .75s linear infinite}',
+      '.dsh-ext-settings{display:flex;flex-direction:column;gap:12px;max-width:720px;color:var(--dsw-alias-label-primary)}',
+      '.dsh-ext-settings-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px}',
+      '.dsh-ext-settings-heading{display:flex;flex-direction:column;gap:4px;min-width:0}',
+      '.dsh-ext-settings-title{margin:0;font-size:16px;line-height:24px;font-weight:500;color:var(--dsw-alias-label-primary)}',
+      '.dsh-ext-settings-intro{margin:0;font-size:13px;line-height:20px;color:var(--dsw-alias-label-tertiary)}',
+      '.dsh-ext-settings-head-actions{display:flex;align-items:center;gap:6px;flex:none}',
+      '.dsh-ext-settings-link{display:inline-flex;align-items:center;gap:4px;height:28px;padding:0 10px;border:0.5px solid var(--dsw-alias-border-l3,rgba(128,128,128,0.25));border-radius:var(--dsw-radius-sm,8px);background:transparent;color:var(--dsw-alias-label-secondary);font-size:12px;line-height:16px;text-decoration:none;cursor:pointer;transition:background-color 100ms ease,color 100ms ease}',
+      '@media (hover:hover){.dsh-ext-settings-link:hover{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}}',
+      '.dsh-ext-settings-link svg{width:12px;height:12px;flex:none}',
+      '.dsh-ext-settings-list{list-style:none;margin:4px 0 0;padding:0;display:flex;flex-direction:column;gap:8px}',
+      '.dsh-ext-settings-card{border:0.5px solid var(--dsw-alias-settings-card-stroke,var(--dsw-alias-border-l2));background:var(--dsw-alias-settings-card-fill,var(--dsw-alias-bg-secondary));border-radius:var(--dsw-radius-xl,12px);padding:12px 14px;display:flex;flex-direction:column;gap:10px}',
+      '.dsh-ext-settings-card[data-disabled="true"]{opacity:0.72}',
+      '.dsh-ext-settings-row{display:flex;align-items:center;justify-content:space-between;gap:10px}',
+      '.dsh-ext-settings-identity{display:flex;align-items:center;gap:10px;min-width:0;flex:1}',
+      '.dsh-ext-settings-glyph{display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;border-radius:var(--dsw-radius-sm,8px);background:var(--dsw-alias-bg-tertiary,rgba(128,128,128,0.1));flex:none}',
+      '.dsh-ext-settings-nameblock{display:flex;flex-direction:column;gap:2px;min-width:0}',
+      '.dsh-ext-settings-nameline{display:flex;align-items:center;gap:6px;flex-wrap:wrap}',
+      '.dsh-ext-settings-name{font-size:14px;line-height:20px;font-weight:500;color:var(--dsw-alias-label-primary)}',
+      '.dsh-ext-settings-dot{width:7px;height:7px;border-radius:50%;flex:none;background:var(--dsw-alias-label-dimmed)}',
+      '.dsh-ext-settings-dot[data-state="ready"]{background:var(--dsw-alias-state-success-primary,#22c55e)}',
+      '.dsh-ext-settings-dot[data-state="unavailable"]{background:var(--dsw-alias-state-warn-primary,#f59e0b)}',
+      '.dsh-ext-settings-dot[data-state="disabled"]{background:var(--dsw-alias-label-dimmed,#888)}',
+      '.dsh-ext-settings-tag{display:inline-flex;align-items:center;gap:4px;padding:1px 6px;border:0.5px solid var(--dsw-alias-border-l3,rgba(128,128,128,0.22));border-radius:var(--dsw-radius-xs,4px);font-size:11px;line-height:16px;color:var(--dsw-alias-label-secondary)}',
+      '.dsh-ext-settings-sub{font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+      '.dsh-ext-settings-actions{display:flex;align-items:center;gap:6px;flex:none}',
+      '.dsh-ext-settings-btn{display:inline-flex;align-items:center;justify-content:center;gap:5px;height:28px;padding:0 10px;border:0.5px solid var(--dsw-alias-border-l3,rgba(128,128,128,0.25));border-radius:var(--dsw-radius-sm,8px);background:transparent;color:var(--dsw-alias-label-primary);font-size:12px;line-height:16px;cursor:pointer;transition:background-color 100ms ease,border-color 100ms ease}',
+      '@media (hover:hover){.dsh-ext-settings-btn:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover)}}',
+      '.dsh-ext-settings-btn:disabled{opacity:0.45;cursor:default}',
+      '.dsh-ext-settings-btn-primary{background:var(--dsw-alias-state-business-primary,#4d6bfe);border-color:transparent;color:#fff}',
+      '@media (hover:hover){.dsh-ext-settings-btn-primary:hover:not(:disabled){background:var(--dsw-alias-state-business-primary,#4d6bfe);filter:brightness(1.06)}}',
+      '.dsh-ext-settings-switch{position:relative;display:inline-flex;align-items:center;width:36px;height:20px;padding:2px;border:none;border-radius:999px;background:var(--dsw-alias-border-l3,rgba(128,128,128,0.35));cursor:pointer;transition:background-color 140ms ease;flex:none}',
+      '.dsh-ext-settings-switch[aria-checked="true"]{background:var(--dsw-alias-state-business-primary,#4d6bfe)}',
+      '.dsh-ext-settings-switch:disabled{opacity:0.5;cursor:default}',
+      '.dsh-ext-settings-switch-thumb{width:16px;height:16px;border-radius:50%;background:#fff;transition:transform 140ms ease;transform:translateX(0)}',
+      '.dsh-ext-settings-switch[aria-checked="true"] .dsh-ext-settings-switch-thumb{transform:translateX(16px)}',
+      '.dsh-ext-settings-editor{border-top:0.5px solid var(--dsw-alias-border-l2,rgba(128,128,128,0.16));padding-top:10px;display:flex;flex-direction:column;gap:10px}',
+      '.dsh-ext-settings-meta{display:grid;grid-template-columns:88px 1fr;gap:4px 10px;font-size:12px;line-height:18px}',
+      '.dsh-ext-settings-meta-key{color:var(--dsw-alias-label-tertiary)}',
+      '.dsh-ext-settings-meta-val{color:var(--dsw-alias-label-secondary);word-break:break-all;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px}',
+      '.dsh-ext-settings-caps{display:flex;flex-wrap:wrap;gap:4px}',
+      '.dsh-ext-settings-field{display:flex;flex-direction:column;gap:4px}',
+      '.dsh-ext-settings-label{font-size:12px;line-height:18px;font-weight:500;color:var(--dsw-alias-label-primary)}',
+      '.dsh-ext-settings-input{width:100%;box-sizing:border-box;height:32px;padding:0 10px;border:0.5px solid var(--dsw-alias-border-l3,rgba(128,128,128,0.28));border-radius:var(--dsw-radius-sm,8px);background:var(--dsw-alias-bg-primary,transparent);color:var(--dsw-alias-label-primary);font-size:12.5px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;outline:none}',
+      '.dsh-ext-settings-input:focus{border-color:var(--dsw-alias-state-business-primary,#4d6bfe)}',
+      '.dsh-ext-settings-hint{margin:0;font-size:11.5px;line-height:17px;color:var(--dsw-alias-label-tertiary)}',
+      '.dsh-ext-settings-checkrow{display:flex;align-items:flex-start;justify-content:space-between;gap:12px}',
+      '.dsh-ext-settings-footer{display:flex;align-items:center;justify-content:space-between;gap:8px;padding-top:2px}',
+      '.dsh-ext-settings-feedback{font-size:12px;line-height:18px}',
+      '.dsh-ext-settings-feedback[data-kind="ok"]{color:var(--dsw-alias-state-success-primary,#22c55e)}',
+      '.dsh-ext-settings-feedback[data-kind="err"]{color:var(--dsw-alias-state-error-primary,#ef4444)}',
+      '.dsh-ext-settings-empty{padding:24px 16px;text-align:center;font-size:13px;color:var(--dsw-alias-label-tertiary);border:0.5px dashed var(--dsw-alias-border-l2,rgba(128,128,128,0.2));border-radius:var(--dsw-radius-xl,12px)}',
     ].join('');
 
     function ensureStyles() {
@@ -118,11 +247,13 @@ window.__ModuleLoader__.load({
       return apiPath;
     }
 
-    function triggerDriverModelsRefresh(driverId) {
+    function triggerDriverModelsRefresh(driverId, options = {}) {
       if (typeof window === 'undefined' || typeof window.fetch !== 'function') {
         return Promise.resolve({ refreshed: [], refreshing: false });
       }
-      const body = typeof driverId === 'string' && driverId.trim() ? { driverId: driverId.trim() } : {};
+      const body = {};
+      if (typeof driverId === 'string' && driverId.trim()) body.driverId = driverId.trim();
+      if (options?.force === true) body.force = true;
       return window
         .fetch(resolveApiUrl(DRIVERS_REFRESH_MODELS_API_PATH), {
           method: 'POST',
@@ -136,6 +267,26 @@ window.__ModuleLoader__.load({
           refreshing: Boolean(payload?.refreshing),
         }))
         .catch(() => ({ refreshed: [], refreshing: false }));
+    }
+
+    function updateDriverConfigRequest(driverId, patch) {
+      if (typeof window === 'undefined' || typeof window.fetch !== 'function') {
+        return Promise.reject(new Error('fetch unavailable'));
+      }
+      return window
+        .fetch(resolveApiUrl(DRIVERS_CONFIG_API_PATH), {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ driverId, ...patch }),
+        })
+        .then(async (res) => {
+          const payload = await res.json().catch(() => null);
+          if (!res.ok) {
+            throw new Error(payload?.error || `HTTP ${res.status}`);
+          }
+          return payload;
+        });
     }
 
     function createDriversStore() {
@@ -752,6 +903,445 @@ window.__ModuleLoader__.load({
       );
     }
 
+    function ExternalAgentsNavIcon({ size = 16 }) {
+      return h(
+        'svg',
+        {
+          viewBox: '0 0 16 16',
+          fill: 'none',
+          stroke: 'currentColor',
+          strokeWidth: '1.4',
+          strokeLinecap: 'round',
+          strokeLinejoin: 'round',
+          width: size,
+          height: size,
+          'aria-hidden': 'true',
+        },
+        h('rect', { x: 2, y: 2.5, width: 12, height: 11, rx: 2.2 }),
+        h('path', { d: 'M5 6.5 7 8.2 5 9.9' }),
+        h('path', { d: 'M8.5 9.9h2.5' }),
+      );
+    }
+
+    function ExternalAgentProviderCard(props) {
+      const { driver, driversStore, t, uid } = props;
+      const [expanded, setExpanded] = React.useState(false);
+      const [binaryPathDraft, setBinaryPathDraft] = React.useState(driver.configuredBinaryPath || '');
+      const [exposeDraft, setExposeDraft] = React.useState(Boolean(driver.exposeUnavailable));
+      const [saving, setSaving] = React.useState(false);
+      const [toggling, setToggling] = React.useState(false);
+      const [feedback, setFeedback] = React.useState(null);
+
+      React.useEffect(() => {
+        setBinaryPathDraft(driver.configuredBinaryPath || '');
+        setExposeDraft(Boolean(driver.exposeUnavailable));
+      }, [driver.id, driver.configuredBinaryPath, driver.exposeUnavailable]);
+
+      const enabled = driver.enabled !== false;
+      const statusKind = !enabled
+        ? 'disabled'
+        : driver.available
+          ? 'ready'
+          : 'unavailable';
+      const statusText = !enabled
+        ? t('settings.status.disabled')
+        : driver.refreshing
+          ? t('settings.status.refreshing')
+          : driver.available
+            ? t('settings.status.ready')
+            : t('settings.status.unavailable');
+
+      const dirty =
+        binaryPathDraft.trim() !== (driver.configuredBinaryPath || '') ||
+        exposeDraft !== Boolean(driver.exposeUnavailable);
+
+      const handleToggleEnabled = async () => {
+        if (toggling || saving) return;
+        setToggling(true);
+        setFeedback(null);
+        try {
+          await updateDriverConfigRequest(driver.id, { enabled: !enabled });
+          if (driversStore) await driversStore.refresh();
+        } catch (err) {
+          setFeedback({
+            kind: 'err',
+            text: t('settings.saveFailed', { reason: err instanceof Error ? err.message : String(err) }),
+          });
+        } finally {
+          setToggling(false);
+        }
+      };
+
+      const handleSave = async () => {
+        if (saving) return;
+        setSaving(true);
+        setFeedback(null);
+        try {
+          const patch = { exposeUnavailable: exposeDraft };
+          if (driver.supportsBinaryPathOverride) {
+            patch.binaryPath = binaryPathDraft.trim();
+          }
+          await updateDriverConfigRequest(driver.id, patch);
+          if (driversStore) await driversStore.refresh();
+          setFeedback({ kind: 'ok', text: t('settings.saved') });
+        } catch (err) {
+          setFeedback({
+            kind: 'err',
+            text: t('settings.saveFailed', { reason: err instanceof Error ? err.message : String(err) }),
+          });
+        } finally {
+          setSaving(false);
+        }
+      };
+
+      const handleReset = async () => {
+        if (saving) return;
+        setSaving(true);
+        setFeedback(null);
+        try {
+          const patch = { exposeUnavailable: false };
+          if (driver.supportsBinaryPathOverride) {
+            patch.binaryPath = '';
+          }
+          await updateDriverConfigRequest(driver.id, patch);
+          if (driversStore) await driversStore.refresh();
+          setFeedback({ kind: 'ok', text: t('settings.saved') });
+        } catch (err) {
+          setFeedback({
+            kind: 'err',
+            text: t('settings.saveFailed', { reason: err instanceof Error ? err.message : String(err) }),
+          });
+        } finally {
+          setSaving(false);
+        }
+      };
+
+      const handleRefreshDriver = async () => {
+        setFeedback(null);
+        await triggerDriverModelsRefresh(driver.id, { force: true });
+        if (driversStore) await driversStore.refresh();
+      };
+
+      const capLabels = [];
+      const caps = driver.capabilities || {};
+      if (caps.resume) capLabels.push(t('settings.cap.resume'));
+      if (caps.steer) capLabels.push(t('settings.cap.steer'));
+      if (caps.mcpServers) capLabels.push(t('settings.cap.mcp'));
+      if (caps.reasoningEffort) capLabels.push(t('settings.cap.reasoning'));
+      if (Array.isArray(caps.inputModalities) && caps.inputModalities.includes('image')) {
+        capLabels.push(t('settings.cap.vision'));
+      }
+
+      const models = Array.isArray(driver.models) ? driver.models : [];
+      const modelsCountText = t('settings.modelsCount', { count: models.length });
+
+      return h(
+        'li',
+        {
+          className: 'dsh-ext-settings-card',
+          'data-dsh-external-provider': driver.id,
+          'data-disabled': enabled ? undefined : 'true',
+        },
+        h(
+          'div',
+          { className: 'dsh-ext-settings-row' },
+          h(
+            'div',
+            { className: 'dsh-ext-settings-identity' },
+            h(
+              'span',
+              { className: 'dsh-ext-settings-glyph', 'aria-hidden': 'true' },
+              h(EngineGlyph, { engineKey: driver.id, driver, uid: `${uid}_${driver.id}` }),
+            ),
+            h(
+              'div',
+              { className: 'dsh-ext-settings-nameblock' },
+              h(
+                'div',
+                { className: 'dsh-ext-settings-nameline' },
+                h('span', { className: 'dsh-ext-settings-name' }, driver.displayName || driver.id),
+                h('span', { className: 'dsh-ext-settings-dot', 'data-state': statusKind, 'aria-hidden': 'true' }),
+                h(
+                  'span',
+                  { className: 'dsh-ext-settings-tag' },
+                  driver.refreshing ? h('span', { className: 'dsh-ext-model-sync-spinner', 'aria-hidden': 'true' }) : null,
+                  statusText,
+                ),
+                enabled && driver.available
+                  ? h('span', { className: 'dsh-ext-settings-tag' }, modelsCountText)
+                  : null,
+              ),
+              h(
+                'div',
+                { className: 'dsh-ext-settings-sub', title: driver.binaryPath || undefined },
+                driver.binaryPath || t('settings.detectedPathNone'),
+              ),
+            ),
+          ),
+          h(
+            'div',
+            { className: 'dsh-ext-settings-actions' },
+            h(
+              'button',
+              {
+                type: 'button',
+                className: 'dsh-ext-settings-btn',
+                disabled: !enabled || !driver.available || Boolean(driver.refreshing),
+                onClick: handleRefreshDriver,
+              },
+              driver.refreshing ? t('settings.refreshing') : t('settings.refresh'),
+            ),
+            h(
+              'button',
+              {
+                type: 'button',
+                className: 'dsh-ext-settings-btn',
+                'aria-expanded': expanded,
+                onClick: () => setExpanded((prev) => !prev),
+              },
+              expanded ? t('settings.collapse') : t('settings.configure'),
+            ),
+            h(
+              'button',
+              {
+                type: 'button',
+                role: 'switch',
+                className: 'dsh-ext-settings-switch',
+                'aria-checked': enabled,
+                'aria-label': t('settings.toggle.aria', { name: driver.displayName || driver.id }),
+                disabled: toggling,
+                onClick: handleToggleEnabled,
+              },
+              h('span', { className: 'dsh-ext-settings-switch-thumb', 'aria-hidden': 'true' }),
+            ),
+          ),
+        ),
+        expanded
+          ? h(
+              'div',
+              { className: 'dsh-ext-settings-editor' },
+              h(
+                'div',
+                { className: 'dsh-ext-settings-meta' },
+                h('span', { className: 'dsh-ext-settings-meta-key' }, t('settings.providerId')),
+                h('span', { className: 'dsh-ext-settings-meta-val' }, driver.providerId),
+                h('span', { className: 'dsh-ext-settings-meta-key' }, t('settings.detectedPath')),
+                h('span', { className: 'dsh-ext-settings-meta-val' }, driver.binaryPath || t('settings.detectedPathNone')),
+                capLabels.length > 0
+                  ? h(
+                      React.Fragment,
+                      null,
+                      h('span', { className: 'dsh-ext-settings-meta-key' }, t('settings.capabilities')),
+                      h(
+                        'div',
+                        { className: 'dsh-ext-settings-caps' },
+                        capLabels.map((label) => h('span', { key: label, className: 'dsh-ext-settings-tag' }, label)),
+                      ),
+                    )
+                  : null,
+                models.length > 0
+                  ? h(
+                      React.Fragment,
+                      null,
+                      h('span', { className: 'dsh-ext-settings-meta-key' }, t('settings.modelsPreview')),
+                      h(
+                        'div',
+                        { className: 'dsh-ext-settings-caps' },
+                        models.slice(0, 8).map((id) => h('span', { key: id, className: 'dsh-ext-settings-tag' }, id)),
+                        models.length > 8
+                          ? h('span', { className: 'dsh-ext-settings-tag' }, `+${models.length - 8}`)
+                          : null,
+                      ),
+                    )
+                  : null,
+              ),
+              driver.supportsBinaryPathOverride
+                ? h(
+                    'div',
+                    { className: 'dsh-ext-settings-field' },
+                    h('label', { className: 'dsh-ext-settings-label', htmlFor: `dsh-ext-bin-${driver.id}` }, t('settings.binaryPath.label')),
+                    h('input', {
+                      id: `dsh-ext-bin-${driver.id}`,
+                      type: 'text',
+                      className: 'dsh-ext-settings-input',
+                      value: binaryPathDraft,
+                      placeholder: t('settings.binaryPath.placeholder'),
+                      onChange: (event) => {
+                        setBinaryPathDraft(event.target.value);
+                        setFeedback(null);
+                      },
+                    }),
+                    h('p', { className: 'dsh-ext-settings-hint' }, t('settings.binaryPath.hint')),
+                  )
+                : null,
+              h(
+                'div',
+                { className: 'dsh-ext-settings-checkrow' },
+                h(
+                  'div',
+                  { className: 'dsh-ext-settings-field' },
+                  h('span', { className: 'dsh-ext-settings-label' }, t('settings.exposeUnavailable.label')),
+                  h('p', { className: 'dsh-ext-settings-hint' }, t('settings.exposeUnavailable.hint')),
+                ),
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    role: 'switch',
+                    className: 'dsh-ext-settings-switch',
+                    'aria-checked': exposeDraft,
+                    'aria-label': t('settings.exposeUnavailable.label'),
+                    onClick: () => {
+                      setExposeDraft((prev) => !prev);
+                      setFeedback(null);
+                    },
+                  },
+                  h('span', { className: 'dsh-ext-settings-switch-thumb', 'aria-hidden': 'true' }),
+                ),
+              ),
+              h(
+                'div',
+                { className: 'dsh-ext-settings-footer' },
+                h(
+                  'span',
+                  { className: 'dsh-ext-settings-feedback', 'data-kind': feedback?.kind },
+                  feedback?.text || '',
+                ),
+                h(
+                  'div',
+                  { className: 'dsh-ext-settings-actions' },
+                  h(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'dsh-ext-settings-btn',
+                      disabled: saving || (!driver.configuredBinaryPath && !driver.exposeUnavailable),
+                      onClick: handleReset,
+                    },
+                    t('settings.reset'),
+                  ),
+                  h(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'dsh-ext-settings-btn dsh-ext-settings-btn-primary',
+                      disabled: saving || !dirty,
+                      onClick: handleSave,
+                    },
+                    saving ? t('settings.saving') : t('settings.save'),
+                  ),
+                ),
+              ),
+            )
+          : null,
+      );
+    }
+
+    function ExternalLinkIcon() {
+      return h(
+        'svg',
+        {
+          viewBox: '0 0 12 12',
+          fill: 'none',
+          stroke: 'currentColor',
+          strokeWidth: '1.3',
+          strokeLinecap: 'round',
+          strokeLinejoin: 'round',
+          'aria-hidden': 'true',
+        },
+        h('path', { d: 'M7 2h3v3' }),
+        h('path', { d: 'M10 2 5.5 6.5' }),
+        h('path', { d: 'M9 6.8V9.5a.8.8 0 0 1-.8.8H2.5a.8.8 0 0 1-.8-.8V3.8A.8.8 0 0 1 2.5 3h2.7' }),
+      );
+    }
+
+    function ExternalAgentsSettingsSection(props) {
+      const { driversStore } = props;
+      const translate = typeof props.t === 'function' ? props.t : fallbackTranslate;
+      const driversSnapshot = React.useSyncExternalStore(
+        (cb) => (driversStore ? driversStore.subscribe(cb) : () => {}),
+        () => (driversStore ? driversStore.getSnapshot() : EMPTY_DRIVERS_SNAPSHOT),
+      );
+      const uidRef = React.useRef(null);
+      if (uidRef.current === null) {
+        iconInstanceCounter += 1;
+        uidRef.current = `settings_${iconInstanceCounter}`;
+      }
+
+      React.useEffect(() => {
+        ensureStyles();
+        if (driversStore) void driversStore.refresh();
+      }, [driversStore]);
+
+      const drivers = Array.isArray(driversSnapshot.drivers) ? driversSnapshot.drivers : [];
+      const anyRefreshing = Boolean(driversSnapshot.refreshing);
+      const anyRefreshable = drivers.some((d) => d && d.enabled !== false && d.available);
+
+      const handleRefreshAll = async () => {
+        await triggerDriverModelsRefresh(undefined, { force: true });
+        if (driversStore) await driversStore.refresh();
+      };
+
+      return h(
+        'section',
+        { className: 'dsh-ext-settings', 'data-dsh-external-agents-settings': 'true' },
+        h(
+          'div',
+          { className: 'dsh-ext-settings-head' },
+          h(
+            'div',
+            { className: 'dsh-ext-settings-heading' },
+            h('h2', { className: 'dsh-ext-settings-title' }, translate('settings.title')),
+            h('p', { className: 'dsh-ext-settings-intro' }, translate('settings.intro')),
+          ),
+          h(
+            'div',
+            { className: 'dsh-ext-settings-head-actions' },
+            h(
+              'a',
+              {
+                className: 'dsh-ext-settings-link',
+                href: BUILD_DRIVER_DOC_URL,
+                target: '_blank',
+                rel: 'noopener noreferrer',
+                'data-dsh-external-agents-guide': 'true',
+              },
+              translate('settings.connectMore'),
+              h(ExternalLinkIcon),
+            ),
+            h(
+              'button',
+              {
+                type: 'button',
+                className: 'dsh-ext-settings-btn',
+                disabled: !anyRefreshable || anyRefreshing,
+                onClick: handleRefreshAll,
+              },
+              anyRefreshing ? translate('settings.refreshing') : translate('settings.refreshAll'),
+            ),
+          ),
+        ),
+        !driversSnapshot.loaded
+          ? h('div', { className: 'dsh-ext-settings-empty' }, translate('settings.loading'))
+          : drivers.length === 0
+            ? h('div', { className: 'dsh-ext-settings-empty' }, translate('settings.empty'))
+            : h(
+                'ul',
+                { className: 'dsh-ext-settings-list' },
+                drivers.map((driver) =>
+                  h(ExternalAgentProviderCard, {
+                    key: driver.id,
+                    driver,
+                    driversStore,
+                    t: translate,
+                    uid: uidRef.current,
+                  }),
+                ),
+              ),
+      );
+    }
+
+
     return {
         inject: ['slots', 'locale', 'sessions', 'modelDirectories'],
       apply(ctx) {
@@ -785,6 +1375,30 @@ window.__ModuleLoader__.load({
         ctx.effect(
           () => ctx.locale.register(LOCALE_NS, DICTIONARIES),
           'dsh-external-agent-providers: engine indicator dictionaries',
+        );
+        const translateSettings =
+          typeof ctx.locale?.bind === 'function' ? ctx.locale.bind(LOCALE_NS) : fallbackTranslate;
+        ctx.slots.inject('settings.section', () =>
+          ctx.slots.register(
+            {
+              name: 'settings.section',
+              id: SETTINGS_SECTION_ID,
+              order: 12,
+              label: () => translateSettings('settings.nav'),
+              locale: LOCALE_NS,
+              inject: () => ({ driversStore }),
+            },
+            ExternalAgentsSettingsSection,
+          ),
+        );
+        ctx.slots.inject('settings.section.icon', () =>
+          ctx.slots.register(
+            {
+              name: 'settings.section.icon',
+              id: SETTINGS_SECTION_ID,
+            },
+            ExternalAgentsNavIcon,
+          ),
         );
         ctx.slots.inject('conversation.input.right', () =>
           ctx.slots.register(

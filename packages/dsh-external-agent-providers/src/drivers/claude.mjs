@@ -198,7 +198,8 @@ function probeClaudeModels(resolveBinary, onUpdate, onDone) {
  * @param {{ binaryPath?: string }} [options]
  */
 export function createClaudeDriver(options = {}) {
-  const resolveBinary = () => findBinaryExecutable('claude', options.binaryPath || undefined);
+  let configuredBinaryPath = typeof options.binaryPath === 'string' ? options.binaryPath.trim() : '';
+  const resolveBinary = () => findBinaryExecutable('claude', configuredBinaryPath || undefined);
 
   return {
     contractVersion: 1,
@@ -226,6 +227,9 @@ export function createClaudeDriver(options = {}) {
     initialModels: INITIAL_CLAUDE_MODELS,
     isAvailable: () => Boolean(resolveBinary()),
     getBinaryPath: () => resolveBinary() ?? null,
+    setBinaryPath: (nextPath) => {
+      configuredBinaryPath = typeof nextPath === 'string' ? nextPath.trim() : '';
+    },
     describeModel: ({ available }) =>
       available ? 'Local CLI (claude)' : 'Local CLI (claude — not installed)',
     discoverModels({ onUpdate, onDone }) {

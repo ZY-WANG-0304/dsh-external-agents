@@ -15,6 +15,9 @@
  *      so browser UI components can discover engines and icons dynamically.
  */
 
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, join } from 'node:path';
 import { Service } from '@deepseek-ai/cordis';
 import { LlmAdapter, LlmError, ReasoningEffortId } from '@deepseek-ai/dsh-llm';
 import {
@@ -26,6 +29,7 @@ import {
 
 export const DRIVERS_LIST_PATH = '/api/dsh-external-agents/drivers';
 export const DRIVERS_REFRESH_MODELS_PATH = '/api/dsh-external-agents/refresh-models';
+export const DRIVERS_CONFIG_PATH = '/api/dsh-external-agents/config';
 export const EXTERNAL_AGENTS_CONTRACT_VERSION = 1;
 export const SUPPORTED_CONTRACT_VERSIONS = Object.freeze([1]);
 export const EXTERNAL_AGENTS_RUNTIME_KIT = Object.freeze({
@@ -40,6 +44,66 @@ const DEFAULT_REFRESH_COOLDOWN_MS = 8000;
 const MAX_DISCOVERY_INFLIGHT_MS = 15000;
 const MAX_ICON_PAYLOAD_BYTES = 64 * 1024;
 const SAFE_RASTER_DATA_URL_RE = /^data:image\/(?:png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$/i;
+const CONFIG_SCHEMA_VERSION = 1;
+const CONFIG_FILE_NAME = 'external-agents.json';
+
+/**
+ * Sanitize one persisted provider override entry.
+ * @param {any} raw
+ */
+function normalizeProviderOverride(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const entry = {};
+  if (typeof raw.enabled === 'boolean') entry.enabled = raw.enabled;
+  if (typeof raw.binaryPath === 'string') {
+    const trimmed = raw.binaryPath.trim();
+    if (trimmed.length > 0) entry.binaryPath = trimmed;
+  }
+  if (typeof raw.exposeUnavailable === 'boolean') {
+    entry.exposeUnavailable = raw.exposeUnavailable;
+  }
+  return entry;
+}
+
+/**
+ * Read persisted provider overrides from disk. Returns an empty map on missing or malformed file.
+ * @param {string | null} filePath
+ * @returns {Record<string, { enabled?: boolean; binaryPath?: string; exposeUnavailable?: boolean }>}
+ */
+function readPersistedConfig(filePath) {
+  if (!filePath || !existsSync(filePath)) return {};
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, 'utf8'));
+    const rawProviders = parsed?.providers;
+    if (!rawProviders || typeof rawProviders !== 'object' || Array.isArray(rawProviders)) return {};
+    const providers = {};
+    for (const [driverId, rawEntry] of Object.entries(rawProviders)) {
+      if (typeof driverId !== 'string' || !driverId.trim()) continue;
+      const normalized = normalizeProviderOverride(rawEntry);
+      if (Object.keys(normalized).length > 0) {
+        providers[driverId.trim()] = normalized;
+      }
+    }
+    return providers;
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * Atomically write persisted provider overrides to disk.
+ * @param {string | null} filePath
+ * @param {Record<string, { enabled?: boolean; binaryPath?: string; exposeUnavailable?: boolean }>} providers
+ */
+function writePersistedConfig(filePath, providers) {
+  if (!filePath) return;
+  const dir = dirname(filePath);
+  mkdirSync(dir, { recursive: true });
+  const payload = `${JSON.stringify({ version: CONFIG_SCHEMA_VERSION, providers }, null, 2)}\n`;
+  const tmpPath = `${filePath}.tmp-${process.pid}-${Date.now()}`;
+  writeFileSync(tmpPath, payload, 'utf8');
+  renameSync(tmpPath, filePath);
+}
 
 export function normalizeIconUrl(value) {
   if (typeof value !== 'string') return undefined;
@@ -257,11 +321,14 @@ export class DriverVirtualLlmAdapter extends LlmAdapter {
 class DriverRecord {
   /**
    * @param {any} driver
-   * @param {{ exposeUnavailable?: boolean; discoverOnStart?: boolean }} options
+   * @param {{ exposeUnavailable?: boolean; discoverOnStart?: boolean; binaryPath?: string }} options
    */
   constructor(driver, options = {}) {
     this.driver = driver;
     this.options = options;
+    this.baseBinaryPath = typeof options.binaryPath === 'string' ? options.binaryPath.trim() : '';
+    this.baseExposeUnavailable = Boolean(options.exposeUnavailable);
+    this.override = {};
     this.providerId = driver.provider.id;
     this.defaultEfforts = normalizeEfforts(driver.defaultReasoningEfforts);
     this.defaultContextWindow = normalizeContextWindow(driver.defaultContextWindow);
@@ -274,6 +341,35 @@ class DriverRecord {
     this.disposeLlm = null;
     this.adapter = null;
     this.disposed = false;
+  }
+
+  isEnabled() {
+    return this.override.enabled !== false;
+  }
+
+  effectiveExposeUnavailable() {
+    return typeof this.override.exposeUnavailable === 'boolean'
+      ? this.override.exposeUnavailable
+      : this.baseExposeUnavailable;
+  }
+
+  configuredBinaryPath() {
+    return typeof this.override.binaryPath === 'string' && this.override.binaryPath.length > 0
+      ? this.override.binaryPath
+      : this.baseBinaryPath;
+  }
+
+  supportsBinaryPathOverride() {
+    return typeof this.driver.setBinaryPath === 'function';
+  }
+
+  applyOverride(nextOverride) {
+    this.override = normalizeProviderOverride(nextOverride);
+    if (this.supportsBinaryPathOverride()) {
+      try {
+        this.driver.setBinaryPath(this.configuredBinaryPath());
+      } catch {}
+    }
   }
 
   isAvailable() {
@@ -299,7 +395,8 @@ class DriverRecord {
   }
 
   shouldExposeRoute() {
-    return Boolean(this.options.exposeUnavailable) || this.isAvailable();
+    if (!this.isEnabled()) return false;
+    return this.effectiveExposeUnavailable() || this.isAvailable();
   }
 
   isRefreshing(now = Date.now()) {
@@ -318,8 +415,9 @@ class DriverRecord {
   }
 
   listLlmModels(provider) {
+    if (!this.isEnabled()) return [];
     const available = this.isAvailable();
-    if (!available && !this.options.exposeUnavailable) return [];
+    if (!available && !this.effectiveExposeUnavailable()) return [];
     const fallbackName = `${this.driver.provider.displayName} Default`;
     const description =
       typeof this.driver.describeModel === 'function'
@@ -396,8 +494,12 @@ class DriverRecord {
       iconSvg,
       iconUrl,
       order: typeof ui.order === 'number' ? ui.order : 100,
+      enabled: this.isEnabled(),
       available: this.isAvailable(),
       binaryPath: this.binaryPath(),
+      configuredBinaryPath: this.configuredBinaryPath(),
+      supportsBinaryPathOverride: this.supportsBinaryPathOverride(),
+      exposeUnavailable: this.effectiveExposeUnavailable(),
       refreshing: this.isRefreshing(),
       capabilities: {
         resume: capabilities.resume,
@@ -439,6 +541,28 @@ export class ExternalAgentsService extends Service {
     this.contributors = new Set();
     this.sessionImporters = new Map();
     this.refreshCooldownMs = DEFAULT_REFRESH_COOLDOWN_MS;
+    this.configFilePath = this._resolveConfigFilePath(ctx);
+    /** @type {Record<string, { enabled?: boolean; binaryPath?: string; exposeUnavailable?: boolean }>} */
+    this.providerOverrides = readPersistedConfig(this.configFilePath);
+  }
+
+  _resolveConfigFilePath(ctx) {
+    if (typeof process.env.DSH_EXTERNAL_AGENTS_CONFIG_PATH === 'string') {
+      const explicit = process.env.DSH_EXTERNAL_AGENTS_CONFIG_PATH.trim();
+      return explicit || null;
+    }
+    try {
+      const profile = ctx.get?.('profileContext');
+      if (profile && typeof profile.home === 'string' && profile.home) {
+        return join(profile.home, 'state', CONFIG_FILE_NAME);
+      }
+    } catch {}
+    try {
+      const dshHome = process.env.DSH_HOME || join(homedir(), '.dsh');
+      return join(dshHome, 'state', CONFIG_FILE_NAME);
+    } catch {
+      return null;
+    }
   }
 
   /** Register a history adapter with the lifetime of the calling Cordis plugin. */
@@ -509,9 +633,165 @@ export class ExternalAgentsService extends Service {
           );
         },
       });
+      connCtx.connection.fetch.register({
+        path: DRIVERS_CONFIG_PATH,
+        methods: ['GET', 'POST'],
+        requestBody: 'buffered',
+        fetch: async (request) => {
+          if (request.method === 'GET') {
+            const drivers = this.listDrivers();
+            return Response.json(
+              {
+                drivers,
+                refreshing: drivers.some((d) => d.refreshing),
+                overrides: this.getProviderOverrides(),
+              },
+              { headers: { 'cache-control': 'no-store' } },
+            );
+          }
+          let body;
+          try {
+            body = await request.json();
+          } catch {
+            return Response.json({ error: 'Invalid JSON request body' }, { status: 400 });
+          }
+          const driverId = typeof body?.driverId === 'string' ? body.driverId.trim() : '';
+          if (!driverId) {
+            return Response.json({ error: 'driverId is required' }, { status: 400 });
+          }
+          if (!this.driversById.has(driverId)) {
+            return Response.json({ error: `Unknown driver "${driverId}"` }, { status: 404 });
+          }
+          const patch = {};
+          if ('enabled' in body) {
+            if (typeof body.enabled !== 'boolean') {
+              return Response.json({ error: 'enabled must be a boolean' }, { status: 400 });
+            }
+            patch.enabled = body.enabled;
+          }
+          if ('binaryPath' in body) {
+            if (typeof body.binaryPath !== 'string') {
+              return Response.json({ error: 'binaryPath must be a string' }, { status: 400 });
+            }
+            patch.binaryPath = body.binaryPath;
+          }
+          if ('exposeUnavailable' in body) {
+            if (typeof body.exposeUnavailable !== 'boolean') {
+              return Response.json({ error: 'exposeUnavailable must be a boolean' }, { status: 400 });
+            }
+            patch.exposeUnavailable = body.exposeUnavailable;
+          }
+          try {
+            const updated = this.updateDriverConfig(driverId, patch);
+            const drivers = this.listDrivers();
+            return Response.json(
+              {
+                driver: updated,
+                drivers,
+                refreshing: drivers.some((d) => d.refreshing),
+              },
+              { headers: { 'cache-control': 'no-store' } },
+            );
+          } catch (error) {
+            return Response.json(
+              { error: error instanceof Error ? error.message : String(error) },
+              { status: 500 },
+            );
+          }
+        },
+      });
     });
   }
 
+  getProviderOverrides() {
+    return structuredClone(this.providerOverrides);
+  }
+
+  /**
+   * Synchronize a driver's virtual LLM adapter route with its current enabled / availability state.
+   * @param {DriverRecord} record
+   */
+  _syncDriverRoute(record) {
+    if (!record || record.disposed) return false;
+    const shouldExpose = record.shouldExposeRoute();
+    if (shouldExpose && !record.disposeLlm && record.adapter) {
+      record.disposeLlm = this.hostCtx.llm.registerAdapter([record.providerId], record.adapter);
+      return true;
+    }
+    if (!shouldExpose && record.disposeLlm) {
+      const disposeLlm = record.disposeLlm;
+      record.disposeLlm = null;
+      try { disposeLlm(); } catch {}
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * Update persisted runtime settings for one registered driver and apply them live.
+   *
+   * @param {string} driverId
+   * @param {{ enabled?: boolean; binaryPath?: string; exposeUnavailable?: boolean }} patch
+   */
+  updateDriverConfig(driverId, patch = {}) {
+    const record = this.driversById.get(driverId);
+    if (!record || record.disposed) {
+      throw new Error(`externalAgents: unknown driver "${driverId}"`);
+    }
+    const current = { ...(this.providerOverrides[driverId] || {}) };
+    const prevBinaryPath = record.configuredBinaryPath();
+    const prevEnabled = record.isEnabled();
+
+    if (typeof patch.enabled === 'boolean') {
+      if (patch.enabled) delete current.enabled;
+      else current.enabled = false;
+    }
+    if (typeof patch.binaryPath === 'string') {
+      const trimmed = patch.binaryPath.trim();
+      if (!trimmed || trimmed === record.baseBinaryPath) delete current.binaryPath;
+      else current.binaryPath = trimmed;
+    }
+    if (typeof patch.exposeUnavailable === 'boolean') {
+      if (patch.exposeUnavailable === record.baseExposeUnavailable) delete current.exposeUnavailable;
+      else current.exposeUnavailable = patch.exposeUnavailable;
+    }
+
+    const nextOverrides = { ...this.providerOverrides };
+    if (Object.keys(current).length > 0) {
+      nextOverrides[driverId] = current;
+    } else {
+      delete nextOverrides[driverId];
+    }
+
+    writePersistedConfig(this.configFilePath, nextOverrides);
+    this.providerOverrides = nextOverrides;
+    record.applyOverride(current);
+
+    if (!record.isEnabled() && record.stopDiscovery) {
+      try { record.stopDiscovery(); } catch {}
+      record.stopDiscovery = null;
+      record.discoverySeq += 1;
+      record.discoveryInFlight = false;
+    }
+
+    const routeToggled = this._syncDriverRoute(record);
+    const binaryChanged = prevBinaryPath !== record.configuredBinaryPath();
+    const reEnabled = !prevEnabled && record.isEnabled();
+
+    if (record.isEnabled() && record.isAvailable() && (binaryChanged || reEnabled)) {
+      this._startDiscovery(record);
+    } else if (!routeToggled && record.disposeLlm) {
+      this.hostCtx.emit('llm/models-updated', record.providerId);
+    }
+
+    this.hostCtx.emit('external-agent/driver-changed', {
+      action: 'config-updated',
+      driverId,
+      providerId: record.providerId,
+    });
+
+    return record.toPublicSummary();
+  }
   /**
    * Whether one driver or any registered driver currently has an active in-flight
    * model discovery probe.
@@ -573,6 +853,7 @@ export class ExternalAgentsService extends Service {
    */
   _startDiscovery(record, now = Date.now()) {
     if (!record || record.disposed) return false;
+    if (!record.isEnabled()) return false;
     const { driver, providerId } = record;
     if (typeof driver.discoverModels !== 'function') return false;
     if (!record.isAvailable()) return false;
@@ -677,7 +958,9 @@ export class ExternalAgentsService extends Service {
     const record = new DriverRecord(driver, {
       exposeUnavailable: Boolean(options.exposeUnavailable),
       discoverOnStart: options.discoverOnStart !== false,
+      binaryPath: typeof options.binaryPath === 'string' ? options.binaryPath : '',
     });
+    record.applyOverride(this.providerOverrides[driverId]);
 
     const hostCtx = this.hostCtx;
     const adapter = new DriverVirtualLlmAdapter(() => (record.disposed ? null : record));
@@ -732,7 +1015,7 @@ export class ExternalAgentsService extends Service {
         providerId,
       });
 
-      if (!record.disposed && record.options.discoverOnStart) {
+      if (!record.disposed && record.options.discoverOnStart && record.isEnabled()) {
         this._startDiscovery(record);
       }
 

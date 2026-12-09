@@ -193,7 +193,8 @@ function probeCodexModels(resolveBinary, onUpdate, onDone) {
  * @param {{ binaryPath?: string }} [options]
  */
 export function createCodexDriver(options = {}) {
-  const resolveBinary = () => findBinaryExecutable('codex', options.binaryPath || undefined);
+  let configuredBinaryPath = typeof options.binaryPath === 'string' ? options.binaryPath.trim() : '';
+  const resolveBinary = () => findBinaryExecutable('codex', configuredBinaryPath || undefined);
 
   return {
     contractVersion: 1,
@@ -221,6 +222,9 @@ export function createCodexDriver(options = {}) {
     initialModels: [],
     isAvailable: () => Boolean(resolveBinary()),
     getBinaryPath: () => resolveBinary() ?? null,
+    setBinaryPath: (nextPath) => {
+      configuredBinaryPath = typeof nextPath === 'string' ? nextPath.trim() : '';
+    },
     describeModel: ({ available }) =>
       available ? 'Local CLI (codex)' : 'Local CLI (codex — not installed)',
     discoverModels({ onUpdate, onDone }) {
