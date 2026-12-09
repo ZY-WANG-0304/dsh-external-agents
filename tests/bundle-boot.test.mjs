@@ -16,7 +16,7 @@
 
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -294,6 +294,115 @@ test('DSH app-boot loads dsh-external-agents over @deepseek-ai/dsh-base without 
       await ctx.fiber.dispose();
     }
   } finally {
+    if (prevHome === undefined) delete process.env.DSH_HOME;
+    else process.env.DSH_HOME = prevHome;
+    rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('ExternalAgentsService persists provider config overrides and hot-toggles LLM routes', async () => {
+  const tempRoot = mkdtempSync(join(tmpdir(), 'dsh-ext-config-test-'));
+  const configPath = join(tempRoot, 'external-agents.json');
+  const prevConfigPath = process.env.DSH_EXTERNAL_AGENTS_CONFIG_PATH;
+  const prevHome = process.env.DSH_HOME;
+  process.env.DSH_EXTERNAL_AGENTS_CONFIG_PATH = configPath;
+  process.env.DSH_HOME = join(tempRoot, 'dsh-home');
+  mkdirSync(process.env.DSH_HOME, { recursive: true });
+
+  try {
+    const { Context } = await import('@deepseek-ai/cordis');
+    const { default: Llm } = await import('@deepseek-ai/dsh-llm');
+    const { ExternalAgentsService } = await import('../packages/dsh-hybrid-agent-loop/src/registry.mjs');
+
+    let currentBinary = '/usr/local/bin/mock-cli';
+    let discoverCount = 0;
+    const makeMockDriver = () => ({
+      contractVersion: 1,
+      id: 'mock-cli',
+      provider: { id: 'local-mock-cli', displayName: 'Mock CLI' },
+      ui: { shortLabel: 'Mock', order: 50 },
+      capabilities: { resume: true, steer: false, mcpServers: true, permissions: ['default', 'full'] },
+      initialModels: [{ id: 'mock-1', name: 'Mock 1' }],
+      isAvailable: () => Boolean(currentBinary),
+      getBinaryPath: () => currentBinary || null,
+      setBinaryPath: (next) => {
+        if (next === '/nonexistent/mock-cli') currentBinary = '';
+        else currentBinary = next || '/usr/local/bin/mock-cli';
+      },
+      discoverModels: ({ onUpdate, onDone }) => {
+        discoverCount += 1;
+        onUpdate([{ id: `mock-${discoverCount}`, name: `Mock ${discoverCount}` }]);
+        onDone();
+        return () => {};
+      },
+      startTurn: () => {
+        throw new Error('not used');
+      },
+    });
+
+    const ctx1 = new Context();
+    await ctx1.plugin(Llm).await();
+    await ctx1.plugin(ExternalAgentsService).await();
+    const ext1 = ctx1.get('externalAgents');
+    const llm1 = ctx1.get('llm');
+    ext1.registerDriver(makeMockDriver(), { discoverOnStart: false, exposeUnavailable: false });
+
+    assert.equal(llm1.listProviders().some((p) => p.id === 'local-mock-cli'), true);
+
+    // Disable provider -> route removed immediately and persisted to disk
+    const disabled = ext1.updateDriverConfig('mock-cli', { enabled: false });
+    assert.equal(disabled.enabled, false);
+    assert.equal(llm1.listProviders().some((p) => p.id === 'local-mock-cli'), false);
+    assert.equal(existsSync(configPath), true);
+
+    // Re-enable and set custom binaryPath -> route restored and discovery re-runs
+    const updated = ext1.updateDriverConfig('mock-cli', {
+      enabled: true,
+      binaryPath: '/opt/custom/mock-cli',
+      exposeUnavailable: true,
+    });
+    assert.equal(updated.enabled, true);
+    assert.equal(updated.configuredBinaryPath, '/opt/custom/mock-cli');
+    assert.equal(updated.binaryPath, '/opt/custom/mock-cli');
+    assert.equal(updated.exposeUnavailable, true);
+    assert.equal(updated.hasOverride, true);
+    assert.equal(llm1.listProviders().some((p) => p.id === 'local-mock-cli'), true);
+    assert.equal(discoverCount, 1);
+
+    // Switching to an unavailable binary clears stale discovered models back to initialModels
+    const broken = ext1.updateDriverConfig('mock-cli', { binaryPath: '/nonexistent/mock-cli' });
+    assert.equal(broken.models.includes('mock-1'), true);
+    assert.equal(broken.available, false);
+
+    // Explicit reset clears overrides cleanly
+    const resetResult = ext1.updateDriverConfig('mock-cli', { reset: true });
+    assert.equal(resetResult.hasOverride, false);
+    assert.equal(resetResult.exposeUnavailable, false);
+    assert.equal(resetResult.configuredBinaryPath, '');
+
+    // Re-apply custom override to verify persistence reload on next instance
+    ext1.updateDriverConfig('mock-cli', {
+      binaryPath: '/opt/custom/mock-cli',
+      exposeUnavailable: true,
+    });
+
+    await ctx1.fiber.dispose();
+
+    // Second service instance reloads persisted overrides on boot
+    currentBinary = '/usr/local/bin/mock-cli';
+    const ctx2 = new Context();
+    await ctx2.plugin(Llm).await();
+    await ctx2.plugin(ExternalAgentsService).await();
+    const ext2 = ctx2.get('externalAgents');
+    ext2.registerDriver(makeMockDriver(), { discoverOnStart: false, exposeUnavailable: false });
+    const reloaded = ext2.listDrivers().find((d) => d.id === 'mock-cli');
+    assert.equal(reloaded.configuredBinaryPath, '/opt/custom/mock-cli');
+    assert.equal(reloaded.binaryPath, '/opt/custom/mock-cli');
+    assert.equal(reloaded.exposeUnavailable, true);
+    await ctx2.fiber.dispose();
+  } finally {
+    if (prevConfigPath === undefined) delete process.env.DSH_EXTERNAL_AGENTS_CONFIG_PATH;
+    else process.env.DSH_EXTERNAL_AGENTS_CONFIG_PATH = prevConfigPath;
     if (prevHome === undefined) delete process.env.DSH_HOME;
     else process.env.DSH_HOME = prevHome;
     rmSync(tempRoot, { recursive: true, force: true });
