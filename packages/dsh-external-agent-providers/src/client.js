@@ -37,6 +37,7 @@ window.__ModuleLoader__.load({
     const SETTINGS_SECTION_ID = 'external-agents';
     const BUILD_DRIVER_DOC_URL =
       'https://github.com/ZY-WANG-0304/dsh-external-agents/blob/main/docs/build-a-driver.md';
+    const OPEN_SESSION_IMPORT_EVENT = 'dsh-external-agents:open-session-import';
 
     const DICTIONARIES = {
       zh: {
@@ -72,6 +73,7 @@ window.__ModuleLoader__.load({
         'settings.configure': '配置',
         'settings.collapse': '收起',
         'settings.refresh': '刷新模型',
+        'settings.importSessions': '会话导入',
         'settings.binaryPath.label': 'CLI 可执行文件路径',
         'settings.binaryPath.placeholder': '留空则自动从 PATH 探测',
         'settings.binaryPath.hint': '留空时自动在 PATH、~/.local/bin、Homebrew 中探测；填写绝对路径可固定指定版本。',
@@ -117,6 +119,7 @@ window.__ModuleLoader__.load({
         'settings.configure': 'Configure',
         'settings.collapse': 'Collapse',
         'settings.refresh': 'Refresh models',
+        'settings.importSessions': 'Import sessions',
         'settings.binaryPath.label': 'CLI executable path',
         'settings.binaryPath.placeholder': 'Leave blank to auto-detect from PATH',
         'settings.binaryPath.hint': 'Auto-detects from PATH, ~/.local/bin, and Homebrew when empty. Set an absolute path to pin a specific binary.',
@@ -924,7 +927,7 @@ window.__ModuleLoader__.load({
     }
 
     function ExternalAgentProviderCard(props) {
-      const { driver, driversStore, t, uid } = props;
+      const { driver, driversStore, t, uid, onCloseSettings } = props;
       const [expanded, setExpanded] = React.useState(false);
       const [binaryPathDraft, setBinaryPathDraft] = React.useState(driver.configuredBinaryPath || '');
       const [exposeDraft, setExposeDraft] = React.useState(Boolean(driver.exposeUnavailable));
@@ -1022,6 +1025,27 @@ window.__ModuleLoader__.load({
         if (driversStore) await driversStore.refresh();
       };
 
+      const handleOpenSessionImport = () => {
+        if (!driver.sessionImportSourceId) return;
+        if (typeof onCloseSettings === 'function') {
+          try { onCloseSettings(); } catch {}
+        }
+        if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+          const EventCtor = typeof window.CustomEvent === 'function' ? window.CustomEvent : null;
+          if (EventCtor) {
+            window.dispatchEvent(
+              new EventCtor(OPEN_SESSION_IMPORT_EVENT, {
+                detail: {
+                  sourceId: driver.sessionImportSourceId,
+                  driverId: driver.id,
+                  providerId: driver.providerId,
+                },
+              }),
+            );
+          }
+        }
+      };
+
       const capLabels = [];
       const caps = driver.capabilities || {};
       if (caps.resume) capLabels.push(t('settings.cap.resume'));
@@ -1081,6 +1105,18 @@ window.__ModuleLoader__.load({
           h(
             'div',
             { className: 'dsh-ext-settings-actions' },
+            driver.sessionImportSourceId
+              ? h(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'dsh-ext-settings-btn',
+                    'data-dsh-external-import': driver.sessionImportSourceId,
+                    onClick: handleOpenSessionImport,
+                  },
+                  t('settings.importSessions'),
+                )
+              : null,
             h(
               'button',
               {
@@ -1256,7 +1292,7 @@ window.__ModuleLoader__.load({
     }
 
     function ExternalAgentsSettingsSection(props) {
-      const { driversStore } = props;
+      const { driversStore, close } = props;
       const translate = typeof props.t === 'function' ? props.t : fallbackTranslate;
       const driversSnapshot = React.useSyncExternalStore(
         (cb) => (driversStore ? driversStore.subscribe(cb) : () => {}),
@@ -1335,6 +1371,7 @@ window.__ModuleLoader__.load({
                     driversStore,
                     t: translate,
                     uid: uidRef.current,
+                    onCloseSettings: close,
                   }),
                 ),
               ),

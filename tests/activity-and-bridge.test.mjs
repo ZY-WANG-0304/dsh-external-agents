@@ -1512,6 +1512,8 @@ rl.on('line', (line) => {
     ]);
   } finally {
     rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
 
 test('settings.section & settings.section.icon render connected providers and post config updates', async () => {
   const clientSource = readFileSync(
@@ -1535,6 +1537,7 @@ test('settings.section & settings.section.icon render connected providers and po
       refreshing: false,
       capabilities: { resume: true, steer: true, mcpServers: true, reasoningEffort: true, inputModalities: ['text', 'image'] },
       models: ['gpt-5', 'gpt-5-mini'],
+      sessionImportSourceId: 'codex',
     },
     {
       id: 'antigravity',
@@ -1551,9 +1554,11 @@ test('settings.section & settings.section.icon render connected providers and po
       refreshing: false,
       capabilities: { resume: true, steer: false, mcpServers: true, reasoningEffort: false, inputModalities: ['text'] },
       models: [],
+      sessionImportSourceId: null,
     },
   ];
   const registeredSlots = new Map();
+  const dispatchedEvents = [];
   const prevWindow = globalThis.window;
   try {
     const fakeReact = {
@@ -1570,6 +1575,16 @@ test('settings.section & settings.section.icon render connected providers and po
       useEffect: () => {},
     };
     globalThis.window = {
+      CustomEvent: class CustomEvent {
+        constructor(type, init) {
+          this.type = type;
+          this.detail = init?.detail;
+        }
+      },
+      dispatchEvent: (ev) => {
+        dispatchedEvents.push(ev);
+        return true;
+      },
       fetch: async (url, init) => {
         fetchCalls.push({ url, init });
         if (url === '/api/dsh-external-agents/config' && init?.method === 'POST') {
@@ -1639,7 +1654,8 @@ test('settings.section & settings.section.icon render connected providers and po
 
     const injected = sectionSlot.meta.inject();
     await injected.driversStore.refresh();
-    const sectionTree = sectionSlot.Comp({ ...injected, t: (k) => k });
+    let settingsClosed = false;
+    const sectionTree = sectionSlot.Comp({ ...injected, close: () => { settingsClosed = true; }, t: (k) => k });
     assert.equal(sectionTree.props['data-dsh-external-agents-settings'], 'true');
 
     const findNodes = (node, pred, acc = []) => {
@@ -1685,6 +1701,20 @@ test('settings.section & settings.section.icon render connected providers and po
       'https://github.com/ZY-WANG-0304/dsh-external-agents/blob/main/docs/build-a-driver.md',
     );
     assert.equal(guideLink.props.target, '_blank');
+
+    // Codex has sessionImportSourceId -> renders import button; Antigravity has null -> omitted
+    const importBtns = findNodes(sectionTree, (n) => Boolean(n.props?.['data-dsh-external-import']));
+    assert.equal(importBtns.length, 1);
+    assert.equal(importBtns[0].props['data-dsh-external-import'], 'codex');
+    importBtns[0].props.onClick();
+    assert.equal(settingsClosed, true);
+    assert.equal(dispatchedEvents.length, 1);
+    assert.equal(dispatchedEvents[0].type, 'dsh-external-agents:open-session-import');
+    assert.deepEqual(dispatchedEvents[0].detail, {
+      sourceId: 'codex',
+      driverId: 'codex',
+      providerId: 'local-codex',
+    });
   } finally {
     if (prevWindow === undefined) delete globalThis.window;
     else globalThis.window = prevWindow;

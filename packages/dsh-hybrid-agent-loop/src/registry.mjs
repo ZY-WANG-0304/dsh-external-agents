@@ -1146,8 +1146,17 @@ export class ExternalAgentsService extends Service {
 
   /** @returns {Array<ReturnType<DriverRecord['toPublicSummary']>>} */
   listDrivers() {
+    const sourceIdByProvider = new Map();
+    for (const entry of this.sessionImporters.values()) {
+      if (entry?.providerId && !sourceIdByProvider.has(entry.providerId)) {
+        sourceIdByProvider.set(entry.providerId, entry.id);
+      }
+    }
     return [...this.driversById.values()]
-      .map((record) => record.toPublicSummary())
+      .map((record) => ({
+        ...record.toPublicSummary(),
+        sessionImportSourceId: sourceIdByProvider.get(record.providerId) || null,
+      }))
       .sort((a, b) => a.order - b.order || a.displayName.localeCompare(b.displayName));
   }
 

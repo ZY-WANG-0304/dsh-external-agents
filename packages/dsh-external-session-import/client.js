@@ -16,6 +16,7 @@ window.__ModuleLoader__.load({
       Tag,
     } = require('@deepseek-ai/dsh-client-ui-primitives');
     const API = 'api/dsh-external-agents/session-import';
+    const OPEN_IMPORT_EVENT = 'dsh-external-agents:open-session-import';
 
     async function request(path, { params, body, signal }) {
       const url = new URL(`${API}/${path}`, document.baseURI);
@@ -110,7 +111,7 @@ window.__ModuleLoader__.load({
       '@media(max-width:520px){.dsh-import-header{padding:14px 12px 12px 16px}.dsh-import-footer{flex-wrap:wrap;padding:12px 16px}.dsh-import-summary{width:100%}.dsh-import-row{flex-wrap:wrap}}',
     ].join('');
 
-    function ImportDialog({ openSession, openWorkspace, close }) {
+    function ImportDialog({ initialSourceId, openSession, openWorkspace, close }) {
       const heading = useId();
       const [sources, setSources] = useState([]);
       const sourcesRef = useRef(sources);
@@ -209,7 +210,10 @@ window.__ModuleLoader__.load({
           setSources(initial);
           sourcesRef.current = initial;
           if (!initial.length) return;
-          const firstSource = initial[0].id;
+          const matched = initialSourceId
+            ? initial.find((item) => item.id === initialSourceId)
+            : null;
+          const firstSource = matched ? matched.id : initial[0].id;
           setSource(firstSource);
           const loaded = await ensureProjects(firstSource, signal);
           const first = loaded.find((project) => !project.invalid) ?? loaded[0];
@@ -218,7 +222,7 @@ window.__ModuleLoader__.load({
           if (!first.invalid) await fetchPage(firstSource, first.id, null, signal);
         });
         return () => work.current?.abort();
-      }, []);
+      }, [initialSourceId]);
 
       async function readPage(id, cursor, signal, sourceId = source) {
         const params = { source: sourceId, projectId: id, ...(cursor ? { cursor } : {}) };
@@ -704,11 +708,17 @@ window.__ModuleLoader__.load({
       }, label);
     }
 
-    function ImportOverlay({ useImportOpen, openSession, openWorkspace, closeImport }) {
-      const open = useImportOpen((value) => value);
-      return open ? h(Fragment, null,
+    function ImportOverlay({ useImportState, openSession, openWorkspace, closeImport }) {
+      const state = useImportState((value) => value);
+      return state?.open ? h(Fragment, null,
         h('style', null, css),
-        h(ImportDialog, { openSession, openWorkspace, close: closeImport }),
+        h(ImportDialog, {
+          key: state.requestId || 0,
+          initialSourceId: state.sourceId || null,
+          openSession,
+          openWorkspace,
+          close: closeImport,
+        }),
       ) : null;
     }
 
@@ -716,23 +726,45 @@ window.__ModuleLoader__.load({
       name: 'external-agent-session-import-client',
       inject: ['slots', 'uiWorkspace'],
       apply(ctx) {
-        const importOpen = createSnapshotStore(false);
+        let requestSeq = 0;
+        const importState = createSnapshotStore({ open: false, sourceId: null, requestId: 0 });
+        const openImport = (sourceId = null) => {
+          requestSeq += 1;
+          importState.set({
+            open: true,
+            sourceId: typeof sourceId === 'string' && sourceId.trim() ? sourceId.trim() : null,
+            requestId: requestSeq,
+          });
+        };
+        const closeImport = () => {
+          importState.set({ open: false, sourceId: null, requestId: requestSeq });
+        };
+        if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+          ctx.effect(() => {
+            const onOpen = (event) => {
+              const detail = event && typeof event === 'object' ? event.detail : null;
+              openImport(typeof detail?.sourceId === 'string' ? detail.sourceId : null);
+            };
+            window.addEventListener(OPEN_IMPORT_EVENT, onOpen);
+            return () => window.removeEventListener(OPEN_IMPORT_EVENT, onOpen);
+          }, 'external-agent-session-import: open event listener');
+        }
         ctx.slots.inject('sidebar.panellist.actions', () => ctx.slots.register({
           name: 'sidebar.panellist.actions',
           id: 'external-agent-session-import',
-          inject: () => ({ openImport: () => importOpen.set(true) }),
+          inject: () => ({ openImport: () => openImport(null) }),
         }, ImportMenuItem));
         ctx.slots.inject('shell.overlay', () => ctx.slots.register({
           name: 'shell.overlay',
           id: 'external-agent-session-import',
           inject: () => ({
-            hooks: { importOpen },
+            hooks: { importState },
             openSession: (sessionId) => ctx.uiWorkspace.openSession(sessionId),
             async openWorkspace(workspaceId) {
               await ctx.uiWorkspace.openWorkspace(workspaceId);
-              importOpen.set(false);
+              closeImport();
             },
-            closeImport: () => importOpen.set(false),
+            closeImport,
           }),
         }, ImportOverlay));
       },

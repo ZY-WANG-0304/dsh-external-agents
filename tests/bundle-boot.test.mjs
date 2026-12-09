@@ -300,8 +300,6 @@ test('DSH app-boot loads dsh-external-agents over @deepseek-ai/dsh-base without 
   }
 });
 
-test('DSH web-app bridges PTC tools and imports provider history through the bundle', async () => {
-
 test('ExternalAgentsService persists provider config overrides and hot-toggles LLM routes', async () => {
   const tempRoot = mkdtempSync(join(tmpdir(), 'dsh-ext-config-test-'));
   const configPath = join(tempRoot, 'external-agents.json');
@@ -392,7 +390,7 @@ test('ExternalAgentsService persists provider config overrides and hot-toggles L
   }
 });
 
-test('DSH web-app ptc preset bridges host tools directly through Cordis Service Proxy & initiator scope', async () => {
+test('DSH web-app bridges PTC tools and imports provider history through the bundle', async () => {
   const tempRoot = mkdtempSync(join(tmpdir(), 'dsh-web-ptc-boot-'));
   const home = join(tempRoot, 'dsh-home');
   const workspaceDir = join(tempRoot, 'workspace');
