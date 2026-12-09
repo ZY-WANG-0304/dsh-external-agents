@@ -48,6 +48,7 @@
   "dependencies": {
     "dsh-external-agent-providers": "^0.1.2",
     "dsh-external-host-bridge": "^0.1.1",
+    "dsh-external-session-import": "^0.1.0",
     "dsh-hybrid-agent-loop": "^0.1.2"
   },
   "peerDependencies": {

@@ -437,7 +437,36 @@ export class ExternalAgentsService extends Service {
     this.driversByProvider = new Map();
     /** @type {Set<any>} */
     this.contributors = new Set();
+    this.sessionImporters = new Map();
     this.refreshCooldownMs = DEFAULT_REFRESH_COOLDOWN_MS;
+  }
+
+  /** Register a history adapter with the lifetime of the calling Cordis plugin. */
+  registerSessionImporter(importer) {
+    const { contractVersion, providerId, sourceId, displayName, listProjects, listSessions, readSession } = importer ?? {};
+    if (contractVersion !== 1 || ![providerId, sourceId, displayName].every(
+      (value) => typeof value === 'string' && value.trim().length > 0,
+    ) || ![listProjects, listSessions, readSession].every((method) => typeof method === 'function')) {
+      throw new TypeError('Invalid external session importer contract');
+    }
+    const id = JSON.stringify([providerId, sourceId]);
+    if (this.sessionImporters.has(id)) throw new Error(`External session source already registered: ${id}`);
+    return this.ctx.effect(() => {
+      const lifetime = new AbortController();
+      this.sessionImporters.set(id, { id, providerId, sourceId, displayName, importer, signal: lifetime.signal });
+      return () => {
+        this.sessionImporters.delete(id);
+        lifetime.abort();
+      };
+    }, `externalAgents.registerSessionImporter(${id})`);
+  }
+
+  listSessionImporters() {
+    return Array.from(this.sessionImporters.values(), ({ id, displayName }) => ({ id, displayName }));
+  }
+
+  getSessionImporter(id) {
+    return this.sessionImporters.get(id);
   }
 
   async [Service.init]() {

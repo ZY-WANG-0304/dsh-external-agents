@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Link the 4 `dsh-external-agents` workspace packages (and optionally a standalone
+ * Link the `dsh-external-agents` workspace packages (and optionally a standalone
  * `dsh-turn-rollback` package when `--rollback-dir` is given) into a target DSH profile directory
  * (e.g. `~/.dsh/profiles/test-external-agents`) without touching any other profile.
  *
@@ -19,6 +19,7 @@ function resolvePackages(rollbackDir = '') {
     ['dsh-external-agent-providers', join(repoRoot, 'packages', 'dsh-external-agent-providers')],
     ['dsh-hybrid-agent-loop', join(repoRoot, 'packages', 'dsh-hybrid-agent-loop')],
     ['dsh-external-host-bridge', join(repoRoot, 'packages', 'dsh-external-host-bridge')],
+    ['dsh-external-session-import', join(repoRoot, 'packages', 'dsh-external-session-import')],
     ['dsh-external-agents', join(repoRoot, 'packages', 'dsh-external-agents')],
   ];
   if (rollbackDir && existsSync(join(rollbackDir, 'package.json'))) {

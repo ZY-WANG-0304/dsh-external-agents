@@ -156,6 +156,7 @@ test('DSH app-boot loads dsh-external-agents over @deepseek-ai/dsh-base without 
         ['dsh-external-agent-providers/claude', 'External Agent Claude Code', '外部智能体 Claude Code'],
         ['dsh-external-agent-providers/antigravity', 'External Agent Antigravity', '外部智能体 Antigravity'],
         ['dsh-external-host-bridge', 'External Host Bridge', 'DSH 宿主能力桥接'],
+        ['dsh-external-session-import', 'Import External Sessions', '外部会话导入'],
       ]) {
         const meta = readPluginMeta(specifier, parentURL);
         assert.ok(meta && !meta.error, `readPluginMeta(${specifier}) should succeed: ${meta?.error}`);
@@ -299,7 +300,7 @@ test('DSH app-boot loads dsh-external-agents over @deepseek-ai/dsh-base without 
   }
 });
 
-test('DSH web-app ptc preset bridges host tools directly through Cordis Service Proxy & initiator scope', async () => {
+test('DSH web-app bridges PTC tools and imports provider history through the bundle', async () => {
   const tempRoot = mkdtempSync(join(tmpdir(), 'dsh-web-ptc-boot-'));
   const home = join(tempRoot, 'dsh-home');
   const workspaceDir = join(tempRoot, 'workspace');
@@ -366,20 +367,31 @@ test('DSH web-app ptc preset bridges host tools directly through Cordis Service 
 
     try {
       let captured = null;
+      let emittedTurn = 0;
       const disposeMockDriver = ctx.externalAgents.registerDriver(
         {
           contractVersion: 1,
           id: 'mock-web-ptc-claude',
           provider: { id: 'local-mock-web-ptc-claude', displayName: 'Mock Web PTC Claude' },
-          capabilities: { mcpServers: true, systemPromptAppend: true, permissions: ['readOnly', 'default', 'full'] },
+          capabilities: {
+            resume: true,
+            mcpServers: true,
+            systemPromptAppend: true,
+            permissions: ['readOnly', 'default', 'full'],
+          },
           initialModels: [{ id: 'default', name: 'Mock Default' }],
           startTurn(input, sink) {
             const done = (async () => {
+              emittedTurn += 1;
+              const boundId = input.externalSessionId || `mock-ext-thread-${emittedTurn}`;
+              sink.emit({ type: 'session_bound', sessionId: boundId });
               const hostMcp = input.mcpServers?.dsh_host;
               assert.ok(hostMcp, 'dsh_host MCP server should be attached in real ptc preset');
               const sched = await queryMcpHost(hostMcp, { name: 'schedule_list', args: {} });
               const goal = await queryMcpHost(hostMcp, { name: 'get_goal', args: {} });
               captured = {
+                prompt: input.prompt,
+                externalSessionId: input.externalSessionId,
                 tools: sched.tools,
                 scheduleResult: sched.callResult,
                 goalResult: goal.callResult,
@@ -438,6 +450,235 @@ test('DSH web-app ptc preset bridges host tools directly through Cordis Service 
       assert.match(captured.scheduleResult?.content?.[0]?.text || '', /"items":\[\]/);
       assert.equal(captured.goalResult?.isError ?? false, false);
       assert.match(captured.goalResult?.content?.[0]?.text || '', /"goal":null/);
+
+      const localUrl = `http://127.0.0.1:${ctx.webServer.port}/`;
+      const authorized = await fetch(ctx.connection.authenticatedUrl(localUrl), { redirect: 'manual' });
+      const cookie = authorized.headers.getSetCookie().map((line) => line.split(';', 1)[0]).join('; ');
+      async function importApi(path, query, body) {
+        const url = new URL(`/api/dsh-external-agents/session-import/${path}`, localUrl);
+        if (query) url.search = new URLSearchParams(query);
+        const response = await fetch(url, {
+          headers: { cookie, ...(body ? { 'content-type': 'application/json' } : {}) },
+          ...(body ? { method: 'POST', body: JSON.stringify(body) } : {}),
+        });
+        return { status: response.status, data: await response.json() };
+      }
+
+      const emptyDir = join(workspaceDir, 'empty-project');
+      mkdirSync(emptyDir);
+      const summary = { id: 'source-thread', cwd: workspaceDir, title: 'Imported planning session' };
+      const emptySession = { ...summary, id: 'empty-session', title: 'Empty session' };
+      const answer = 'The release format is CSV.';
+      const reads = [];
+      const disposeImporter = ctx.externalAgents.registerSessionImporter({
+        contractVersion: 1,
+        providerId: 'local-fixture',
+        sourceId: 'fixture-installation',
+        displayName: 'Fixture source',
+        async listProjects() {
+          return [{ id: 'planning', title: 'Planning', path: workspaceDir }, { id: 'empty', title: 'Empty', path: emptyDir }];
+        },
+        async listSessions({ projectId }) {
+          return { sessions: projectId === 'planning' ? [summary, emptySession] : [] };
+        },
+        async readSession({ sessionId }) {
+          reads.push(sessionId);
+          if (sessionId === emptySession.id) return { ...emptySession, messages: [] };
+          return {
+            ...summary,
+            messages: [
+              { role: 'user', text: 'Which export format did we choose?' },
+              { role: 'assistant', text: answer },
+            ],
+          };
+        },
+      });
+      const { data: { sources } } = await importApi('sources');
+      const source = sources.find((entry) => entry.displayName === 'Fixture source').id;
+      const projects = await importApi('projects', { source });
+      assert.deepEqual(projects.data.projects.map((project) => project.title), ['Planning', 'Empty']);
+      assert.equal((await importApi('sessions', { source })).status, 400);
+      const empty = await importApi('sessions', { source, projectId: 'empty' });
+      assert.deepEqual(empty.data.sessions, []);
+      const listed = await importApi('sessions', { source, projectId: 'planning' });
+      assert.equal(listed.data.sessions[0].title, summary.title);
+      assert.deepEqual(reads, []);
+      const failed = await importApi('import', null, { source, sessionId: emptySession.id });
+      assert.equal(failed.status, 400);
+      assert.equal(failed.data.code, 'empty-session');
+      const body = { source, sessionId: summary.id };
+      const copies = await Promise.all([importApi('import', null, body), importApi('import', null, body)]);
+      assert.deepEqual(copies.map((result) => result.status), [200, 200]);
+      assert.deepEqual(copies.map((result) => result.data.existing).sort(), [false, true]);
+      const importedId = copies[0].data.sessionId;
+      assert.equal(copies[1].data.sessionId, importedId);
+      assert.equal((await importApi('import', null, body)).data.existing, true);
+      const listedAfterImport = await importApi('sessions', { source, projectId: 'planning' });
+      assert.deepEqual(listedAfterImport.data.sessions.map((item) => item.id), [emptySession.id]);
+
+      const repository = ctx.get('workspaceRegistry');
+      const named = await repository.create(workspaceDir, 'My Harness title');
+      const project = await importApi('import/project', null, { source, projectId: 'planning' });
+      assert.equal(project.status, 200);
+      assert.equal(project.data.workspaceId, named.id);
+      assert.equal(project.data.existing, true);
+      assert.equal(named.title, 'My Harness title');
+      assert.equal(named.sessionIds.includes(importedId), false);
+      const attached = await importApi('import', null, { ...body, workspaceId: named.id });
+      assert.deepEqual(attached.data, { sessionId: importedId, existing: true, attached: true });
+      assert.deepEqual((await importApi('import', null, { ...body, workspaceId: named.id })).data,
+        { sessionId: importedId, existing: true, attached: false });
+      assert.equal(named.sessionIds.includes(importedId), true);
+      const emptyWorkspace = await importApi('import/project', null, { source, projectId: 'empty' });
+      assert.equal(emptyWorkspace.status, 200);
+      assert.deepEqual(repository.get(emptyWorkspace.data.workspaceId).sessionIds, []);
+      assert.equal((await importApi('import/project', null, { source, projectId: 'empty' })).data.workspaceId,
+        emptyWorkspace.data.workspaceId);
+      const mismatch = await importApi('import', null, { ...body, workspaceId: emptyWorkspace.data.workspaceId });
+      assert.notEqual(mismatch.status, 200);
+      assert.deepEqual(repository.get(emptyWorkspace.data.workspaceId).sessionIds, []);
+
+      assert.deepEqual(reads, [emptySession.id, summary.id]);
+      const stored = await ctx.sessionPersistence.open(importedId, 'read');
+      try {
+        const { events } = await stored.read(0);
+        assert.equal(events.find((event) => event.type === 'assistant/message').data.message.content[0].text, answer);
+      } finally {
+        await stored.close();
+      }
+      await disposeImporter();
+      const remainingNames = (await importApi('sources')).data.sources.map((entry) => entry.displayName);
+      assert.equal(remainingNames.includes('Fixture source'), false);
+      assert.equal(remainingNames.includes('Codex'), true);
+      assert.equal(remainingNames.includes('Claude Code'), true);
+      assert.equal(remainingNames.includes('Antigravity'), true);
+
+      await sessionController.selectModel({ sessionId: importedId, provider: 'local-mock-web-ptc-claude', model: 'default' });
+      const imported = ctx.agents.get(importedId);
+      imported.followup(createUserMessage({ content: [{ type: 'text', text: 'Summarize it.' }], source: { kind: 'user' } }));
+      await imported.whenIdle();
+      assert.equal(imported.session.snapshotEvents().findLast((event) => event.type === 'turn/end').data.reason.kind, 'completed');
+      assert.ok(captured.prompt.includes(answer));
+
+      // Sessions created or continued in DSH via an external driver must be filtered out
+      // and reused on direct import, even when the importer encodes `id` differently from `externalSessionId`.
+      const disposeBoundImporter = ctx.externalAgents.registerSessionImporter({
+        contractVersion: 1,
+        providerId: 'local-mock-web-ptc-claude',
+        sourceId: 'mock-installation',
+        displayName: 'Mock Web PTC Claude',
+        async listProjects() {
+          return [{ id: 'proj', title: 'Workspace', path: workspaceDir }];
+        },
+        async listSessions() {
+          return {
+            sessions: [
+              {
+                id: JSON.stringify([workspaceDir, 'mock-ext-thread-1']),
+                externalSessionId: 'mock-ext-thread-1',
+                cwd: workspaceDir,
+                title: 'Created in DSH',
+              },
+              {
+                id: JSON.stringify([workspaceDir, 'mock-ext-thread-2']),
+                externalSessionId: 'mock-ext-thread-2',
+                cwd: workspaceDir,
+                title: 'Continued in DSH',
+              },
+              {
+                id: JSON.stringify([workspaceDir, 'external-only-thread']),
+                externalSessionId: 'external-only-thread',
+                cwd: workspaceDir,
+                title: 'External only',
+              },
+            ],
+          };
+        },
+        async readSession({ sessionId }) {
+          const [, extId] = JSON.parse(sessionId);
+          return {
+            id: sessionId,
+            externalSessionId: extId,
+            cwd: workspaceDir,
+            title: 'Bound session',
+            messages: [
+              { role: 'user', text: 'hello' },
+              {
+                role: 'assistant',
+                blocks: [
+                  { type: 'reasoning', text: 'Thinking through the request' },
+                  { type: 'tool_call', callId: 'ext_tc_1', name: 'Read', arguments: { path: 'README.md' } },
+                  { type: 'text', text: 'world' },
+                ],
+              },
+              {
+                role: 'user',
+                blocks: [{ type: 'tool_result', callId: 'ext_tc_1', text: 'README contents' }],
+              },
+            ],
+          };
+        },
+      });
+      const boundSource = (await importApi('sources')).data.sources
+        .find((entry) => entry.displayName === 'Mock Web PTC Claude').id;
+      const filteredBound = await importApi('sessions', { source: boundSource, projectId: 'proj' });
+      assert.deepEqual(
+        filteredBound.data.sessions.map((item) => item.externalSessionId),
+        ['external-only-thread'],
+      );
+      const reusedOriginal = await importApi('import', null, {
+        source: boundSource,
+        sessionId: JSON.stringify([workspaceDir, 'mock-ext-thread-1']),
+      });
+      assert.equal(reusedOriginal.status, 200);
+      assert.deepEqual(reusedOriginal.data, { sessionId: created.sessionId, existing: true });
+      const reusedContinued = await importApi('import', null, {
+        source: boundSource,
+        sessionId: JSON.stringify([workspaceDir, 'mock-ext-thread-2']),
+      });
+      assert.equal(reusedContinued.status, 200);
+      assert.deepEqual(reusedContinued.data, { sessionId: importedId, existing: true });
+
+      // Import `external-only-thread` with reasoning + tool_call/tool_result and verify direct resume.
+      const importedBoundRes = await importApi('import', null, {
+        source: boundSource,
+        sessionId: JSON.stringify([workspaceDir, 'external-only-thread']),
+      });
+      assert.equal(importedBoundRes.status, 200);
+      assert.equal(importedBoundRes.data.existing, false);
+      const importedBoundId = importedBoundRes.data.sessionId;
+      const storedBound = await ctx.sessionPersistence.open(importedBoundId, 'read');
+      try {
+        const { events } = await storedBound.read(0);
+        const assistantEvents = events.filter((e) => e.type === 'assistant/message');
+        const allBlocks = assistantEvents.flatMap((e) => e.data?.message?.content || []);
+        assert.ok(allBlocks.some((b) => b.type === 'reasoning' && b.text === 'Thinking through the request'));
+        assert.ok(allBlocks.some((b) => b.type === 'tool-call' && b.name === 'Read'));
+        assert.ok(allBlocks.some((b) => b.type === 'text' && b.text === 'world'));
+        assert.ok(events.some((e) => e.type === 'tool/call' && e.data?.name === 'Read'));
+        assert.ok(
+          events.some(
+            (e) =>
+              e.type === 'tool/result' &&
+              e.data?.message?.content?.[0]?.text === 'README contents',
+          ),
+        );
+      } finally {
+        await storedBound.close();
+      }
+
+      const importedBoundAgent = ctx.agents.get(importedBoundId);
+      assert.deepEqual(importedBoundAgent.model.current(), {
+        provider: 'local-mock-web-ptc-claude',
+        model: 'default',
+      });
+      importedBoundAgent.followup(
+        createUserMessage({ content: [{ type: 'text', text: 'Continue directly.' }], source: { kind: 'user' } }),
+      );
+      await importedBoundAgent.whenIdle();
+      assert.equal(captured.externalSessionId, 'external-only-thread');
+      assert.equal(captured.prompt.includes('Conversation history from'), false);
+      await disposeBoundImporter();
 
       disposeMockDriver();
     } finally {

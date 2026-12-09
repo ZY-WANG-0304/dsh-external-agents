@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -14,6 +14,9 @@ import {
 import { createAntigravityDriver } from '../packages/dsh-external-agent-providers/src/drivers/antigravity.mjs';
 import { createClaudeDriver } from '../packages/dsh-external-agent-providers/src/drivers/claude.mjs';
 import { createCodexDriver } from '../packages/dsh-external-agent-providers/src/drivers/codex.mjs';
+import { createAntigravitySessionImporter } from '../packages/dsh-external-agent-providers/src/importers/antigravity.mjs';
+import { createClaudeSessionImporter } from '../packages/dsh-external-agent-providers/src/importers/claude.mjs';
+import { createCodexSessionImporter } from '../packages/dsh-external-agent-providers/src/importers/codex.mjs';
 import { spawnJsonLineProcess } from '../packages/dsh-external-agent-providers/src/runtime-kit.mjs';
 import { openLocalMcpBridge } from '../packages/dsh-external-host-bridge/src/bridge.mjs';
 import {
@@ -1321,5 +1324,193 @@ test('conversation.input.model.options slot triggers refresh on mount and shows/
   } finally {
     if (prevWindow === undefined) delete globalThis.window;
     else globalThis.window = prevWindow;
+  }
+});
+
+test('Codex, Claude Code, and Antigravity session importers list projects, sessions, and read messages', async () => {
+  const tempRoot = mkdtempSync(join(tmpdir(), 'dsh-importers-unit-'));
+  const projA = join(tempRoot, 'proj-a');
+  const projB = join(tempRoot, 'proj-b');
+  mkdirSync(projA, { recursive: true });
+  mkdirSync(projB, { recursive: true });
+
+  try {
+    // 1. Codex importer over mock app-server binary
+    const codexBin = join(tempRoot, 'mock-codex');
+    writeFileSync(
+      codexBin,
+      `#!/usr/bin/env node
+import { createInterface } from 'node:readline';
+const rl = createInterface({ input: process.stdin });
+const threads = [
+  { id: 'codex-t1', cwd: ${JSON.stringify(projA)}, name: 'Fix build', preview: 'preview', updatedAt: 1796800000, model: 'gpt-6.2-astra' },
+  { id: 'codex-t2', cwd: ${JSON.stringify(projB)}, name: '', preview: 'Refactor API', updatedAt: 1796800100 },
+];
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    process.stdout.write(JSON.stringify({ id: msg.id, result: { ok: true } }) + '\\n');
+  } else if (msg.method === 'thread/list') {
+    const cwd = msg.params?.cwd;
+    const data = cwd ? threads.filter((t) => t.cwd === cwd) : threads;
+    process.stdout.write(JSON.stringify({ id: msg.id, result: { data, nextCursor: null } }) + '\\n');
+  } else if (msg.method === 'thread/read') {
+    const t = threads.find((x) => x.id === msg.params?.threadId);
+    process.stdout.write(JSON.stringify({
+      id: msg.id,
+      result: {
+        thread: {
+          ...t,
+          turns: [{
+            items: [
+              { type: 'userMessage', content: [{ type: 'text', text: 'Please fix the build' }] },
+              { type: 'reasoning', summary: [{ text: 'Need to run tests first.' }] },
+              { type: 'commandExecution', id: 'cmd-1', command: 'npm test', aggregatedOutput: 'all green', exitCode: 0 },
+              { type: 'agentMessage', text: 'Build fixed.' },
+            ],
+          }],
+        },
+      },
+    }) + '\\n');
+  }
+});
+`,
+      { mode: 0o755 },
+    );
+    const codexDriver = createCodexDriver({ binaryPath: codexBin });
+    const codexImporter = createCodexSessionImporter(codexDriver, { sourceDir: join(tempRoot, '.codex') });
+    const signal = new AbortController().signal;
+    const codexProjects = await codexImporter.listProjects({ signal });
+    assert.deepEqual(codexProjects.map((p) => p.path), [projA, projB]);
+    const codexSessions = await codexImporter.listSessions({ projectId: projA, signal });
+    assert.equal(codexSessions.sessions.length, 1);
+    assert.equal(codexSessions.sessions[0].id, 'codex-t1');
+    assert.equal(codexSessions.sessions[0].externalSessionId, 'codex-t1');
+    const codexRead = await codexImporter.readSession({ sessionId: 'codex-t1', signal });
+    assert.equal(codexRead.model, 'gpt-6.2-astra');
+    assert.deepEqual(codexRead.messages, [
+      { role: 'user', text: 'Please fix the build' },
+      {
+        role: 'assistant',
+        blocks: [
+          { type: 'reasoning', text: 'Need to run tests first.' },
+          {
+            type: 'tool_call',
+            callId: 'cmd-1',
+            name: 'bash',
+            arguments: { command: 'npm test' },
+            output: 'all green\nexit_code: 0',
+          },
+          { type: 'text', text: 'Build fixed.' },
+        ],
+      },
+    ]);
+
+    // 2. Claude Code importer over local JSONL files
+    const claudeProjectsDir = join(tempRoot, '.claude', 'projects');
+    const encodedProjA = join(claudeProjectsDir, '-tmp-proj-a');
+    mkdirSync(encodedProjA, { recursive: true });
+    writeFileSync(
+      join(encodedProjA, 'claude-s1.jsonl'),
+      [
+        JSON.stringify({ type: 'user', sessionId: 'claude-s1', cwd: projA, timestamp: '2026-12-09T10:00:00Z', message: { role: 'user', content: '<command-name>/model</command-name>' } }),
+        JSON.stringify({ type: 'user', sessionId: 'claude-s1', cwd: projA, timestamp: '2026-12-09T10:01:00Z', message: { role: 'user', content: 'Review auth flow' } }),
+        JSON.stringify({ type: 'assistant', sessionId: 'claude-s1', cwd: projA, timestamp: '2026-12-09T10:01:05Z', message: { id: 'msg_1', role: 'assistant', model: 'claude-opus', content: [{ type: 'thinking', thinking: 'hmm' }, { type: 'tool_use', id: 'tu_1', name: 'Read', input: { file_path: 'auth.ts' } }, { type: 'text', text: 'Checking auth.' }] } }),
+        JSON.stringify({ type: 'assistant', sessionId: 'claude-s1', cwd: projA, timestamp: '2026-12-09T10:01:06Z', message: { id: 'msg_1', role: 'assistant', model: 'claude-opus', content: [{ type: 'text', text: 'Checking auth. Looks good.' }] } }),
+        JSON.stringify({ type: 'user', sessionId: 'claude-s1', cwd: projA, timestamp: '2026-12-09T10:01:07Z', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu_1', content: 'export const ok = true;' }] } }),
+        JSON.stringify({ type: 'user', sessionId: 'claude-s1', cwd: projA, isSidechain: true, timestamp: '2026-12-09T10:02:00Z', message: { role: 'user', content: 'sidechain ignored' } }),
+        JSON.stringify({ type: 'custom-title', sessionId: 'claude-s1', customTitle: 'Auth review' }),
+      ].join('\n') + '\n',
+    );
+    const claudeDriver = createClaudeDriver({ binaryPath: '/nonexistent' });
+    const claudeImporter = createClaudeSessionImporter(claudeDriver, { configDir: join(tempRoot, '.claude') });
+    const claudeProjects = await claudeImporter.listProjects({ signal });
+    assert.deepEqual(claudeProjects.map((p) => p.path), [projA]);
+    const claudeSessions = await claudeImporter.listSessions({ projectId: projA, signal });
+    assert.equal(claudeSessions.sessions.length, 1);
+    assert.equal(claudeSessions.sessions[0].title, 'Auth review');
+    assert.equal(claudeSessions.sessions[0].externalSessionId, 'claude-s1');
+    const claudeRead = await claudeImporter.readSession({ sessionId: 'claude-s1', signal });
+    assert.equal(claudeRead.model, 'claude-opus');
+    assert.deepEqual(claudeRead.messages, [
+      { role: 'user', blocks: [{ type: 'text', text: 'Review auth flow' }] },
+      {
+        role: 'assistant',
+        blocks: [
+          { type: 'reasoning', text: 'hmm' },
+          { type: 'tool_call', callId: 'tu_1', name: 'Read', arguments: { file_path: 'auth.ts' } },
+          { type: 'text', text: 'Checking auth. Looks good.' },
+        ],
+      },
+      {
+        role: 'user',
+        blocks: [{ type: 'tool_result', callId: 'tu_1', text: 'export const ok = true;' }],
+      },
+    ]);
+
+    // 3. Antigravity importer over mock ACP binary
+    const agyBin = join(tempRoot, 'mock-agy');
+    writeFileSync(
+      agyBin,
+      `#!/usr/bin/env node
+import { createInterface } from 'node:readline';
+const rl = createInterface({ input: process.stdin });
+const sessions = [
+  { sessionId: 'agy-s1', cwd: ${JSON.stringify(projA)}, title: 'Agy session', updatedAt: '2026-12-09T12:00:00Z' },
+  { sessionId: 'agy-s2', cwd: ${JSON.stringify(projB)}, title: 'Other project', updatedAt: '2026-12-09T11:00:00Z' },
+      { sessionId: 'agy-s3', cwd: '/Users/demo/%E6%B5%8B%E8%AF%95', title: 'Encoded CWD', updatedAt: '2026-12-09T10:00:00Z' },
+];
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    process.stdout.write(JSON.stringify({ id: msg.id, result: { protocolVersion: 1 } }) + '\\n');
+  } else if (msg.method === 'session/list') {
+    process.stdout.write(JSON.stringify({ id: msg.id, result: { sessions } }) + '\\n');
+  } else if (msg.method === 'session/load') {
+    for (const update of [
+      { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'Hello ' } },
+      { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'Agy' } },
+      { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'internal thought' } },
+      { sessionUpdate: 'tool_call', toolCallId: 'agy-tc-1', name: 'write_file', args: { Path: 'a.txt' }, status: 'completed', rawOutput: 'written' },
+      { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Hi from Antigravity.' } },
+    ]) {
+      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: msg.params.sessionId, update } }) + '\\n');
+    }
+    process.stdout.write(JSON.stringify({ id: msg.id, result: { sessionId: msg.params.sessionId, models: { currentModelId: 'gemini-4-carbon' } } }) + '\\n');
+  }
+});
+`,
+      { mode: 0o755 },
+    );
+    const agyDriver = createAntigravityDriver({ binaryPath: agyBin });
+    const agyImporter = createAntigravitySessionImporter(agyDriver, { sourceDir: join(tempRoot, '.agy') });
+    const agyProjects = await agyImporter.listProjects({ signal });
+    assert.deepEqual(agyProjects.map((p) => p.path), [projA, projB, '/Users/demo/测试']);
+    assert.equal(agyProjects[2].title, '测试');
+    const agySessions = await agyImporter.listSessions({ projectId: projA, signal });
+    assert.equal(agySessions.sessions.length, 1);
+    assert.equal(agySessions.sessions[0].id, 'agy-s1');
+    assert.equal(agySessions.sessions[0].externalSessionId, 'agy-s1');
+    const encodedSessions = await agyImporter.listSessions({ projectId: '/Users/demo/测试', signal });
+    assert.equal(encodedSessions.sessions.length, 1);
+    assert.equal(encodedSessions.sessions[0].id, 'agy-s3');
+    assert.equal(encodedSessions.sessions[0].cwd, '/Users/demo/测试');
+    const agyRead = await agyImporter.readSession({ sessionId: 'agy-s1', signal });
+    assert.equal(agyRead.model, 'gemini-4-carbon');
+    assert.deepEqual(agyRead.messages, [
+      { role: 'user', blocks: [{ type: 'text', text: 'Hello Agy' }] },
+      {
+        role: 'assistant',
+        blocks: [
+          { type: 'reasoning', text: 'internal thought' },
+          { type: 'tool_call', callId: 'agy-tc-1', name: 'write_file', arguments: { Path: 'a.txt' }, output: 'written' },
+          { type: 'text', text: 'Hi from Antigravity.' },
+        ],
+      },
+    ]);
+  } finally {
+    rmSync(tempRoot, { recursive: true, force: true });
   }
 });

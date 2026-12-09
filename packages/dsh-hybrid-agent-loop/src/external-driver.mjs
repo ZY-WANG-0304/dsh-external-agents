@@ -479,15 +479,20 @@ export async function executeExternalCliTurn(params) {
   const modelArg = selection.model === 'default' ? undefined : selection.model;
   const reasoningArg = selection.reasoningEffort || '';
   const supportsResume = capabilities.resume;
-  const canResumeBinding =
-    supportsResume &&
-    Boolean(existingBinding?.externalSessionId) &&
-    !existingBinding.inheritedFromFork &&
-    existingBinding.engine === engine &&
+  const matchesImportedBinding =
+    Boolean(existingBinding?.imported) &&
+    existingBinding.engine === engine;
+  const matchesRuntimeBinding =
+    existingBinding?.engine === engine &&
     existingBinding.model === (modelArg || '') &&
     existingBinding.reasoning === reasoningArg &&
     existingBinding.permission === permission &&
     Boolean(existingBinding.planMode) === planMode;
+  const canResumeBinding =
+    supportsResume &&
+    Boolean(existingBinding?.externalSessionId) &&
+    !existingBinding.inheritedFromFork &&
+    (matchesRuntimeBinding || matchesImportedBinding);
 
   const resumeWatermarkSeq = canResumeBinding
     ? resolveBindingWatermarkSeq(session, existingBinding)
@@ -548,8 +553,12 @@ export async function executeExternalCliTurn(params) {
   let toolRecovery = null;
   let stopRecovery = null;
   let boundSessionId = canResumeBinding ? existingBinding.externalSessionId : undefined;
+  let bindingPersistedThisTurn = false;
+  let sessionBoundReceived = false;
+  let hasAssistantOutput = false;
   const persistCliBinding = (externalSessionId) => {
     if (!externalSessionId) return;
+    bindingPersistedThisTurn = true;
     try {
       appendPluginRecord(session, CLI_BINDING_RECORD_TYPE, {
         engine,
@@ -828,19 +837,24 @@ export async function executeExternalCliTurn(params) {
                   ? event.externalSessionId
                   : '';
             if (!externalSessionId) return;
+            sessionBoundReceived = true;
             const changed = externalSessionId !== boundSessionId;
             boundSessionId = externalSessionId;
-            if (changed) persistCliBinding(externalSessionId);
+            if (changed || (matchesImportedBinding && !bindingPersistedThisTurn)) {
+              persistCliBinding(externalSessionId);
+            }
             return;
           }
           case 'reasoning_delta': {
             if (typeof event.text === 'string' && event.text) {
+              hasAssistantOutput = true;
               pushStreamText('reasoning', event.text);
             }
             return;
           }
           case 'text_delta': {
             if (typeof event.text !== 'string' || !event.text) return;
+            hasAssistantOutput = true;
             if (event.itemId) {
               const prev = textAccumulatorByItem.get(event.itemId) || '';
               if (event.replace) {
@@ -997,7 +1011,7 @@ export async function executeExternalCliTurn(params) {
     if (stepOpen) {
       closeStep(true);
     }
-    if (boundSessionId) {
+    if (boundSessionId && (sessionBoundReceived || hasAssistantOutput)) {
       persistCliBinding(boundSessionId);
     }
     throw error;
