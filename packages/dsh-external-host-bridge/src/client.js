@@ -187,6 +187,7 @@ window.__ModuleLoader__.load({
       '[class*="heroOptions"]:has(.dsh-host-bridge-hero-entry){flex:1 1 0;margin-left:0}',
       '[class*="heroOptions"]>:has(.dsh-host-bridge-hero-entry){margin-inline-end:auto}',
       '.dsh-host-bridge-hero-entry{display:flex;min-width:0;margin-inline-end:auto}',
+      '.dsh-host-bridge-hero-entry>*{min-width:0;max-width:100%}',
       '.dsh-host-bridge-hint[aria-expanded="true"]{background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.12));color:var(--dsw-alias-label-primary,inherit)}',
       '.dsh-host-bridge-hint:focus-visible{outline:var(--dsw-focus-ring-width,2px) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary,#3b82f6));outline-offset:1px}',
       '@media (hover:hover){.dsh-host-bridge-hint:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.1));color:var(--dsw-alias-label-secondary,inherit)}}',
