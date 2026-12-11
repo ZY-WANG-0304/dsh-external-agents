@@ -167,7 +167,7 @@ See the full copy-ready guide in [`docs/build-a-driver.md`](./docs/build-a-drive
 
 The bundle includes a toggleable **Import External Sessions** plugin. In the sidebar’s main navigation, open **More → Import external session**, choose an Agent, and select one or more source projects. Each selected project registers or reuses a Harness workspace for its local directory. The first page of sessions is selected when you pick a project that has not been loaded. Adjust the selection in the session pane, or clear the session selection to import only the workspace. Import results let you open workspaces and sessions or retry failures. Importing an existing session again attaches it to the workspace without duplicating it.
 
-Providers can register a history adapter alongside their existing driver. The importer contract is independent of the driver contract and uses the calling Cordis plugin's lifetime.
+Providers can register a history adapter alongside their existing driver. The importer contract is independent of the driver contract and uses the calling Cordis plugin's lifetime. An optional `scan({ signal, emit })` method can publish discoveries directly: await `emit(project, sessionSummary)` for each session, or `emit(project)` for an empty workspace. Existing drivers use their project and session listing methods. The import dialog scans all enabled sources on open, caches summaries in temporary SQLite storage, and reads full conversations only on import.
 
 ```js
 ctx.externalAgents.registerSessionImporter({

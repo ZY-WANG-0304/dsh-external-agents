@@ -1,18 +1,16 @@
 window.__ModuleLoader__.load({
   id: 'dsh-external-session-import',
   factory(require) {
-    const { createElement: h, Fragment, useEffect, useId, useRef, useState } = require('react');
+    const { createElement: h, Fragment, useEffect, useLayoutEffect, useId, useRef, useState } = require('react');
     const { createSnapshotStore } = require('@deepseek-ai/dsh-client-store');
     const {
       Button,
       IconCheckOutlineRegular,
-      IconChevronLeftOutlineRegular,
-      IconChevronRightOutlineRegular,
       IconCloseOutlineRegular,
       IconDownloadOutlineRegular,
+      IconLoadingOutlineRegular,
       MenuItemButton,
       Modal,
-      PathLabel,
       Tag,
     } = require('@deepseek-ai/dsh-client-ui-primitives');
     const API = 'api/dsh-external-agents/session-import';
@@ -80,7 +78,7 @@ window.__ModuleLoader__.load({
       '.dsh-import-project-title{display:flex;align-items:center;gap:6px;min-width:0}',
       '.dsh-import-project-title strong{flex:1 1 0;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px;line-height:20px;font-weight:500;color:var(--dsw-alias-label-primary)}',
       '.dsh-import-chevron{flex:none;color:var(--dsw-alias-label-tertiary)}',
-      '.dsh-import-project-path{display:block;min-width:0;max-width:100%;font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary)}',
+      '.dsh-import-project-path{display:block;min-width:0;max-width:100%;direction:rtl;text-align:left;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary)}',
       '.dsh-import-meta{display:block;font-size:11px;line-height:16px;color:var(--dsw-alias-label-secondary)}',
       '.dsh-import-heading-actions{margin-left:auto;display:inline-flex;align-items:center;gap:6px;flex:none}',
       '.dsh-import-sessions{display:flex;flex-direction:column;gap:2px}',
@@ -106,22 +104,117 @@ window.__ModuleLoader__.load({
       '.dsh-import-footer-actions button{white-space:nowrap}',
       '.dsh-import-error,.dsh-import-session .dsh-import-error{color:var(--dsw-alias-state-error-primary)}',
       '.dsh-import-back{display:none}',
+      '.dsh-import-eye{display:inline-flex;align-items:center;gap:5px}.dsh-import-eye{margin-left:auto;border:0;background:transparent;color:inherit;font:inherit;cursor:pointer;white-space:nowrap}.dsh-import-eye[aria-pressed=true]{color:var(--dsw-alias-brand-primary)}.dsh-import-provider-name{flex:1}.dsh-import-brand{display:inline-flex;width:16px;height:16px;align-items:center;justify-content:center;flex:none}.dsh-import-spinner{display:inline-block;flex:none;width:14px;height:14px;color:var(--dsw-alias-label-secondary);animation:dsh-import-turn .85s linear infinite}@keyframes dsh-import-turn{to{transform:rotate(360deg)}}@media(prefers-reduced-motion:reduce){.dsh-import-spinner{animation:none}}',
+      '.dsh-import-project-list .dsh-import-items,.dsh-import-sessions{gap:0;overflow-anchor:none}.dsh-import-project{box-sizing:border-box;flex:none;min-height:76px;height:76px;overflow:auto}.dsh-import-row{box-sizing:border-box;min-height:64px;height:64px;flex:none;overflow:clip}.dsh-import-project-btn{min-height:100%}',
       '.dsh-import-heading-spacer{margin-left:auto}',
-      '@media(max-width:860px){.dsh-import-columns{grid-template-columns:minmax(0,1fr);grid-template-rows:auto minmax(0,1fr)}.dsh-import-list+.dsh-import-list{border-inline-start:0}.dsh-import-provider-list>.dsh-import-list-heading{display:none}.dsh-import-provider-list .dsh-import-items{flex-direction:row;overflow-x:auto;padding:8px 12px;border-bottom:0.5px solid var(--dsw-alias-border-l3)}.dsh-import-provider-row{flex:none}.dsh-import-columns[data-detail=true] .dsh-import-project-list,.dsh-import-columns[data-detail=false] .dsh-import-session-list{display:none}.dsh-import-back{display:inline-flex;flex:none}}',
       '@media(max-width:520px){.dsh-import-header{padding:14px 12px 12px 16px}.dsh-import-footer{flex-wrap:wrap;padding:12px 16px}.dsh-import-summary{width:100%}.dsh-import-row{flex-wrap:wrap}}',
+      '.dsh-import-columns{grid-template-columns:minmax(152px,25%) minmax(0,1fr);grid-template-rows:minmax(0,1fr);gap:16px;padding:12px 16px}.dsh-import-provider-list,.dsh-import-browser{border:1px solid var(--dsw-alias-border-l3);border-radius:var(--dsw-radius-md,8px);overflow:hidden}.dsh-import-browser{display:grid;grid-template-columns:minmax(0,37%) minmax(0,1fr);min-width:0;min-height:0}.dsh-import-provider-row{flex:none}.dsh-import-project-list .dsh-import-project{min-height:64px;height:64px}.dsh-import-session-list .dsh-import-row,.dsh-import-group{box-sizing:border-box;height:52px;min-height:52px}.dsh-import-compact-groups .dsh-import-group{height:26px;min-height:26px}.dsh-import-group{display:flex;align-items:center;padding:0 10px;gap:7px;flex:none;border-bottom:1px solid var(--dsw-alias-border-l3)}.dsh-import-group-name{font-size:12px;line-height:18px;font-weight:400;color:var(--dsw-alias-label-secondary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.dsh-import-group small{font-size:11px;color:var(--dsw-alias-label-tertiary)}.dsh-import-group button{margin-left:auto}.dsh-import-origin{display:inline-flex;align-items:center;flex:none}.dsh-import-child label{align-items:center}.dsh-import-child:has(.dsh-import-error) .dsh-import-session small:not(.dsh-import-error){display:none}.dsh-import-child .dsh-import-error{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}.dsh-import-session-list .dsh-import-items{gap:0;overflow-anchor:none}.dsh-import-session-title{-webkit-line-clamp:1}.dsh-import-group .dsh-import-error{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.dsh-import-project-btn{justify-content:center}.dsh-import-project{align-items:center}',
+      '@media(max-width:640px){.dsh-import-columns{grid-template-columns:64px minmax(0,1fr);gap:6px;padding:8px 6px}.dsh-import-browser{grid-template-columns:minmax(84px,34%) minmax(0,1fr)}.dsh-import-provider-name,.dsh-import-provider-row .dsh-import-count{display:none}.dsh-import-provider-list .dsh-import-items{padding:4px 2px}.dsh-import-provider-row{padding:4px;gap:4px}.dsh-import-provider .dsh-import-spinner{position:absolute;right:0;bottom:0;width:10px;height:10px}.dsh-import-provider{position:relative;min-width:16px}.dsh-import-provider-list .dsh-import-list-heading label{font-size:0;gap:0}.dsh-import-heading-spacer,.dsh-import-project-list .dsh-import-result{display:none}.dsh-import-list-heading{padding:0 6px;gap:3px}.dsh-import-eye{font-size:10px}.dsh-import-provider-list>.dsh-import-list-heading{justify-content:center}.dsh-import-provider-list .dsh-import-result{font-size:10px}.dsh-import-group{padding:0 3px;gap:3px}.dsh-import-group button{font-size:10px}.dsh-import-row,.dsh-import-project{padding:4px}.dsh-import-list-heading label{white-space:nowrap}.dsh-import-project-list .dsh-import-eye{font-size:0}.dsh-import-project-list .dsh-import-eye svg{width:16px}.dsh-import-row-actions{flex:none}.dsh-import-session small{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.dsh-import-session{min-width:0}.dsh-import-row button{white-space:nowrap}.dsh-import-row{flex-wrap:nowrap}}',
     ].join('');
+
+    function spinner() {
+      return h(IconLoadingOutlineRegular, { className: 'dsh-import-spinner', size: 14, role: 'status',
+        'aria-label': document.documentElement.lang.startsWith('zh') ? '扫描中' : 'Scanning' });
+    }
+
+    function Eye({ open }) {
+      return h('svg', { width: 15, height: 15, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 1.6, 'aria-hidden': true },
+        h('path', { d: 'M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z' }),
+        h('circle', { cx: 12, cy: 12, r: 3 }), !open && h('path', { d: 'M3 3l18 18' }));
+    }
+
+    function ProviderIcon({ item }) {
+      const uid = useId();
+      let Glyph;
+      try { Glyph = require('dsh-external-agent-providers').EngineGlyph; } catch {}
+      return h('span', { className: 'dsh-import-brand', 'aria-hidden': true },
+        Glyph ? h(Glyph, { driver: item, engineKey: item.iconKey, uid }) :
+          item.iconUrl ? h('img', { src: item.iconUrl, width: 16, height: 16, alt: '' }) : item.displayName.slice(0, 1));
+    }
+
+    function visibleAnchor(element) {
+      if (!element) return null;
+      const top = element.getBoundingClientRect().top + element.clientTop;
+      for (const row of element.children) {
+        const rect = row.getBoundingClientRect();
+        if (row.dataset.cursor && rect.bottom > top) {
+          return {cursor: JSON.parse(row.dataset.cursor), offset: rect.top - top};
+        }
+      }
+      return null;
+    }
+
+    function useCursorList(pane, versions, showInvalid) {
+      const element = useRef(null);
+      const restore = useRef(null);
+      const pending = useRef(false);
+      const [navigation, navigate] = useState(null);
+      const [page, setPage] = useState({rows:[], before:false, after:false});
+      const [failure, setFailure] = useState('');
+      const handled = useRef(null);
+      useEffect(() => {
+        const controller = new AbortController();
+        const explicit = navigation !== handled.current;
+        const anchor = explicit ? navigation : visibleAnchor(element.current);
+        pending.current = true;
+        const keys = JSON.parse(versions).map(([key]) => key);
+        request('scan/view', {body:{keys,pane,showInvalid,cursor:anchor?.cursor},signal:controller.signal})
+          .then(result => {
+            if (controller.signal.aborted) return;
+            handled.current = navigation;
+            const latest = explicit && navigation?.jump ? navigation : visibleAnchor(element.current);
+            const latestKey = JSON.stringify(latest?.cursor);
+            if (latest && !latest.jump && latestKey !== JSON.stringify(anchor?.cursor) &&
+                !result.rows.some(row => JSON.stringify(row.cursor) === latestKey)) {
+              // Keep the visible window mounted while seeking the user's newer position.
+              navigate(latest);
+              return;
+            }
+            restore.current = latest;
+            setFailure('');
+            setPage(result);
+          }).catch(err => {
+            if (!controller.signal.aborted) { pending.current = false; setFailure(err.message); }
+          });
+        return () => controller.abort();
+      }, [versions,showInvalid,navigation]);
+
+      useLayoutEffect(() => {
+        const anchor = restore.current;
+        const root = element.current;
+        if (root && anchor) {
+          const key = JSON.stringify(anchor.cursor);
+          const row = Array.from(root.children).find(n => n.dataset.cursor === key);
+          if (row) root.scrollTop += row.getBoundingClientRect().top - root.getBoundingClientRect().top - root.clientTop - anchor.offset;
+          else if (anchor.jump) root.scrollTop = 0;
+        }
+        pending.current = false;
+      }, [page]);
+
+      function onScroll() {
+        const root = element.current;
+        if (!root || pending.current) return;
+        if ((page.before && root.scrollTop < 128) ||
+            (page.after && root.scrollHeight - root.scrollTop - root.clientHeight < 160)) {
+          const anchor = visibleAnchor(root);
+          if (anchor) { pending.current = true; navigate(anchor); }
+        }
+      }
+
+      function jump(cursor) {
+        pending.current = true;
+        navigate({cursor,offset:0,jump:true});
+      }
+      return {element,page,onScroll,jump,failure};
+    }
 
     function ImportDialog({ initialSourceId, openSession, openWorkspace, close }) {
       const heading = useId();
       const [sources, setSources] = useState([]);
-      const sourcesRef = useRef(sources);
-      sourcesRef.current = sources;
-      const [source, setSource] = useState('');
-      const [focusedId, setFocusedId] = useState(null);
-      const [showDetails, setShowDetails] = useState(false);
-      const [failedOnly, setFailedOnly] = useState(false);
-      const [locateFailure, setLocateFailure] = useState(0);
-      const sessionList = useRef(null);
+      const [focusedPath, setFocusedPath] = useState('');
+      const [summary, setSummary] = useState({});
+      const commands = useRef(Promise.resolve());
+      const [pendingChoice, setPendingChoice] = useState(0);
       const allSourcesCheckbox = useRef(null);
       const allProjectsCheckbox = useRef(null);
       const [loading, setLoading] = useState('sources');
@@ -150,189 +243,119 @@ window.__ModuleLoader__.load({
         setSources((previous) => previous.map((item) => item.id === sourceId ? update(item) : item));
       }
 
-      function updateProject(sourceId, projectId, update) {
-        updateSource(sourceId, (item) => ({
-          ...item,
-          projects: item.projects.map((project) => project.id === projectId ? update(project) : project),
-        }));
+      const scans = useRef(new Map());
+      const [showInvalid, setShowInvalid] = useState(false);
+
+
+      function stopScan(id) {
+        const scan = scans.current.get(id);
+        if (!scan) return;
+        scans.current.delete(id);
+        clearTimeout(scan.timer);
+        scan.controller?.abort();
+        void request('scan/close', { body: { key: scan.key } }).catch(() => {});
       }
 
-      function normalizeProjects(list) {
-        return list.map((project) => ({
-          ...project, sessions: [], cursor: null, loaded: false,
-          mode: null, selection: new Set(), results: new Map(),
-        }));
-      }
-
-      async function ensureProjects(sourceId, signal) {
-        const existing = sourcesRef.current.find((item) => item.id === sourceId);
-        if (existing?.projectsLoaded) return existing.projects;
-        const data = await request('projects', { params: { source: sourceId }, signal });
-        signal.throwIfAborted();
-        const normalized = normalizeProjects(data.projects);
-        updateSource(sourceId, (item) => ({
-          ...item, projects: normalized, projectsLoaded: true, projectsError: undefined,
-        }));
-        return normalized;
-      }
-
-      function focusSource(sourceId) {
-        work.current?.abort();
-        setLoading('');
-        const existing = sourcesRef.current.find((item) => item.id === sourceId);
-        setSource(sourceId);
-        setShowDetails(false);
-        if (existing?.projectsLoaded) {
-          const first = existing.projects.find((project) => !project.invalid) ?? existing.projects[0];
-          setFocusedId(first?.id ?? null);
-          if (first && !first.invalid && !first.loaded) {
-            void run(first.id, (signal) => fetchPage(sourceId, first.id, null, signal));
-          }
-          return;
-        }
-        setFocusedId(null);
-        void run('projects', async (signal) => {
-          const loaded = await ensureProjects(sourceId, signal);
-          const first = loaded.find((project) => !project.invalid) ?? loaded[0];
-          if (!first) return;
-          setFocusedId(first.id);
-          if (!first.invalid) await fetchPage(sourceId, first.id, null, signal);
+      async function refresh(id, force = false) {
+        const scan = scans.current.get(id);
+        if (!scan) return;
+        if (force) delete scan.revision;
+        clearTimeout(scan.timer);
+        scan.controller?.abort();
+        const controller = new AbortController();
+        scan.controller = controller;
+        const params = { source: id, key: scan.key, status: '1', resume: scan.started ? '1' : '0', revision: scan.revision ?? '' };
+        await request('scan', { params, signal: controller.signal }).then(page => {
+          if (controller.signal.aborted) return;
+          scan.started = true;
+          scan.timer = setTimeout(() => refresh(id), page.done ? 60000 : 200);
+          if (page.unchanged) return;
+          scan.revision = page.revision;
+          updateSource(id, item => ({ ...item, scanning: !page.done, current: page.current,
+            projectsError: page.error, revision: page.revision, bulk: page.bulk,
+            chosenProjects: page.chosenProjects, chosenSessions: page.chosenSessions }));
+        }).catch(err => {
+          if (!controller.signal.aborted) updateSource(id, item => ({
+            ...item, scanning: false, pendingProject: '', projectsError: err.message,
+          }));
         });
+      }
+
+      function startScan(id) {
+        if (scans.current.has(id)) return;
+        const key = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
+        scans.current.set(id, { key });
+        updateSource(id, item => ({ ...item, enabled: true, scanning: true, projectsError: '', revision: null }));
+        scans.current.get(id).ready = refresh(id);
       }
 
       useEffect(() => {
-        void run('sources', async (signal) => {
+        void run('sources', async signal => {
           const data = await request('sources', { signal });
           signal.throwIfAborted();
-          const initial = data.sources.map((item) => ({
-            ...item, projects: [], projectsLoaded: false,
-          }));
+          const initial = data.sources.map(item => ({ ...item, projects: [], enabled: true, scanning: true }));
           setSources(initial);
-          sourcesRef.current = initial;
-          if (!initial.length) return;
-          const matched = initialSourceId
-            ? initial.find((item) => item.id === initialSourceId)
-            : null;
-          const firstSource = matched ? matched.id : initial[0].id;
-          setSource(firstSource);
-          const loaded = await ensureProjects(firstSource, signal);
-          const first = loaded.find((project) => !project.invalid) ?? loaded[0];
-          if (!first) return;
-          setFocusedId(first.id);
-          if (!first.invalid) await fetchPage(firstSource, first.id, null, signal);
+
+          for (const item of initial) startScan(item.id);
         });
-        return () => work.current?.abort();
+        return () => {
+          work.current?.abort();
+          for (const id of scans.current.keys()) stopScan(id);
+        };
       }, [initialSourceId]);
 
-      async function readPage(id, cursor, signal, sourceId = source) {
-        const params = { source: sourceId, projectId: id, ...(cursor ? { cursor } : {}) };
-        const data = await request('sessions', { params, signal });
-        signal.throwIfAborted();
-        return data;
+      // A view cursor contains only ready sources; new discoveries invalidate the same window.
+      const versions = JSON.stringify(sources.filter(item => item.enabled && item.revision != null)
+        .map(item => [scans.current.get(item.id)?.key, item.revision]).filter(([key]) => key));
+      const projectList = useCursorList('projects',versions,showInvalid);
+      const sessionList = useCursorList('sessions',versions,showInvalid);
+      useEffect(() => {
+        const controller = new AbortController();
+        const keys = JSON.parse(versions).map(([key]) => key);
+        request('scan/view', {body:{keys,pane:'summary'},signal:controller.signal})
+          .then(next => { if (!controller.signal.aborted) setSummary(next); })
+          .catch(err => { if (!controller.signal.aborted) setError(err.message); });
+        return () => controller.abort();
+      }, [versions]);
+
+      function jump(path) {
+        setFocusedPath(path);
+        sessionList.jump({path});
       }
 
-      function mergeSessions(previous, sessions) {
-        const merged = new Map(previous.map((session) => [session.id, session]));
-        for (const session of sessions) merged.set(session.id, session);
-        return [...merged.values()];
+      function chooseAcross(change) {
+        for (const item of sources) if (item.enabled) choose(item.id, change);
       }
 
-      async function fetchPage(sourceId, projectId, cursor, signal) {
-        const data = await readPage(projectId, cursor, signal, sourceId);
-        updateProject(sourceId, projectId, (current) => ({
-          ...current, sessions: mergeSessions(current.sessions, data.sessions),
-          cursor: data.cursor, loaded: true,
-        }));
+      function choose(id, change) {
+        const scan = scans.current.get(id);
+        if (!scan) return;
+        setPendingChoice(n => n + 1);
+        commands.current = commands.current.then(async () => {
+          await scan.ready;
+          if (scans.current.get(id) !== scan) return;
+          await request('scan/select', { body: { key: scan.key, ...change } });
+          await refresh(id, true);
+        }).catch(err => setError(err.message)).finally(() => setPendingChoice(n => n - 1));
       }
 
-      function loadPage(sourceId, project, cursor) {
-        return run(project.id, (signal) => fetchPage(sourceId, project.id, cursor, signal));
-      }
-
-      function focusProject(sourceId, project) {
-        if (loading) return;
-        setSource(sourceId);
-        setFocusedId(project.id);
-        setShowDetails(true);
-        if (!project.loaded && !project.invalid) void loadPage(sourceId, project, null);
-      }
-
-      async function selectProjectsForSource(sourceId, targets, signal) {
-        for (const project of targets) {
-          if (project.invalid || project.mode) continue;
-          try {
-            const data = project.loaded ? project : await readPage(project.id, null, signal, sourceId);
-            const selection = new Set(data.sessions.filter(({ id }) => !project.results.get(id)?.sessionId).map(({ id }) => id));
-            updateProject(sourceId, project.id, (current) => ({
-              ...current, sessions: data.sessions, cursor: data.cursor, loaded: true,
-              mode: selection.size ? 'custom' : 'workspace', selection, listError: undefined,
-            }));
-          } catch (error) {
-            signal.throwIfAborted();
-            updateProject(sourceId, project.id, (current) => ({ ...current, listError: describeError(error) }));
+      function toggleSources(ids, checked) {
+        for (const id of ids) {
+          if (checked) startScan(id);
+          else {
+            stopScan(id);
+            updateSource(id, item => ({ ...item, enabled: false, scanning: false, projectsLoaded: false, total: 0, eligible: 0, chosenProjects: 0, chosenSessions: 0, selectFuture: false,
+              projects: item.projects.filter(p => p.workspaceId || p.results.size).map(p => ({
+                ...p, visible: false, mode: null, sessions: [],
+              })), focus: null, current: '', more: false, projectsError: '' }));
           }
         }
       }
 
-      function toggleProjects(sourceId, targets, checked) {
-        if (!checked) {
-          const ids = new Set(targets.map(({ id }) => id));
-          updateSource(sourceId, (item) => ({
-            ...item,
-            projects: item.projects.map((project) => ids.has(project.id)
-              ? { ...project, mode: null, selection: new Set() } : project),
-          }));
-          return;
-        }
-        if (targets.length === 1) setFocusedId(targets[0].id);
-        void run('select-projects', (signal) => selectProjectsForSource(sourceId, targets, signal));
-      }
-
-      function toggleSources(targetIds, checked) {
-        if (!checked) {
-          const idSet = new Set(targetIds);
-          setSources((previous) => previous.map((item) => idSet.has(item.id) ? ({
-            ...item,
-            projects: item.projects.map((project) => ({ ...project, mode: null, selection: new Set() })),
-          }) : item));
-          return;
-        }
-        if (targetIds.length === 1) {
-          setSource(targetIds[0]);
-          setShowDetails(false);
-        }
-        void run('select-sources', async (signal) => {
-          for (const sourceId of targetIds) {
-            try {
-              const loaded = await ensureProjects(sourceId, signal);
-              const eligibleTargets = loaded.filter((project) => !project.invalid);
-              if (targetIds.length === 1) {
-                const first = eligibleTargets[0] ?? loaded[0];
-                setFocusedId(first?.id ?? null);
-              }
-              await selectProjectsForSource(sourceId, eligibleTargets, signal);
-            } catch (error) {
-              signal.throwIfAborted();
-              updateSource(sourceId, (item) => ({ ...item, projectsError: describeError(error) }));
-            }
-          }
-        });
-      }
-
-      function toggleSessions(sourceId, project, sessionIds, checked) {
-        updateProject(sourceId, project.id, (current) => {
-          const selection = new Set(current.selection);
-          for (const id of sessionIds) {
-            if (checked) selection.add(id);
-            else selection.delete(id);
-          }
-          const nextMode = selection.size
-            ? 'custom'
-            : current.mode === 'workspace'
-              ? 'workspace'
-              : null;
-          return { ...current, mode: nextMode, selection };
-        });
+      function changeFilter() {
+        setShowInvalid(!showInvalid);
+        projectList.jump(null);
+        sessionList.jump(null);
       }
 
       function describeError(error) {
@@ -349,106 +372,95 @@ window.__ModuleLoader__.load({
       }
 
       const saving = loading === 'import';
-      const activeSource = sources.find((item) => item.id === source);
-      const projects = activeSource?.projects ?? [];
-      const chosenInActive = projects.filter((project) => project.mode);
-      const eligibleInActive = projects.filter((project) => !project.invalid);
-      const allChosenInActive = eligibleInActive.length > 0 && chosenInActive.length === eligibleInActive.length;
-      const focused = projects.find(({ id }) => id === focusedId);
+      const chosenInActive = summary.chosen || 0;
+      const eligibleInActive = summary.eligible || 0;
+      const allChosenInActive = eligibleInActive > 0 && summary.full === eligibleInActive;
+      const sourceById = new Map(sources.map(item => [item.id, item]));
 
-      const allEntries = sources.flatMap((item) => item.projects.map((project) => ({ sourceId: item.id, sourceName: item.displayName, project })));
-      const allChosenEntries = allEntries.filter(({ project }) => project.mode);
-      const chosenSourcesCount = sources.filter((item) => item.projects.some((project) => project.mode)).length;
-      const allSourcesSelected = sources.length > 0 && sources.every((item) => {
-        if (!item.projectsLoaded) return false;
-        const eligible = item.projects.filter((project) => !project.invalid);
-        return eligible.length > 0 && eligible.every((project) => project.mode);
-      });
-      const someSourcesSelected = allChosenEntries.length > 0 && !allSourcesSelected;
+      const allEntries = sources.flatMap(item => item.projects.map(project => ({ sourceId: item.id, sourceName: item.displayName, project })));
+      const chosenCount = chosenInActive;
+      const selectedCount = sources.reduce((sum,item) => sum + (item.chosenSessions || 0), 0);
+      const scanCount = sources.filter(item => item.enabled).length;
+      const chosenSourcesCount = sources.filter(item => item.chosenProjects).length;
+      const allSourcesSelected = sources.length > 0 && sources.every(item => item.enabled);
+      const someSourcesSelected = !allSourcesSelected && sources.some(item => item.enabled);
 
       useEffect(() => {
         if (allSourcesCheckbox.current) allSourcesCheckbox.current.indeterminate = someSourcesSelected;
       }, [someSourcesSelected]);
       useEffect(() => {
-        if (allProjectsCheckbox.current) allProjectsCheckbox.current.indeterminate = chosenInActive.length > 0 && !allChosenInActive;
-      }, [chosenInActive.length, allChosenInActive]);
+        if (allProjectsCheckbox.current) allProjectsCheckbox.current.indeterminate = chosenInActive > 0 && !allChosenInActive;
+      }, [chosenInActive, allChosenInActive]);
 
       function confirm() {
-        const batch = allChosenEntries;
-        void run('import', async (signal) => {
-          for (const [index, { sourceId, sourceName, project }] of batch.entries()) {
-            setProgress(t(`${sourceName} · Project ${index + 1} of ${batch.length} · ${project.title}`,
-              `${sourceName} · 正在处理 ${index + 1} / ${batch.length} 个项目 · ${project.title}`));
-            try {
-              const { workspaceId, existing: reusedWorkspace } = await request('import/project', {
-                body: { source: sourceId, projectId: project.id }, signal,
-              });
-              signal.throwIfAborted();
-              updateProject(sourceId, project.id, (current) => ({ ...current, workspaceId, reusedWorkspace: current.reusedWorkspace ?? reusedWorkspace, importError: undefined }));
-              const selected = project.sessions.filter(({ id }) => project.selection.has(id));
-              const failed = new Set();
-              for (const [sessionIndex, { id }] of selected.entries()) {
-                setProgress(t(`${project.title} · Session ${sessionIndex + 1} of ${selected.length}`,
-                  `${project.title} · 正在导入 ${sessionIndex + 1} / ${selected.length} 条会话`));
-                let result;
-                try {
-                  result = await request('import', { body: { source: sourceId, sessionId: id, workspaceId }, signal });
-                } catch (error) {
-                  signal.throwIfAborted();
-                  failed.add(id);
-                  result = { error: describeError(error) };
-                }
-                signal.throwIfAborted();
-                updateProject(sourceId, project.id, (current) => ({
-                  ...current, results: new Map(current.results).set(id, result),
-                }));
+        void run('import', async signal => {
+          await commands.current;
+          for (const item of sources.filter(item => item.chosenProjects)) {
+            const key = scans.current.get(item.id)?.key;
+            const call = (op, body) => request('scan/' + op, { body: { key, ...body }, signal });
+            async function* selected(project) {
+              let after = 0;
+              while (true) {
+                const { rows } = await call('selected', { after, project });
+                if (!rows.length) return;
+                for (const row of rows) yield row;
+                after = rows.at(-1).cursor;
               }
-              updateProject(sourceId, project.id, (current) => ({
-                ...current,
-                mode: failed.size ? 'custom' : null, selection: failed,
-              }));
-            } catch (error) {
-              signal.throwIfAborted();
-              updateProject(sourceId, project.id, (current) => ({ ...current, importError: describeError(error) }));
             }
+            for await (const row of selected()) {
+              const projectId = row.id;
+              const update = change => updateSource(item.id, source => {
+                const projects = [...source.projects];
+                let index = projects.findIndex(p => p.id === projectId);
+                if (index < 0) { index = projects.length; projects.push({ ...row, visible: false, sessions: [], results: new Map() }); }
+                projects[index] = change(projects[index]);
+                return { ...source, projects };
+              });
+              setProgress(item.displayName + ' · ' + row.title);
+              try {
+                for await (const session of selected(projectId)) {
+                  let result;
+                  try {
+                    result = await request('import', { body: { source: item.id, sessionId: session.id, projectId, key }, signal });
+                    const { workspaceId, reusedWorkspace } = result;
+                    update(p => ({ ...p, workspaceId, reusedWorkspace: p.reusedWorkspace ?? reusedWorkspace, importError: undefined }));
+                    await call('select', { project: projectId, session: session.id, checked: false, imported: true });
+                  } catch (err) {
+                    signal.throwIfAborted();
+                    result = { error: describeError(err) };
+                  }
+                  update(p => ({ ...p, results: new Map(p.results).set(session.id, result) }));
+                }
+                await call('finishProject', { project: projectId });
+              } catch (err) {
+                signal.throwIfAborted();
+                update(p => ({ ...p, importError: describeError(err) }));
+              }
+            }
+            await call('finishBatch', {});
+            await refresh(item.id, true);
           }
           setProgress('');
         });
       }
 
       const outcomes = allEntries.flatMap(({ project }) => [...project.results.values()]);
-      const ready = allEntries.filter(({ project }) => project.workspaceId).length;
-      const reused = allEntries.filter(({ project }) => project.workspaceId && project.reusedWorkspace).length;
+      const ready = new Set(allEntries.map(({project}) => project.workspaceId).filter(Boolean)).size;
+      const reused = new Set(allEntries.filter(({project}) => project.reusedWorkspace).map(({project}) => project.workspaceId)).size;
       const grouped = outcomes.filter((result) => result.attached && result.existing).length;
       const imported = outcomes.filter((result) => result.sessionId && !result.existing).length;
       const existing = outcomes.filter((result) => result.existing && !result.attached).length;
       const failures = outcomes.filter((result) => result.error).length + allEntries.filter(({ project }) => project.importError).length;
       const failedEntries = allEntries.filter(({ project }) =>
         project.importError || [...project.results.values()].some((result) => result.error));
-      const failedProjectsInActive = projects.filter((project) =>
-        project.importError || [...project.results.values()].some((result) => result.error));
-      const retryCount = allChosenEntries.reduce((total, { project }) => total + (project.importError ? 1 : project.selection.size), 0);
+      const retryCount = failures;
 
       function showFailure() {
-        const index = failedEntries.findIndex(({ sourceId, project }) => sourceId === source && project.id === focusedId);
-        const next = failedEntries[(index + 1) % failedEntries.length];
-        if (!next) return;
-        focusProject(next.sourceId, next.project);
-        setLocateFailure((value) => value + 1);
+        const failed = failedEntries[0];
+        if (failed?.project.path) jump(failed.project.path);
       }
 
-      useEffect(() => {
-        if (!locateFailure) return;
-        const failure =
-          sessionList.current?.querySelector('[data-failed]') ||
-          sessionList.current?.parentElement?.querySelector('[data-failed]');
-        failure?.scrollIntoView({ block: 'nearest' });
-        failure?.focus({ preventScroll: true });
-      }, [locateFailure]);
-
-      const retry = allChosenEntries.length > 0 && allChosenEntries.every(({ project }) => project.importError ||
-        (project.mode === 'custom' && [...project.selection].every((id) => project.results.get(id)?.error)));
-      const selectedCount = allChosenEntries.reduce((total, { project }) => total + project.selection.size, 0);
+      const retry = failures > 0 && chosenCount > 0;
       const counts = [
         ready > 0 && t(`${ready} workspaces ready`, `${ready} 个工作区已就绪`),
         reused > 0 && t(`${reused} workspaces reused`, `${reused} 个工作区已复用`),
@@ -466,109 +478,46 @@ window.__ModuleLoader__.load({
           : '';
       }
 
-      function sessionActions(project) {
-        const available = project.sessions.filter(({ id }) => !project.results.get(id)?.sessionId);
-        const allLoadedSelected = available.length > 0 && available.every(({ id }) => project.selection.has(id));
-        const selectedLoaded = available.filter(({ id }) => project.selection.has(id)).length;
-        return h(Fragment, null,
-          available.length ? h('label', null,
-            h('input', {
-              type: 'checkbox', className: 'dsh-import-checkbox', checked: allLoadedSelected, disabled: saving,
-              ref: (node) => { if (node) node.indeterminate = selectedLoaded > 0 && !allLoadedSelected; },
-              onChange: (event) => toggleSessions(source, project, available.map(({ id }) => id), event.target.checked),
-            }),
-            t('Sessions', '会话'),
-          ) : h('span', null, t('Sessions', '会话')),
-          available.length ? h('span', { className: 'dsh-import-result' },
-            t(`Selected ${selectedLoaded}/${available.length}`, `已选 ${selectedLoaded}/${available.length}`)) : null,
-          h('div', { className: 'dsh-import-heading-actions' },
-            project.mode === 'workspace' ? h(Tag, { tone: 'info' },
-              t('Workspace only', '仅工作区')) : null,
-            !project.mode && !project.workspaceId ? h(Button, {
-              variant: 'outline', size: 'sm', disabled: saving,
-              onClick: () => updateProject(source, project.id, (current) => ({ ...current, mode: 'workspace' })),
-            }, t('Import workspace only', '仅导入工作区')) : null,
-            project.workspaceId ? h(Button, {
-              variant: 'outline', size: 'sm', disabled: Boolean(loading),
-              onClick: () => run('opening', () => openWorkspace(project.workspaceId)),
-            }, t('Open workspace', '打开工作区')) : null,
-          ),
-        );
+      function renderProject(group) {
+        const active = group.path === focusedPath;
+        return h('div', { key: group.path, 'data-cursor':JSON.stringify(group.cursor), className: 'dsh-import-project' + (active ? ' is-focused' : '') },
+          h('input', { type: 'checkbox', className: 'dsh-import-checkbox', 'aria-label': t('Select project ', '选择项目 ') + group.title,
+            checked: group.selected && group.full, ref: n => { if (n) n.indeterminate = group.selected && !group.full; },
+            disabled: saving || group.invalid || !group.available, onChange: e => chooseAcross({ group: group.path, checked: e.target.checked }) }),
+          h('button', { type: 'button', className: 'dsh-import-project-btn', onClick: () => jump(group.path),
+            'aria-pressed': active, title: group.path },
+            h('span', { className: 'dsh-import-project-title' }, h('strong', null, group.title),
+              group.members.some(m => sourceById.get(m.source)?.current === m.project) ? spinner() : null),
+            h('span', { className: 'dsh-import-project-path', title: group.path }, h('bdi', { dir: 'ltr' }, group.path)),
+            group.invalid && h('small', {className:'dsh-import-error'}, t('Unavailable', '目录不可用'))));
       }
 
-      function renderSessions(project) {
-        return h('div', { className: 'dsh-import-sessions', 'aria-busy': loading === project.id },
-          project.sessions.map((session) => {
-            const result = project.results.get(session.id);
-            return h('div', { key: session.id, className: 'dsh-import-row dsh-import-child',
-              'data-failed': result?.error ? '' : undefined, tabIndex: result?.error ? -1 : undefined },
-              h('label', null,
-                result?.sessionId ? h('span', { className: 'dsh-import-check', 'aria-hidden': true },
-                  h(IconCheckOutlineRegular, { size: 15 })) : h('input', {
-                  type: 'checkbox', className: 'dsh-import-checkbox', checked: project.selection.has(session.id) && !result?.sessionId,
-                  disabled: saving || Boolean(result?.sessionId),
-                  onChange: (event) => toggleSessions(source, project, [session.id], event.target.checked),
-                }),
-                h('span', { className: 'dsh-import-session' },
-                  h('span', { className: 'dsh-import-session-title' }, session.title || t('Untitled session', '未命名会话')),
-                  session.updatedAt ? h('small', null, formatDate(session.updatedAt)) : null,
-                  result?.error ? h('small', { className: 'dsh-import-error' }, result.error) : null,
-                ),
-              ),
-              result?.sessionId ? h('div', { className: 'dsh-import-row-actions' },
-                h(Tag, {
-                  tone: !result.existing ? 'success' : (result.attached ? 'info' : 'neutral'),
-                }, result.existing ? (result.attached ? t('Grouped', '已归组') : t('Already imported', '已存在')) : t('Imported', '已导入')),
-                h(Button, {
-                  variant: 'outline', size: 'sm', disabled: saving, onClick: () => { openSession(result.sessionId); close(); },
-                }, t('Open', '打开')),
-              ) : null,
-            );
-          }),
-          !project.sessions.length && project.loaded ? h('p', { className: 'dsh-import-placeholder' },
-            t('This project has no sessions. You can still import its workspace.', '该项目暂无会话，仍可导入工作区。')) : null,
-          project.cursor ? h('div', { className: 'dsh-import-more' }, h(Button, {
-            variant: 'outline', size: 'sm', disabled: Boolean(loading), onClick: () => loadPage(source, project, project.cursor),
-          }, t('Load more sessions', '加载更多会话')),
-            h('small', { className: 'dsh-import-result' }, t('Select additional sessions after loading.', '新加载的会话需手动勾选。'))) : null,
-          !project.loaded && loading !== project.id && !saving ? h('div', { className: 'dsh-import-more' }, h(Button, {
-            variant: 'outline', size: 'sm', onClick: () => loadPage(source, project, null),
-          }, t('Load sessions', '加载会话'))) : null,
-        );
-      }
 
-      function renderProject(project) {
-        const scope = project.mode === 'workspace' ? t('Workspace only', '仅工作区')
-          : project.selection.size ? t(`${project.selection.size} sessions selected`, `已选 ${project.selection.size} 条会话`) : '';
-        const errors = [...project.results.values()].filter((result) => result.error).length;
-        const hasError = Boolean(project.importError || project.listError || errors);
-        return h('div', {
-          key: project.id,
-          className: `dsh-import-project${focusedId === project.id ? ' is-focused' : ''}`,
-          'data-failed': hasError ? '' : undefined,
-        },
-          h('label', { className: 'dsh-import-project-check' }, h('input', {
-            type: 'checkbox', className: 'dsh-import-checkbox', checked: Boolean(project.mode), disabled: Boolean(loading) || project.invalid,
-            'aria-label': t(`Select project ${project.title}`, `选择项目 ${project.title}`),
-            onChange: (event) => toggleProjects(source, [project], event.target.checked),
-          })),
-          h('button', {
-            type: 'button', className: 'dsh-import-project-btn', onClick: () => focusProject(source, project),
-            'aria-pressed': focusedId === project.id, disabled: Boolean(loading),
-          },
-            h('span', { className: 'dsh-import-project-title' },
-              h('strong', { title: project.title }, project.title),
-              scope ? h(Tag, { tone: 'info' }, scope) : null,
-              focusedId === project.id ? h(IconChevronRightOutlineRegular, { size: 14, className: 'dsh-import-chevron', 'aria-hidden': true }) : null),
-            project.path ? h(PathLabel, { path: project.path, className: 'dsh-import-project-path' }) : null,
-            project.invalid ? h('small', { className: 'dsh-import-meta dsh-import-error' }, t('Directory unavailable', '目录不可用')) : null,
-            !project.invalid && (project.workspaceId || project.existing) ? h('small', { className: 'dsh-import-meta' },
-              project.workspaceId ? t('Workspace ready', '工作区已就绪')
-                : t('Existing workspace', '已有工作区')) : null,
-            project.importError || project.listError ? h('small', { className: 'dsh-import-meta dsh-import-error' }, project.importError || project.listError) : null,
-            errors ? h('small', { className: 'dsh-import-meta dsh-import-error' }, t(`${errors} failed`, `${errors} 条导入失败`)) : null,
-          ),
-        );
+
+      function renderFeed(row) {
+        if (row.header) {
+          const g = row.group;
+          const members = g.members.map(m => sourceById.get(m.source)?.projects.find(p => p.id === m.project));
+          const ready = members.find(p => p?.workspaceId);
+          const problem = members.find(p => p?.importError)?.importError || g.members.find(m => m.error)?.error;
+          return h('div', { key: JSON.stringify(['group', g.path]), 'data-cursor':JSON.stringify(row.cursor), className: 'dsh-import-group', title: g.path },
+            h('span', {className:'dsh-import-group-name'}, g.title), h('small', null, g.count),
+            problem && h('small', {className:'dsh-import-error',title:problem}, problem),
+            ready && h(Button, { size:'sm', variant:'ghost', disabled:saving,
+              onClick: () => run('opening', () => openWorkspace(ready.workspaceId)) }, t('Open workspace','打开工作区')));
+        }
+        const item = sourceById.get(row.source);
+        if (!item?.enabled) return null;
+        const result = item.projects.find(p => p.id === row.project)?.results.get(row.id);
+        return h('div', { key: JSON.stringify([row.source,row.project,row.id]), 'data-cursor':JSON.stringify(row.cursor), className:'dsh-import-row dsh-import-child' },
+          h('label', null, result?.sessionId ? h(IconCheckOutlineRegular, {size:15}) :
+            h('input', {type:'checkbox',className:'dsh-import-checkbox',checked:!!row.pick,disabled:saving || row.invalid || !!row.imported,
+              onChange:e => choose(item.id,{project:row.project,session:row.id,checked:e.target.checked})}),
+            h('span',{className:'dsh-import-origin',title:item.displayName,'aria-label':item.displayName},h(ProviderIcon,{item})),
+            h('span',{className:'dsh-import-session'}, h('span',{className:'dsh-import-session-title'},row.title || t('Untitled','未命名会话')),
+              row.updatedAt && h('small',null,formatDate(row.updatedAt)),
+              result?.error && h('small',{className:'dsh-import-error',title:result.error}, result.error))),
+          result?.sessionId && h(Button,{size:'sm',variant:'ghost',onClick:()=>{openSession(result.sessionId);close();}},t('Open','打开')));
       }
 
       return h(Modal, {
@@ -584,7 +533,7 @@ window.__ModuleLoader__.load({
             h('p', null, t('Existing workspaces are reused by directory.', '同目录的工作区会自动复用。'))),
           h('button', { type: 'button', className: 'dsh-import-close', 'aria-label': t('Close dialog', '关闭弹窗'),
             onClick: close, disabled: saving }, h(IconCloseOutlineRegular, { size: 16, 'aria-hidden': true }))),
-        h('div', { className: 'dsh-import-columns', 'data-detail': showDetails },
+        h('div', { className: 'dsh-import-columns' },
           h('section', { className: 'dsh-import-list dsh-import-provider-list', 'aria-label': 'Provider' },
             h('div', { className: 'dsh-import-list-heading' },
               h('label', null, h('input', {
@@ -593,40 +542,39 @@ window.__ModuleLoader__.load({
                 checked: allSourcesSelected, disabled: Boolean(loading) || !sources.length,
                 onChange: (event) => toggleSources(sources.map(({ id }) => id), event.target.checked),
               }), 'Provider'),
-              chosenSourcesCount ? h('span', { className: 'dsh-import-result' },
-                t(`${chosenSourcesCount}/${sources.length}`, `${chosenSourcesCount}/${sources.length}`)) : null,
+              sources.length ? h('span', { className: 'dsh-import-result' }, `${scanCount}/${sources.length}`) : null,
             ),
             h('div', { className: 'dsh-import-items', 'aria-busy': loading === 'sources' },
               sources.map((item) => {
-                const itemEligible = item.projects.filter((project) => !project.invalid);
-                const itemChosen = item.projects.filter((project) => project.mode);
-                const itemAllChosen = item.projectsLoaded && itemEligible.length > 0 && itemChosen.length === itemEligible.length;
-                const itemIndeterminate = itemChosen.length > 0 && !itemAllChosen;
+                const itemChosen = item.chosenProjects || 0;
                 const itemHasError = Boolean(item.projectsError || item.projects.some((project) =>
                   project.importError || [...project.results.values()].some((result) => result.error)));
                 return h('div', {
                   key: item.id,
-                  className: `dsh-import-provider-row${source === item.id ? ' is-focused' : ''}`,
+                  className: `dsh-import-provider-row${item.enabled ? ' is-focused' : ''}`,
                   'data-failed': itemHasError ? '' : undefined,
                 },
                   h('label', { className: 'dsh-import-provider-check' }, h('input', {
                     type: 'checkbox', className: 'dsh-import-checkbox',
                     'aria-label': t(`Select provider ${item.displayName}`, `选择 Provider ${item.displayName}`),
-                    checked: itemAllChosen,
-                    disabled: Boolean(loading) || (item.projectsLoaded && !itemEligible.length),
-                    ref: (node) => { if (node) node.indeterminate = itemIndeterminate; },
+                    checked: item.enabled,
+                    disabled: saving,
                     onChange: (event) => toggleSources([item.id], event.target.checked),
                   })),
                   h('button', {
                     type: 'button', className: 'dsh-import-provider',
-                    'aria-pressed': source === item.id,
+                    'aria-pressed': item.enabled, 'aria-label': item.displayName, title: item.projectsError || item.displayName, autoFocus: item.id === initialSourceId,
                     disabled: saving || loading === 'opening',
                     onClick: () => {
-                      if (source !== item.id || !item.projectsLoaded || item.projectsError) focusSource(item.id);
+
+                      if (item.enabled && item.projectsError) { stopScan(item.id); startScan(item.id); }
+                      else toggleSources([item.id], !item.enabled);
                     },
                   },
+                    h(ProviderIcon, { item }),
                     h('span', { className: 'dsh-import-provider-name' }, item.displayName),
-                    itemChosen.length ? h('span', { className: 'dsh-import-count' }, itemChosen.length) : null,
+                    item.scanning ? spinner() : null,
+                    itemChosen ? h('span', { className: 'dsh-import-count' }, itemChosen) : null,
                   ),
                 );
               }),
@@ -634,63 +582,53 @@ window.__ModuleLoader__.load({
                 t('Enable a provider with session import support.', '请启用支持会话导入的 Provider。')) : null,
             ),
           ),
-          h('section', { className: 'dsh-import-list dsh-import-project-list', 'aria-label': t('Source projects', '来源项目') },
-            h('div', { className: 'dsh-import-list-heading' },
-              h('label', null, h('input', {
-                ref: allProjectsCheckbox, type: 'checkbox', className: 'dsh-import-checkbox', 'aria-label': t('Select all projects', '全选项目'), checked: allChosenInActive, disabled: Boolean(loading) || !eligibleInActive.length,
-                onChange: (event) => toggleProjects(source, eligibleInActive, event.target.checked),
-              }), t('Projects', '项目')),
-              h('span', { className: 'dsh-import-result' }, t(`Selected ${chosenInActive.length}/${eligibleInActive.length}`, `已选 ${chosenInActive.length}/${eligibleInActive.length}`)),
-              failedProjectsInActive.length ? h('button', { type: 'button', className: 'dsh-import-fail-btn dsh-import-heading-spacer', 'aria-pressed': failedOnly,
-                onClick: () => setFailedOnly(!failedOnly), disabled: saving },
-              failedOnly ? t('Show all', '查看全部') : t('Show failures', '仅看失败')) : null,
-            ),
-            h('div', { className: 'dsh-import-items', 'aria-busy': loading === 'projects' },
-              activeSource?.projectsError ? h('p', { className: 'dsh-import-placeholder dsh-import-error' }, activeSource.projectsError) : null,
-              (failedOnly && failedProjectsInActive.length ? failedProjectsInActive : projects).map(renderProject),
-              source && activeSource?.projectsLoaded && !projects.length && !loading && !activeSource.projectsError ? h('p', { className: 'dsh-import-placeholder' },
-                t('No source projects found.', '没有找到来源项目。')) : null,
-            ),
-          ),
-          h('section', { className: 'dsh-import-list dsh-import-session-list', 'aria-label': t('Project sessions', '项目会话') },
-            h('div', { className: 'dsh-import-list-heading' },
-              h(Button, {
-                variant: 'ghost', size: 'sm', className: 'dsh-import-back',
-                icon: h(IconChevronLeftOutlineRegular, { size: 14, 'aria-hidden': true }),
-                onClick: () => setShowDetails(false),
-              }, focused?.title || t('Projects', '返回项目')),
-              focused && !focused.invalid ? sessionActions(focused) : h('span', null, t('Sessions', '会话')),
-            ),
-            focused?.importError
-              ? h('p', { className: 'dsh-import-banner dsh-import-error', 'data-failed': '', tabIndex: -1 }, focused.importError)
-              : null,
-            h('div', { className: 'dsh-import-items', ref: sessionList }, focused && !focused.invalid ? renderSessions(focused)
-              : h('p', { className: 'dsh-import-placeholder' }, focused
-                ? t('This project directory is unavailable.', '该项目目录不可用。')
-                : t('Click a project to view its sessions.', '点击项目查看会话。'))),
+          h('div', { className: 'dsh-import-browser' },
+            h('section', { className: 'dsh-import-list dsh-import-project-list', 'aria-label': t('Source projects', '来源项目') },
+              h('div', { className: 'dsh-import-list-heading' },
+                h('label', null, h('input', {
+                  ref: allProjectsCheckbox, type: 'checkbox', className: 'dsh-import-checkbox', 'aria-label': t('Select all projects', '全选项目'), checked: allChosenInActive, disabled: Boolean(loading) || !eligibleInActive,
+                  onChange: (event) => chooseAcross({ checked: event.target.checked }),
+                }), t('Projects', '项目')),
+                h('span', { className: 'dsh-import-result' }, t(`Selected ${chosenInActive}/${eligibleInActive}`, `已选 ${chosenInActive}/${eligibleInActive}`)),
+                h('button', { type: 'button', className: 'dsh-import-eye', 'aria-pressed': showInvalid,
+                  'aria-label': t('Unavailable directories','不可用目录'),
+                  title: showInvalid ? t('Hide unavailable directories', '隐藏不可用目录') : t('Show unavailable directories', '显示不可用目录'),
+                  onClick: changeFilter }, h(Eye, { open: showInvalid }), t('Unavailable', '不可用目录')),
+              ),
+              h('div', { className:'dsh-import-items',ref:projectList.element,onScroll:projectList.onScroll },
+                projectList.page.rows.map(renderProject))),
+            h('section',{className:'dsh-import-list dsh-import-session-list dsh-import-compact-groups','aria-label':t('All sessions','全部会话')},
+              h('div',{className:'dsh-import-list-heading'},h('label',null,
+                h('input',{type:'checkbox',className:'dsh-import-checkbox',checked:!!summary.available && selectedCount===summary.available,
+                  ref:n=>{if(n)n.indeterminate=selectedCount>0 && selectedCount<summary.available;},
+                  disabled:saving || !summary.available,onChange:e=>chooseAcross({checked:e.target.checked})}),t('Sessions','会话')),
+                h('span',{className:'dsh-import-result'},t('Selected ','已选 ')+selectedCount+'/'+(summary.available||0))),
+              h('div',{className:'dsh-import-items',ref:sessionList.element,onScroll:sessionList.onScroll},
+                sessionList.page.rows.map(renderFeed),
+                sessionList.page.rows.length > 0 && !sessionList.page.after && h('div',{'aria-hidden':true,style:{flex:'none',height:'calc(100% - 26px)'}}))),
           ),
         ),
         h('footer', { className: 'dsh-import-footer' },
           h('div', { className: 'dsh-import-summary', 'aria-live': 'polite' },
-            error || progress || (loading ? t('Loading…', '正在加载…') : null)
+            error || projectList.failure || sessionList.failure || progress || sources.find(item => item.enabled && item.projectsError)?.projectsError || (loading ? t('Loading…', '正在加载…') : null)
               || (counts.length || failures ? h(Fragment, null,
                 counts.map((item) => h(Tag, { key: item, tone: 'neutral' }, item)),
                 failures ? h('button', { type: 'button', className: 'dsh-import-fail-btn', onClick: showFailure },
                   t(`${failures} failed · Locate`, `${failures} 项失败 · 定位`)) : null)
-                : allChosenEntries.length ? (chosenSourcesCount > 1
-                  ? t(`${chosenSourcesCount} providers · ${allChosenEntries.length} projects · ${selectedCount} sessions selected`,
-                    `已选 ${chosenSourcesCount} 个 Provider · ${allChosenEntries.length} 个项目 · ${selectedCount} 条会话`)
-                  : t(`${allChosenEntries.length} projects · ${selectedCount} sessions selected`,
-                    `已选 ${allChosenEntries.length} 个项目 · ${selectedCount} 条会话`)) : null)),
+                : chosenCount ? (chosenSourcesCount > 1
+                  ? t(`${chosenSourcesCount} providers · ${chosenCount} projects · ${selectedCount} sessions selected`,
+                    `已选 ${chosenSourcesCount} 个 Provider · ${chosenCount} 个项目 · ${selectedCount} 条会话`)
+                  : t(`${chosenCount} projects · ${selectedCount} sessions selected`,
+                    `已选 ${chosenCount} 个项目 · ${selectedCount} 条会话`)) : null)),
           h('div', { className: 'dsh-import-footer-actions' },
-            ready && !allChosenEntries.length && !failures && !loading
+            ready && !chosenCount && !failures && !loading
               ? h(Button, { variant: 'primary', onClick: close }, t('Done', '完成'))
               : h(Fragment, null,
                 h(Button, { variant: 'outline', disabled: saving, onClick: close },
                   ready ? t('Done', '完成') : t('Close', '关闭')),
-                h(Button, { variant: 'primary', disabled: Boolean(loading) || !allChosenEntries.length, onClick: confirm },
+                h(Button, { variant: 'primary', disabled: Boolean(loading) || pendingChoice > 0 || sources.some(item => item.bulk && item.scanning) || !chosenCount, onClick: confirm },
                   saving ? t('Importing…', '导入中…') : retry ? t(`Retry ${retryCount} failures`, `重试 ${retryCount} 项失败`)
-                    : allChosenEntries.length ? t(`Import ${allChosenEntries.length} projects`, `导入 ${allChosenEntries.length} 个项目`) : t('Import', '导入'))),
+                    : chosenCount ? t(`Import ${chosenCount} projects`, `导入 ${chosenCount} 个项目`) : t('Import', '导入'))),
           ),
         ),
       ));

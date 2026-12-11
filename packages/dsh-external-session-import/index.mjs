@@ -1,3 +1,4 @@
+import { createCatalog, cursorWindow, selectionSummary } from './catalog.mjs';
 import { createHash } from 'node:crypto';
 import { realpath, stat } from 'node:fs/promises';
 import { isAbsolute } from 'node:path';
@@ -587,9 +588,9 @@ export function apply(ctx) {
   const index = createSessionIndex(ctx, lifetime.signal);
   ctx.effect(() => () => lifetime.abort(), 'external-session-import requests');
 
-  async function importSession(source, sessionId, workspace, signal) {
-    const outcome = await ensureSession(source, sessionId, workspace, signal);
-    if (!workspace) return outcome;
+  async function importSession(source, sessionId, workspace, signal, project) {
+    const outcome = await ensureSession(source, sessionId, workspace?.path ?? project?.path, signal);
+    if (!workspace && !project) return outcome;
     signal.throwIfAborted();
     if (outcome.existing) {
       let existingCwd = await localDirectory(ctx.agents.get(outcome.sessionId)?.meta?.cwd);
@@ -597,16 +598,23 @@ export function apply(ctx) {
         const statEntry = await ctx.sessionPersistence.stat?.(outcome.sessionId).catch(() => null);
         existingCwd = await localDirectory(statEntry?.header?.meta?.cwd ?? statEntry?.meta?.cwd);
       }
-      if (existingCwd && existingCwd !== workspace.path) {
+      if (existingCwd && existingCwd !== (workspace?.path ?? project.path)) {
         throw new ImportError(400, 'The session working directory differs from the workspace path.', 'workspace-mismatch');
       }
     }
+    let reusedWorkspace;
+    if (project) {
+      const registry = ctx.get('workspaceRegistry');
+      const existing = await registry.resolveByPath(project.path);
+      workspace = existing ?? await registry.create(project.path, project.title);
+      reusedWorkspace = Boolean(existing);
+    }
     const attached = !workspace.sessionIds.includes(outcome.sessionId);
     if (attached) await workspace.attachSession(outcome.sessionId);
-    return { ...outcome, attached };
+    return { ...outcome, attached, ...(project ? { workspaceId: workspace.id, reusedWorkspace } : {}) };
   }
 
-  async function ensureSession(source, sessionId, workspace, signal) {
+  async function ensureSession(source, sessionId, workspacePath, signal) {
     const target = `session-import-${digest([source.providerId, source.sourceId, sessionId])}`;
     await index.sync(signal);
     const existingById = index.findSessionId(source.providerId, [sessionId]);
@@ -628,7 +636,7 @@ export function apply(ctx) {
       if (!cwd) {
         throw new ImportError(400, 'The source working directory is unavailable on the Harness host.', 'invalid-path');
       }
-      if (workspace && cwd !== workspace.path) {
+      if (workspacePath && cwd !== workspacePath) {
         throw new ImportError(400, 'The session working directory differs from the workspace path.', 'workspace-mismatch');
       }
 
@@ -654,7 +662,7 @@ export function apply(ctx) {
       await ctx.agents.create({
         sessionId: target,
         seed,
-        meta: { cwd: workspace?.path ?? cwd, ...(preset === undefined ? {} : { agentPreset: preset }) },
+        meta: { cwd: workspacePath ?? cwd, ...(preset === undefined ? {} : { agentPreset: preset }) },
         agentOptions,
         signal,
         async setup(agentCtx) {
@@ -707,6 +715,90 @@ export function apply(ctx) {
     }
 
     register('/sources', 'GET', () => ({ sources: ctx.externalAgents.listSessionImporters() }));
+    const catalogs = new Map();
+    function discard(key) {
+      catalogs.get(key)?.catalog.close();
+      catalogs.delete(key);
+    }
+    scope.effect(() => {
+      const timer = setInterval(() => {
+        for (const [key, entry] of catalogs) {
+          if (Date.now() - entry.used > 120_000 || entry.source.signal.aborted) discard(key);
+        }
+      }, 30_000);
+      timer.unref();
+      return () => {
+        clearInterval(timer);
+        for (const key of catalogs.keys()) discard(key);
+      };
+    });
+    register('/scan/close', 'POST', async request => {
+      const { key } = await requestBody(request);
+      discard(key);
+      return {};
+    });
+    for (const operation of ['select','selected','finishProject','finishBatch']) {
+      register('/scan/' + operation, 'POST', async request => {
+        const body = await requestBody(request);
+        const entry = catalogs.get(body.key);
+        if (!entry || entry.source.signal.aborted) throw new ImportError(410, 'Scan expired. Reopen the import dialog.');
+        entry.used = Date.now();
+        if (operation === 'selected') return { rows: entry.catalog.selected(body.after || 0, body.project) };
+        if (operation === 'select') entry.catalog.select(body);
+        if (operation === 'finishProject') entry.catalog.finishProject(body.project);
+        if (operation === 'finishBatch') entry.catalog.finishBatch();
+        return {};
+      });
+    }
+    register('/scan/view', 'POST', async request => {
+      const { keys, pane, showInvalid, cursor } = await requestBody(request);
+      if (!Array.isArray(keys) || keys.length > 64 || !['projects','sessions','summary'].includes(pane) ||
+          (cursor != null && (typeof cursor.path !== 'string' || (cursor.id !== undefined &&
+            (pane !== 'sessions' || typeof cursor.id !== 'string' || typeof cursor.source !== 'string' ||
+              typeof cursor.project !== 'string' || !Number.isFinite(cursor.time)))))) {
+        throw new ImportError(400, 'Invalid view cursor');
+      }
+      const entries = [...new Set(keys)].map(key => catalogs.get(key));
+      if (entries.some(e => !e || e.source.signal.aborted)) throw new ImportError(410, 'Scan expired');
+      return pane === 'summary' ? selectionSummary(entries) : cursorWindow(entries, {pane, showInvalid, cursor});
+    });
+    register('/scan', 'GET', async request => {
+      const params = new URL(request.url).searchParams;
+      const { source } = resolveSource(params.get('source'), request);
+      const key = requiredString(params.get('key'), 'scan key');
+      if (!/^[a-zA-Z0-9-]{16,64}$/.test(key)) throw new ImportError(400, 'Invalid scan key');
+      let entry = catalogs.get(key);
+      if (entry && entry.source !== source) throw new ImportError(409, 'Provider changed');
+      if (!entry) {
+        if (params.get('resume') === '1') throw new ImportError(410, 'Scan expired. Reopen the import dialog.');
+        if (catalogs.size >= 64) throw new ImportError(429, 'Too many open scans');
+        const registered = new Set(ctx.get('workspaceRegistry')?.list().map(w => w.path));
+        const catalog = createCatalog(source, async p => {
+          const path = await localDirectory(p.path);
+          return { ...p, path: path || p.path || p.id, invalid: !path, existing: registered.has(path) };
+        }, raw => {
+          const row = normalizeSummary(raw);
+          return index.findSessionId(source.providerId, [row.id, row.externalSessionId]) ? null : row;
+        }, lifetime.signal);
+        entry = { catalog, source };
+        catalogs.set(key, entry);
+        void catalog.start(signal => index.sync(signal));
+      }
+      entry.used = Date.now();
+      const offset = name => {
+        const n = Number(params.get(name) || 0);
+        if (!Number.isSafeInteger(n) || n < 0) throw new ImportError(400, 'Invalid page offset');
+        return n;
+      };
+      if (params.get('status') === '1') {
+        const status = entry.catalog.status();
+        return params.get('revision') === status.revision ? {done: status.done, unchanged:true} : status;
+      }
+      return entry.catalog.read({
+        offset: offset('offset'), sessionOffset: offset('sessionOffset'),
+        revision: params.get('revision'), projectId: params.get('projectId'), showInvalid: params.get('invalid') === '1',
+      });
+    });
     register('/projects', 'GET', async (request) => {
       const params = new URL(request.url).searchParams;
       const { source, signal } = resolveSource(params.get('source'), request);
@@ -751,34 +843,25 @@ export function apply(ctx) {
       return request.json().catch(() => null);
     }
 
-    register('/import/project', 'POST', async (request) => {
-      const body = await requestBody(request);
-      const { source, signal } = resolveSource(body?.source, request);
-      const projectId = requiredString(body.projectId, 'project ID');
-      const projects = await source.importer.listProjects({ signal });
-      const project = projects.find(({ id }) => id === projectId);
-      if (!project) throw new ImportError(404, 'The source project is unavailable.', 'project-unavailable');
-      const path = await localDirectory(project.path);
-      if (!path) {
-        throw new ImportError(400, 'The source project directory is unavailable on the Harness host.', 'invalid-path');
-      }
-      signal.throwIfAborted();
-      const registry = ctx.get('workspaceRegistry');
-      if (!registry) throw new ImportError(503, 'The Harness workspace registry is unavailable.');
-      const existing = await registry.resolveByPath(path);
-      const workspace = existing ?? await registry.create(path, project.title);
-      return { workspaceId: workspace.id, existing: Boolean(existing) };
-    });
-
     register('/import', 'POST', async (request) => {
       const body = await requestBody(request);
       const { source, signal } = resolveSource(body?.source, request);
+      const sessionId = requiredString(body.sessionId, 'session ID');
+      if (body.projectId !== undefined) {
+        const entry = catalogs.get(body.key);
+        const project = entry?.source === source && entry.catalog.project(requiredString(body.projectId, 'project ID'));
+        if (!project || !entry.catalog.isSelected(project.id, sessionId)) throw new ImportError(400, 'Select a session to import.');
+        const path = await localDirectory(project.path);
+        if (!path) throw new ImportError(400, 'The source directory is unavailable.', 'invalid-path');
+        if (!ctx.get('workspaceRegistry')) throw new ImportError(503, 'The Harness workspace registry is unavailable.');
+        return importSession(source, sessionId, undefined, signal, { path, title: project.title });
+      }
       const workspace = body.workspaceId === undefined ? undefined
         : ctx.get('workspaceRegistry')?.get(requiredString(body.workspaceId, 'workspace ID'));
       if (body.workspaceId !== undefined && !workspace) {
         throw new ImportError(404, 'The destination workspace is unavailable.');
       }
-      return importSession(source, requiredString(body.sessionId, 'session ID'), workspace, signal);
+      return importSession(source, sessionId, workspace, signal);
     });
   });
 }

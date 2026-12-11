@@ -197,15 +197,17 @@ function normalizeThread(thread, fallbackCwd) {
 export function createCodexSessionImporter(driver, options = {}) {
   const sourceId = resolve(options.sourceDir || process.env.CODEX_HOME || join(homedir(), '.codex'));
 
-  async function withServer(signal, action) {
+  async function withServer(signal, action, scanning = false) {
     const binary = driver.getBinaryPath?.();
     if (!binary) throw new Error('Codex CLI is unavailable.');
+    const deadline = new AbortController();
     const proc = spawnJsonLineProcess({
       binary,
       args: ['app-server'],
-      signal: AbortSignal.any([signal, AbortSignal.timeout(25_000)]),
+      signal: AbortSignal.any([signal, deadline.signal]),
       onMessage() {},
     });
+    const timeout = setTimeout(() => deadline.abort(), 25_000);
     proc.done.catch(() => {});
     try {
       await proc.rpc('initialize', {
@@ -213,8 +215,12 @@ export function createCodexSessionImporter(driver, options = {}) {
         capabilities: { experimentalApi: true },
       });
       proc.writeLine({ method: 'initialized' });
-      return await action(proc.rpc);
+      return await action(scanning ? (...args) => {
+        timeout.refresh();
+        return proc.rpc(...args);
+      } : proc.rpc);
     } finally {
+      clearTimeout(timeout);
       proc.stop();
     }
   }
@@ -224,6 +230,22 @@ export function createCodexSessionImporter(driver, options = {}) {
     providerId: driver.provider.id,
     sourceId,
     displayName: driver.provider.displayName,
+
+    async scan({ signal, emit }) {
+      await withServer(signal, async (rpc) => {
+        let cursor;
+        do {
+          signal.throwIfAborted();
+          const page = await rpc('thread/list', { limit: PROJECT_SCAN_PAGE_SIZE, cursor });
+          for (const thread of page.data ?? []) {
+            const cwd = thread.cwd?.trim();
+            if (cwd && thread.id) await emit({ id: cwd, path: cwd, title: basename(cwd) || cwd }, normalizeThread(thread, cwd));
+          }
+          if (!page.nextCursor || page.nextCursor === cursor) break;
+          cursor = page.nextCursor;
+        } while (true);
+      }, true);
+    },
 
     async listProjects({ signal }) {
       return withServer(signal, async (rpc) => {

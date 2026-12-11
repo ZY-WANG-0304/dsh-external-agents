@@ -2035,3 +2035,132 @@ test('dsh-external-host-bridge client opens popover menu with details and toggle
     else globalThis.window = prevWindow;
   }
 });
+
+test('catalog exposes partial scans, pages projects and summaries, and reuses scanned metadata', async () => {
+  const { createCatalog, PROJECT_PAGE, SESSION_PAGE } = await import('../packages/dsh-external-session-import/catalog.mjs');
+  const partial = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  const lifetime = new AbortController();
+  const source = { signal: lifetime.signal, importer: {
+    async scan({ emit }) {
+      for (let n = 0; n < PROJECT_PAGE + 3; n++) {
+        const p = { id: String(n), title: String(n), path: '/fixture', invalid: n === 0, existing: false };
+        for (let i = 0; i <= SESSION_PAGE; i++) {
+          await emit(p, { id: String(i), title: String(i), updatedAt: null });
+        }
+        if (n === 1) { partial.resolve(); await resume.promise; }
+      }
+    },
+  } };
+  let described = 0;
+  const catalog = createCatalog(source, p => { described++; return p; }, s => s, lifetime.signal);
+  const view = { offset: 0, projectId: '1', sessionOffset: 0, showInvalid: false };
+  try {
+    const finished = catalog.start(async () => {});
+    await partial.promise;
+    catalog.select({ group: '/not-yet-discovered', checked: true });
+    assert.equal(catalog.status().bulk, true);
+    catalog.select({ group: '/not-yet-discovered', checked: false });
+    assert.equal(catalog.status().bulk, false);
+    const first = catalog.read(view);
+    assert.equal(first.done, false);
+    assert.deepEqual(first.projects.map(p => p.id), ['1']);
+    assert.equal(first.projects[0].sessions.length, SESSION_PAGE);
+    assert.equal(first.projects[0].moreSessions, true);
+    assert.equal(catalog.read({ ...view, showInvalid: true }).projects[0].id, '0');
+    catalog.select({ checked: true });
+    catalog.select({ project: '1', session: '0', checked: false });
+    resume.resolve();
+    await finished;
+    const full = catalog.read(view);
+    assert.equal(full.done, true);
+    assert.equal(full.projects.length, PROJECT_PAGE);
+    assert.equal(full.chosenProjects, PROJECT_PAGE + 2);
+    assert.equal(full.chosenSessions, (PROJECT_PAGE + 2) * (SESSION_PAGE + 1) - 1);
+    assert.equal(full.fullProjects, PROJECT_PAGE + 1);
+    assert.equal(catalog.selected(0, '1').some(row => row.id === '0'), false);
+    const detached = catalog.read({ ...view, offset: PROJECT_PAGE, sessionOffset: SESSION_PAGE });
+    assert.equal(detached.detached.id, '1');
+    assert.equal(detached.detached.sessions[0].pick, 1);
+    catalog.select({ project: '1', checked: false });
+    assert.equal(catalog.read(view).chosenProjects, PROJECT_PAGE + 1);
+    assert.equal(full.more, true);
+    assert.equal(catalog.read({ ...view, offset: PROJECT_PAGE }).projects.length, 2);
+    assert.deepEqual(catalog.read({ ...view, sessionOffset: SESSION_PAGE }).projects[0].sessions.map(s => s.id), [String(SESSION_PAGE)]);
+    assert.equal(described, PROJECT_PAGE + 3);
+  } finally {
+    resume.resolve();
+    catalog.close();
+  }
+});
+
+test('merged import list groups canonical directories, seeks across sources and keeps selections source-scoped', async () => {
+  const { createCatalog, cursorWindow, selectionSummary } = await import('../packages/dsh-external-session-import/catalog.mjs');
+  const lifetime = new AbortController();
+  const entries = ['codex', 'claude'].map(id => {
+    const source = { id, signal: lifetime.signal, importer: {
+      async scan({ emit }) {
+        for (const path of ['/a/demo','/b/demo']) {
+          const project = { id: id + path, title:'demo', path, invalid:false, existing:false };
+          for (let n = 0; n < 60; n++) {
+            await emit(project, { id:String(n), title:'Same title', updatedAt:2000 - Math.floor(n/4) });
+          }
+        }
+      },
+    } };
+    return { source, catalog:createCatalog(source,p => p,s => s,lifetime.signal) };
+  });
+  try {
+    await Promise.all(entries.map(e => e.catalog.start(async () => {})));
+    for (const {catalog} of entries) catalog.select({ group:'/a/demo', checked:true });
+    entries[0].catalog.select({ project:'codex/a/demo', session:'55', checked:false });
+    const query = cursor => cursorWindow(entries, {pane:'sessions',cursor});
+    assert.deepEqual(selectionSummary(entries), {eligible:2,chosen:1,full:0,available:240});
+    const joined = query({path:'/b/demo'});
+    const boundary = joined.rows.findIndex(r => r.header);
+    assert.equal(boundary,20);
+    assert.equal(joined.rows[boundary].group.path,'/b/demo');
+    assert.equal(joined.rows[boundary-1].id,'59');
+    let page = query(null);
+    const keys = rows => rows.map(row => JSON.stringify(row.cursor));
+    const all = keys(page.rows);
+    while (page.after) {
+      const last = all.at(-1);
+      page = query(JSON.parse(last));
+      const slice = keys(page.rows);
+      all.push(...slice.slice(slice.indexOf(last)+1));
+    }
+    assert.equal(all.length,242);
+    assert.equal(new Set(all).size,242);
+    while (page.before) {
+      const first = JSON.stringify(page.rows[0].cursor);
+      page = query(JSON.parse(first));
+      assert.deepEqual(keys(page.rows),all.slice(all.indexOf(keys(page.rows)[0]),all.indexOf(keys(page.rows)[0])+page.rows.length));
+    }
+    const chosen = joined.rows.find(r => r.source==='codex' && r.id==='55');
+    assert.equal(chosen.pick,0);
+    assert.equal(cursorWindow(entries,{pane:'projects'}).rows[0].chosen,119);
+  } finally {
+    for (const entry of entries) entry.catalog.close();
+  }
+});
+
+test('directory aliases keep their title and members across cursor directions', async () => {
+  const { createCatalog, cursorWindow } = await import('../packages/dsh-external-session-import/catalog.mjs');
+  const { signal } = new AbortController();
+  const source = { id:'local', signal, importer:{ async scan({emit}) {
+    for (const [id,title,path] of [['b','Beta','/a'],['a','Alpha','/a'],['c','Next','/b']]) {
+      await emit({id,title,path,invalid:false,existing:false});
+    }
+  } } };
+  const catalog = createCatalog(source,p=>p,s=>s,signal);
+  try {
+    await catalog.start(async () => {});
+    for (const pane of ['projects','sessions']) {
+      const first = cursorWindow([{source,catalog}],{pane}).rows[0];
+      const reverse = cursorWindow([{source,catalog}],{pane,cursor:{path:'/b'}}).rows[0];
+      assert.equal((first.group ?? first).title,'Alpha');
+      assert.deepEqual(reverse,first);
+    }
+  } finally { catalog.close(); }
+});

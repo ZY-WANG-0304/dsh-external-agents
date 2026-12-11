@@ -593,7 +593,11 @@ export class ExternalAgentsService extends Service {
   }
 
   listSessionImporters() {
-    return Array.from(this.sessionImporters.values(), ({ id, displayName }) => ({ id, displayName }));
+    const drivers = this.listDrivers();
+    return Array.from(this.sessionImporters.values(), ({ id, providerId, displayName }) => {
+      const driver = drivers.find(item => item.providerId === providerId);
+      return { id, displayName, iconKey: driver?.iconKey, iconUrl: driver?.iconUrl, iconSvg: driver?.iconSvg };
+    });
   }
 
   getSessionImporter(id) {
