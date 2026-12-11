@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="./packages/dsh-external-agents/icon.svg" alt="DSH External Agents" width="96" height="96" />
+
 # dsh-external-agents
 
 **Use Codex, Claude Code, Antigravity — and your own CLI agents — natively inside DeepSeek Harness.**

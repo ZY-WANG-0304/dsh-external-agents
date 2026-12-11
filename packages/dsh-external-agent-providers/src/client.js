@@ -908,22 +908,16 @@ window.__ModuleLoader__.load({
     }
 
     function ExternalAgentsNavIcon({ size = 16 }) {
-      return h(
-        'svg',
-        {
-          viewBox: '0 0 16 16',
-          fill: 'none',
-          stroke: 'currentColor',
-          strokeWidth: '1.4',
-          strokeLinecap: 'round',
-          strokeLinejoin: 'round',
-          width: size,
-          height: size,
-          'aria-hidden': 'true',
-        },
-        h('rect', { x: 2, y: 2.5, width: 12, height: 11, rx: 2.2 }),
-        h('path', { d: 'M5 6.5 7 8.2 5 9.9' }),
-        h('path', { d: 'M8.5 9.9h2.5' }),
+      return h('svg', {
+        width: size, height: size, viewBox: '0 0 32 32',
+        fill: 'currentColor', 'aria-hidden': true,
+      },
+        h('path', { d: 'M12 3.4A13.2 13.2 0 0 0 3.3 21M7.1 26.1a13.2 13.2 0 0 0 17.8 0M28.7 21A13.2 13.2 0 0 0 20 3.4',
+          stroke: 'currentColor', strokeOpacity: 0.5, strokeWidth: 1.25, fill: 'none' }),
+        h('path', { d: DEEPSEEK_PATH, transform: 'translate(5.5 5.5) scale(.42)' }),
+        h('circle', { cx: 16, cy: 2.8, r: 2 }),
+        h('circle', { cx: 4.6, cy: 23.8, r: 2 }),
+        h('circle', { cx: 27.4, cy: 23.8, r: 2 }),
       );
     }
 
