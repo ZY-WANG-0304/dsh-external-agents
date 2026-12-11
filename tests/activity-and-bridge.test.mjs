@@ -2144,3 +2144,23 @@ test('merged import list groups canonical directories, seeks across sources and 
     for (const entry of entries) entry.catalog.close();
   }
 });
+
+test('directory aliases keep their title and members across cursor directions', async () => {
+  const { createCatalog, cursorWindow } = await import('../packages/dsh-external-session-import/catalog.mjs');
+  const { signal } = new AbortController();
+  const source = { id:'local', signal, importer:{ async scan({emit}) {
+    for (const [id,title,path] of [['b','Beta','/a'],['a','Alpha','/a'],['c','Next','/b']]) {
+      await emit({id,title,path,invalid:false,existing:false});
+    }
+  } } };
+  const catalog = createCatalog(source,p=>p,s=>s,signal);
+  try {
+    await catalog.start(async () => {});
+    for (const pane of ['projects','sessions']) {
+      const first = cursorWindow([{source,catalog}],{pane}).rows[0];
+      const reverse = cursorWindow([{source,catalog}],{pane,cursor:{path:'/b'}}).rows[0];
+      assert.equal((first.group ?? first).title,'Alpha');
+      assert.deepEqual(reverse,first);
+    }
+  } finally { catalog.close(); }
+});

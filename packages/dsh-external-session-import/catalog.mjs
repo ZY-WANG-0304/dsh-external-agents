@@ -100,7 +100,7 @@ export function createCatalog(source, describe, summarize, parentSignal) {
       return db.prepare(`SELECT ? AS source,p.*,c.n AS count,c.chosen,c.n-c.imported AS available
         FROM project p JOIN project_count c ON c.project=p.id
         ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
-        ORDER BY p.path ${order},p.id ${order}`).iterate(source, ...(cursor ? [cursor.path] : []));
+        ORDER BY p.path ${order},p.id ASC`).iterate(source, ...(cursor ? [cursor.path] : []));
     },
     sessionsForView(source, project, cursor, backwards) {
       const args = [source, project];
@@ -198,7 +198,7 @@ function* projectGroups(entries, showInvalid, cursor, backwards) {
   const streams = entries.map(e => e.catalog.projectsForView(e.source.id, showInvalid, cursor, backwards));
   const sign = backwards ? -1 : 1;
   let group;
-  for (const p of mergeOrdered(streams, (a,b) => sign * compareText(a.path,b.path))) {
+  for (const p of mergeOrdered(streams, (a,b) => sign * compareText(a.path,b.path) || compareText(a.source,b.source))) {
     if (group?.path !== p.path) {
       if (group) yield group;
       group = { path:p.path, title:p.title, invalid:!!p.invalid, members:[], available:0,

@@ -162,7 +162,15 @@ window.__ModuleLoader__.load({
           .then(result => {
             if (controller.signal.aborted) return;
             handled.current = navigation;
-            restore.current = explicit && navigation?.jump ? navigation : visibleAnchor(element.current);
+            const latest = explicit && navigation?.jump ? navigation : visibleAnchor(element.current);
+            const latestKey = JSON.stringify(latest?.cursor);
+            if (latest && !latest.jump && latestKey !== JSON.stringify(anchor?.cursor) &&
+                !result.rows.some(row => JSON.stringify(row.cursor) === latestKey)) {
+              // Keep the visible window mounted while seeking the user's newer position.
+              navigate(latest);
+              return;
+            }
+            restore.current = latest;
             setFailure('');
             setPage(result);
           }).catch(err => {
