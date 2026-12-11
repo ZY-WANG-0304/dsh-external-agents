@@ -66,17 +66,15 @@ function normalizeProviderOverride(raw) {
   return entry;
 }
 
-/**
- * Read persisted provider overrides from disk. Returns an empty map on missing or malformed file.
- * @param {string | null} filePath
- * @returns {Record<string, { enabled?: boolean; binaryPath?: string; exposeUnavailable?: boolean }>}
- */
+const bundledDriverIds = ['codex', 'claude', 'antigravity'];
+
 function readPersistedConfig(filePath) {
-  if (!filePath || !existsSync(filePath)) return {};
+  const defaults = { providers: {}, driverOrder: bundledDriverIds };
+  if (!filePath || !existsSync(filePath)) return defaults;
   try {
     const parsed = JSON.parse(readFileSync(filePath, 'utf8'));
-    const rawProviders = parsed?.providers;
-    if (!rawProviders || typeof rawProviders !== 'object' || Array.isArray(rawProviders)) return {};
+    const rawProviders = parsed?.providers ?? {};
+    if (typeof rawProviders !== 'object' || Array.isArray(rawProviders)) return defaults;
     const providers = {};
     for (const [driverId, rawEntry] of Object.entries(rawProviders)) {
       if (typeof driverId !== 'string' || !driverId.trim()) continue;
@@ -85,22 +83,28 @@ function readPersistedConfig(filePath) {
         providers[driverId.trim()] = normalized;
       }
     }
-    return providers;
+    let driverOrder = bundledDriverIds;
+    if (Array.isArray(parsed.driverOrder)) {
+      driverOrder = parsed.driverOrder.filter(id => typeof id === 'string' && id.trim());
+    } else if (Object.values(rawProviders).some(entry => Number.isSafeInteger(entry?.order))) {
+      // Preserve preferences from the numeric-order settings format.
+      const oldDefaults = { codex: 10, claude: 20, antigravity: 30, 'yi-agent': 40 };
+      const rank = id => Number.isSafeInteger(rawProviders[id]?.order)
+        ? rawProviders[id].order : (oldDefaults[id] ?? 100);
+      driverOrder = [...new Set([...Object.keys(oldDefaults), ...Object.keys(rawProviders)])]
+        .sort((a, b) => rank(a) - rank(b));
+    }
+    return { providers, driverOrder };
   } catch {
-    return {};
+    return defaults;
   }
 }
 
-/**
- * Atomically write persisted provider overrides to disk.
- * @param {string | null} filePath
- * @param {Record<string, { enabled?: boolean; binaryPath?: string; exposeUnavailable?: boolean }>} providers
- */
-function writePersistedConfig(filePath, providers) {
+function writePersistedConfig(filePath, config) {
   if (!filePath) return;
   const dir = dirname(filePath);
   mkdirSync(dir, { recursive: true });
-  const payload = `${JSON.stringify({ version: CONFIG_SCHEMA_VERSION, providers }, null, 2)}\n`;
+  const payload = `${JSON.stringify({ version: CONFIG_SCHEMA_VERSION, ...config }, null, 2)}\n`;
   const tmpPath = `${filePath}.tmp-${process.pid}-${Date.now()}-${randomBytes(6).toString('hex')}`;
   try {
     writeFileSync(tmpPath, payload, 'utf8');
@@ -499,7 +503,6 @@ class DriverRecord {
       iconKey: typeof ui.iconKey === 'string' && ui.iconKey ? ui.iconKey : undefined,
       iconSvg,
       iconUrl,
-      order: typeof ui.order === 'number' ? ui.order : 100,
       enabled: this.isEnabled(),
       available: this.isAvailable(),
       binaryPath: this.binaryPath(),
@@ -550,7 +553,30 @@ export class ExternalAgentsService extends Service {
     this.refreshCooldownMs = DEFAULT_REFRESH_COOLDOWN_MS;
     this.configFilePath = this._resolveConfigFilePath(ctx);
     /** @type {Record<string, { enabled?: boolean; binaryPath?: string; exposeUnavailable?: boolean }>} */
-    this.providerOverrides = readPersistedConfig(this.configFilePath);
+    const config = readPersistedConfig(this.configFilePath);
+    this.providerOverrides = config.providers;
+    // Provider settings historically live under DSH home. Keep card moves in
+    // their own file so a drag never rewrites another runtime's provider settings.
+    const profileDir = ctx.get?.('profileContext')?.dir;
+    this.orderFilePath = profileDir && process.env.DSH_EXTERNAL_AGENTS_CONFIG_PATH === undefined
+      ? join(profileDir, 'state', 'external-agent-order.json')
+      : this.configFilePath && this.configFilePath + '.order.json';
+    this.driverOrder = this.orderFilePath && existsSync(this.orderFilePath)
+      ? readPersistedConfig(this.orderFilePath).driverOrder : config.driverOrder;
+    // Topology events fire during registration, before the driver receives its handle.
+    // Coalesce them so native routes added later also stay ahead of external routes.
+    let queued = false;
+    ctx.on('llm/adapters-updated', () => {
+      if (queued) return;
+      queued = true;
+      queueMicrotask(() => {
+        try {
+          this.syncCatalogOrder();
+        } finally {
+          queued = false;
+        }
+      });
+    });
   }
 
   _resolveConfigFilePath(ctx) {
@@ -677,6 +703,18 @@ export class ExternalAgentsService extends Service {
           if (!record) {
             return Response.json({ error: `Unknown driver "${driverId}"` }, { status: 404 });
           }
+          if ('move' in body) {
+            const { targetId, position } = body.move ?? {};
+            if (!this.driversById.has(targetId) || !['before', 'after'].includes(position)) {
+              return Response.json({ error: 'Invalid reorder target or position' }, { status: 400 });
+            }
+            try {
+              this.moveDriver(driverId, targetId, position);
+              return Response.json({ drivers: this.listDrivers() });
+            } catch (error) {
+              return Response.json({ error: String(error) }, { status: 500 });
+            }
+          }
           const patch = {};
           if ('reset' in body) {
             if (typeof body.reset !== 'boolean') {
@@ -730,6 +768,22 @@ export class ExternalAgentsService extends Service {
     });
   }
 
+  syncCatalogOrder() {
+    const ordered = this.orderedDriverRecords().filter(record => record.disposeLlm);
+    if (!ordered.length) return;
+    const catalog = this.hostCtx.llm.listProviders();
+    // replace() atomically moves an existing route to the end of the host catalog.
+    // Keep the longest prefix already following the last native provider.
+    let kept = 0;
+    for (const provider of catalog) {
+      if (!this.driversByProvider.has(provider.id)) kept = 0;
+      else if (provider.id === ordered[kept]?.providerId) kept++;
+    }
+    for (const record of ordered.slice(kept)) {
+      record.disposeLlm.replace([record.providerId]);
+    }
+  }
+
   getProviderOverrides() {
     return structuredClone(this.providerOverrides);
   }
@@ -767,7 +821,9 @@ export class ExternalAgentsService extends Service {
     }
     const prevBinaryPath = record.configuredBinaryPath();
     const prevEnabled = record.isEnabled();
-    let current = patch.reset === true ? {} : { ...(this.providerOverrides[driverId] || {}) };
+    const stored = this.configFilePath ? readPersistedConfig(this.configFilePath)
+      : { providers: this.providerOverrides, driverOrder: this.driverOrder };
+    const current = patch.reset === true ? {} : { ...stored.providers[driverId] };
 
     if (patch.reset !== true) {
       if (typeof patch.enabled === 'boolean') {
@@ -788,14 +844,14 @@ export class ExternalAgentsService extends Service {
       }
     }
 
-    const nextOverrides = { ...this.providerOverrides };
+    const nextOverrides = { ...stored.providers };
     if (Object.keys(current).length > 0) {
       nextOverrides[driverId] = current;
     } else {
       delete nextOverrides[driverId];
     }
 
-    writePersistedConfig(this.configFilePath, nextOverrides);
+    writePersistedConfig(this.configFilePath, { ...stored, providers: nextOverrides });
     this.providerOverrides = nextOverrides;
     record.applyOverride(current);
 
@@ -815,6 +871,7 @@ export class ExternalAgentsService extends Service {
     }
 
     const routeToggled = this._syncDriverRoute(record);
+    this.syncCatalogOrder();
 
     if (record.isEnabled() && record.isAvailable() && (binaryChanged || reEnabled)) {
       this._startDiscovery(record);
@@ -1182,6 +1239,24 @@ export class ExternalAgentsService extends Service {
     };
   }
 
+  orderedDriverRecords() {
+    const ids = new Set([...this.driverOrder, ...this.driversById.keys()]);
+    return [...ids].map(id => this.driversById.get(id)).filter(Boolean);
+  }
+
+  moveDriver(driverId, targetId, position) {
+    if (driverId === targetId) return;
+    const ids = new Set([...this.driverOrder, ...this.driversById.keys()]);
+    ids.delete(driverId);
+    const next = [...ids];
+    next.splice(next.indexOf(targetId) + (position === 'after' ? 1 : 0), 0, driverId);
+    writePersistedConfig(this.orderFilePath, { driverOrder: next });
+    this.driverOrder = next;
+    this.syncCatalogOrder();
+    this.hostCtx.emit('external-agent/driver-changed', { action: 'reordered', driverId,
+      providerId: this.driversById.get(driverId).providerId });
+  }
+
   /** @returns {Array<ReturnType<DriverRecord['toPublicSummary']>>} */
   listDrivers() {
     const sourceIdByProvider = new Map();
@@ -1190,12 +1265,10 @@ export class ExternalAgentsService extends Service {
         sourceIdByProvider.set(entry.providerId, entry.id);
       }
     }
-    return [...this.driversById.values()]
-      .map((record) => ({
-        ...record.toPublicSummary(),
-        sessionImportSourceId: sourceIdByProvider.get(record.providerId) || null,
-      }))
-      .sort((a, b) => a.order - b.order || a.displayName.localeCompare(b.displayName));
+    return this.orderedDriverRecords().map(record => ({
+      ...record.toPublicSummary(),
+      sessionImportSourceId: sourceIdByProvider.get(record.providerId) || null,
+    }));
   }
 
   /** @param {string} id */

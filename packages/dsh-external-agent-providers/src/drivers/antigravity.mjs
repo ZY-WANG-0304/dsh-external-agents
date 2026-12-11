@@ -185,7 +185,6 @@ export function createAntigravityDriver(options = {}) {
     ui: {
       shortLabel: 'Antigravity',
       iconKey: 'antigravity',
-      order: 30,
     },
     capabilities: {
       resume: true,

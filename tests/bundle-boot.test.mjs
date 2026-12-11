@@ -149,6 +149,15 @@ test('DSH app-boot loads dsh-external-agents over @deepseek-ai/dsh-base without 
       assert.ok(providerIds.includes('local-claude'));
       assert.ok(providerIds.includes('local-antigravity'));
 
+      for (const [position, expected] of [
+        ['before', ['local-claude', 'local-codex', 'local-antigravity']],
+        ['after', ['local-codex', 'local-claude', 'local-antigravity']],
+      ]) {
+        ctx.externalAgents.moveDriver('claude', 'codex', position);
+        assert.deepEqual(ctx.externalAgents.listDrivers().map(driver => driver.providerId), expected);
+        assert.deepEqual(ctx.llm.listProviders().slice(-3).map(provider => provider.id), expected);
+      }
+
       const parentURL = pathToFileURL(join(profileDir, 'package.json')).href;
       for (const [specifier, expectedEn, expectedZh] of [
         ['dsh-external-agent-providers', 'External Agent Engine Switcher UI', '外部编码引擎切换 UI'],
@@ -349,6 +358,10 @@ test('ExternalAgentsService persists provider config overrides and hot-toggles L
 
     assert.equal(llm1.listProviders().some((p) => p.id === 'local-mock-cli'), true);
 
+    const anotherDriver = { contractVersion: 1, id: 'other', provider: { id: 'local-other', displayName: 'Other' }, startTurn() {} };
+    ext1.registerDriver(anotherDriver, { discoverOnStart: false });
+    ext1.moveDriver('other', 'mock-cli', 'before');
+
     // Disable provider -> route removed immediately and persisted to disk
     const disabled = ext1.updateDriverConfig('mock-cli', { enabled: false });
     assert.equal(disabled.enabled, false);
@@ -395,6 +408,8 @@ test('ExternalAgentsService persists provider config overrides and hot-toggles L
     await ctx2.plugin(ExternalAgentsService).await();
     const ext2 = ctx2.get('externalAgents');
     ext2.registerDriver(makeMockDriver(), { discoverOnStart: false, exposeUnavailable: false });
+    ext2.registerDriver(anotherDriver, { discoverOnStart: false });
+    assert.deepEqual(ext2.listDrivers().map(driver => driver.id), ['other', 'mock-cli']);
     const reloaded = ext2.listDrivers().find((d) => d.id === 'mock-cli');
     assert.equal(reloaded.configuredBinaryPath, '/opt/custom/mock-cli');
     assert.equal(reloaded.binaryPath, '/opt/custom/mock-cli');
@@ -406,6 +421,43 @@ test('ExternalAgentsService persists provider config overrides and hot-toggles L
     if (prevHome === undefined) delete process.env.DSH_HOME;
     else process.env.DSH_HOME = prevHome;
     rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('moving cards in a second profile preserves shared provider settings and the first profile order', async () => {
+  const { Context } = await import('@deepseek-ai/cordis');
+  const { default: Llm } = await import('@deepseek-ai/dsh-llm');
+  const { ExternalAgentsService } = await import('../packages/dsh-hybrid-agent-loop/src/registry.mjs');
+  const home = mkdtempSync(join(tmpdir(), 'dsh-order-profiles-'));
+  const contexts = [];
+  const profile = async (name) => {
+    const ctx = new Context();
+    contexts.push(ctx);
+    ctx.provide('profileContext', { dir: join(home, 'profiles', name), home });
+    await ctx.plugin(Llm).await();
+    await ctx.plugin(ExternalAgentsService).await();
+    const service = ctx.get('externalAgents');
+    for (const id of ['codex', 'claude']) {
+      service.registerDriver({
+        contractVersion: 1, id, provider: { id, displayName: id }, startTurn() {},
+      }, { discoverOnStart: false });
+    }
+    return service;
+  };
+  try {
+    const first = await profile('first');
+    const second = await profile('second');
+    first.updateDriverConfig('codex', { enabled: false });
+    second.moveDriver('claude', 'codex', 'before');
+    first.updateDriverConfig('claude', { exposeUnavailable: true });
+    const restoredFirst = (await profile('first')).listDrivers();
+    const restoredSecond = (await profile('second')).listDrivers();
+    assert.deepEqual(restoredFirst.map(driver => driver.id), ['codex', 'claude']);
+    assert.deepEqual(restoredSecond.map(driver => driver.id), ['claude', 'codex']);
+    assert.equal(restoredSecond.find(driver => driver.id === 'codex').enabled, false);
+  } finally {
+    for (const ctx of contexts) await ctx.fiber.dispose();
+    rmSync(home, { recursive: true, force: true });
   }
 });
 

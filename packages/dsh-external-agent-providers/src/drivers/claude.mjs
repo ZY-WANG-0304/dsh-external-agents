@@ -211,7 +211,6 @@ export function createClaudeDriver(options = {}) {
     ui: {
       shortLabel: 'Claude',
       iconKey: 'claude',
-      order: 20,
     },
     capabilities: {
       resume: true,

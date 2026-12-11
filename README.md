@@ -140,7 +140,7 @@ export function apply(ctx) {
     contractVersion: 1,
     id: 'my-cli',
     provider: { id: 'local-my-cli', displayName: 'My CLI' },
-    ui: { shortLabel: 'MyCLI', iconUrl: 'data:image/png;base64,...', order: 50 },
+    ui: { shortLabel: 'MyCLI', iconUrl: 'data:image/png;base64,...' },
     capabilities: {
       resume: true,
       steer: false,
