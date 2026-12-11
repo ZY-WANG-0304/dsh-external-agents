@@ -1,5 +1,5 @@
 import { createReadStream } from 'node:fs';
-import { readdir, stat } from 'node:fs/promises';
+import { opendir, readdir, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -187,21 +187,27 @@ async function scanSessionMetadata(filePath, signal) {
   };
 }
 
-async function listAllSessions(projectsDir, signal) {
-  const entries = await readdir(projectsDir, { withFileTypes: true }).catch(() => []);
-  const results = [];
-  for (const dirent of entries) {
+async function* scanSessions(projectsDir, signal) {
+  const entries = await opendir(projectsDir).catch(() => null);
+  if (!entries) return;
+  for await (const dirent of entries) {
     signal?.throwIfAborted();
     if (!dirent.isDirectory() || dirent.name.startsWith('.')) continue;
     const projectDir = join(projectsDir, dirent.name);
-    const files = await readdir(projectDir, { withFileTypes: true }).catch(() => []);
-    for (const file of files) {
+    const files = await opendir(projectDir).catch(() => null);
+    if (!files) continue;
+    for await (const file of files) {
       signal?.throwIfAborted();
       if (!file.isFile() || !file.name.endsWith('.jsonl')) continue;
       const meta = await scanSessionMetadata(join(projectDir, file.name), signal);
-      if (meta) results.push(meta);
+      if (meta) yield meta;
     }
   }
+}
+
+async function listAllSessions(projectsDir, signal) {
+  const results = [];
+  for await (const session of scanSessions(projectsDir, signal)) results.push(session);
   return results;
 }
 
@@ -308,6 +314,13 @@ export function createClaudeSessionImporter(driver, options = {}) {
     providerId: driver.provider.id,
     sourceId: configDir,
     displayName: driver.provider.displayName,
+
+    async scan({ signal, emit }) {
+      for await (const session of scanSessions(projectsDir, signal)) {
+        const { cwd } = session;
+        await emit({ id: cwd, path: cwd, title: basename(cwd) || cwd }, session);
+      }
+    },
 
     async listProjects({ signal }) {
       const sessions = await listAllSessions(projectsDir, signal);

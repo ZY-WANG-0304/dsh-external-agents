@@ -10,7 +10,7 @@
     "./locale/*.json": "./locale/*.json",
     "./package.json": "./package.json"
   },
-  "files": ["index.mjs", "client.js", "locale", "LICENSE"],
+  "files": ["index.mjs", "catalog.mjs", "client.js", "locale", "LICENSE"],
   "dsh": {
     "client": {
       "platform": "web",

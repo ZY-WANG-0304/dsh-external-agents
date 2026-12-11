@@ -604,6 +604,19 @@ test('DSH web-app bridges PTC tools and imports provider history through the bun
       });
       const { data: { sources } } = await importApi('sources');
       const source = sources.find((entry) => entry.displayName === 'Fixture source').id;
+      const scanParams = { source, key: crypto.randomUUID() };
+      let scan;
+      for (let attempt = 0; attempt < 100; attempt++) {
+        scan = await importApi('scan', scanParams);
+        assert.equal(scan.status, 200);
+        if (scan.data.done) break;
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      assert.ok(scan.data.done);
+      assert.deepEqual(scan.data.projects.map(p => p.sessions.length), [2, 0]);
+      assert.equal((await importApi('scan', { ...scanParams, revision: scan.data.revision })).data.unchanged, true);
+      await importApi('scan/select', null, { key: scanParams.key, checked: true });
+      assert.deepEqual((await importApi('scan/selected', null, { key: scanParams.key })).data.rows.map(p=>p.id), ['planning']);
       const projects = await importApi('projects', { source });
       assert.deepEqual(projects.data.projects.map((project) => project.title), ['Planning', 'Empty']);
       assert.equal((await importApi('sessions', { source })).status, 400);
@@ -627,25 +640,23 @@ test('DSH web-app bridges PTC tools and imports provider history through the bun
 
       const repository = ctx.get('workspaceRegistry');
       const named = await repository.create(workspaceDir, 'My Harness title');
-      const project = await importApi('import/project', null, { source, projectId: 'planning' });
-      assert.equal(project.status, 200);
-      assert.equal(project.data.workspaceId, named.id);
-      assert.equal(project.data.existing, true);
-      assert.equal(named.title, 'My Harness title');
       assert.equal(named.sessionIds.includes(importedId), false);
-      const attached = await importApi('import', null, { ...body, workspaceId: named.id });
-      assert.deepEqual(attached.data, { sessionId: importedId, existing: true, attached: true });
+      const attached = await importApi('import', null, { ...body, projectId:'planning', key:scanParams.key });
+      assert.equal(attached.data.workspaceId, named.id);
+      assert.equal(attached.data.reusedWorkspace, true);
+      assert.equal(named.title, 'My Harness title');
+      assert.deepEqual(attached.data, { workspaceId:named.id, reusedWorkspace:true, sessionId: importedId, existing: true, attached: true });
       assert.deepEqual((await importApi('import', null, { ...body, workspaceId: named.id })).data,
         { sessionId: importedId, existing: true, attached: false });
       assert.equal(named.sessionIds.includes(importedId), true);
-      const emptyWorkspace = await importApi('import/project', null, { source, projectId: 'empty' });
-      assert.equal(emptyWorkspace.status, 200);
-      assert.deepEqual(repository.get(emptyWorkspace.data.workspaceId).sessionIds, []);
-      assert.equal((await importApi('import/project', null, { source, projectId: 'empty' })).data.workspaceId,
-        emptyWorkspace.data.workspaceId);
-      const mismatch = await importApi('import', null, { ...body, workspaceId: emptyWorkspace.data.workspaceId });
+      assert.equal((await importApi('import', null, { source, projectId:'empty', key:scanParams.key })).status, 400);
+      assert.equal((await importApi('import', null, { ...body, projectId:'empty', key:scanParams.key })).status, 400);
+      assert.ok(!await repository.resolveByPath(emptyDir));
+      const otherWorkspace = await repository.create(emptyDir, 'Other');
+      const mismatch = await importApi('import', null, { ...body, workspaceId: otherWorkspace.id });
       assert.notEqual(mismatch.status, 200);
-      assert.deepEqual(repository.get(emptyWorkspace.data.workspaceId).sessionIds, []);
+      assert.deepEqual(otherWorkspace.sessionIds, []);
+      assert.equal((await importApi('scan/close', null, { key: scanParams.key })).status, 200);
 
       assert.deepEqual(reads, [emptySession.id, summary.id]);
       const stored = await ctx.sessionPersistence.open(importedId, 'read');

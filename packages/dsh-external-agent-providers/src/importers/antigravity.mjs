@@ -45,15 +45,17 @@ export function createAntigravitySessionImporter(driver, options = {}) {
     options.sourceDir || process.env.ANTIGRAVITY_HOME || join(homedir(), '.gemini', 'antigravity'),
   );
 
-  async function withAcp(signal, onMessage, action) {
+  async function withAcp(signal, onMessage, action, scanning = false) {
     const binary = driver.getBinaryPath?.();
     if (!binary) throw new Error('Antigravity CLI is unavailable.');
+    const deadline = new AbortController();
     const proc = spawnJsonLineProcess({
       binary,
       args: ['acp'],
-      signal: AbortSignal.any([signal, AbortSignal.timeout(25_000)]),
+      signal: AbortSignal.any([signal, deadline.signal]),
       onMessage: onMessage || (() => {}),
     });
+    const timeout = setTimeout(() => deadline.abort(), 25_000);
     proc.done.catch(() => {});
     try {
       await proc.rpc('initialize', {
@@ -61,8 +63,12 @@ export function createAntigravitySessionImporter(driver, options = {}) {
         clientInfo: { name: 'dsh-external-session-import', version: '1' },
         clientCapabilities: {},
       });
-      return await action(proc.rpc);
+      return await action(scanning ? (...args) => {
+        timeout.refresh();
+        return proc.rpc(...args);
+      } : proc.rpc);
     } finally {
+      clearTimeout(timeout);
       proc.stop();
     }
   }
@@ -72,6 +78,24 @@ export function createAntigravitySessionImporter(driver, options = {}) {
     providerId: driver.provider.id,
     sourceId,
     displayName: driver.provider.displayName,
+
+    async scan({ signal, emit }) {
+      await withAcp(signal, null, async (rpc) => {
+        let cursor;
+        do {
+          signal.throwIfAborted();
+          const page = await rpc('session/list', cursor ? { cursor } : {});
+          for (const item of page.sessions ?? []) {
+            const session = normalizeSession(item);
+            if (session.cwd && session.id) {
+              await emit({ id: session.cwd, title: basename(session.cwd) || session.cwd, path: session.cwd }, session);
+            }
+          }
+          if (!page.nextCursor || page.nextCursor === cursor) break;
+          cursor = page.nextCursor;
+        } while (true);
+      }, true);
+    },
 
     async listProjects({ signal }) {
       return withAcp(signal, null, async (rpc) => {

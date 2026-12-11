@@ -2035,3 +2035,100 @@ test('dsh-external-host-bridge client opens popover menu with details and toggle
     else globalThis.window = prevWindow;
   }
 });
+
+test('catalog exposes partial scans, pages projects and summaries, and reuses scanned metadata', async () => {
+  const { createCatalog, PROJECT_PAGE, SESSION_PAGE } = await import('../packages/dsh-external-session-import/catalog.mjs');
+  const partial = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  const lifetime = new AbortController();
+  const source = { signal: lifetime.signal, importer: {
+    async scan({ emit }) {
+      for (let n = 0; n < PROJECT_PAGE + 3; n++) {
+        const p = { id: String(n), title: String(n), path: '/fixture', invalid: n === 0, existing: false };
+        for (let i = 0; i <= SESSION_PAGE; i++) {
+          await emit(p, { id: String(i), title: String(i), updatedAt: null });
+        }
+        if (n === 1) { partial.resolve(); await resume.promise; }
+      }
+    },
+  } };
+  let described = 0;
+  const catalog = createCatalog(source, p => { described++; return p; }, s => s, lifetime.signal);
+  const view = { offset: 0, projectId: '1', sessionOffset: 0, showInvalid: false };
+  try {
+    const finished = catalog.start(async () => {});
+    await partial.promise;
+    const first = catalog.read(view);
+    assert.equal(first.done, false);
+    assert.deepEqual(first.projects.map(p => p.id), ['1']);
+    assert.equal(first.projects[0].sessions.length, SESSION_PAGE);
+    assert.equal(first.projects[0].moreSessions, true);
+    assert.equal(catalog.read({ ...view, showInvalid: true }).projects[0].id, '0');
+    catalog.select({ checked: true });
+    catalog.select({ project: '1', session: '0', checked: false });
+    resume.resolve();
+    await finished;
+    const full = catalog.read(view);
+    assert.equal(full.done, true);
+    assert.equal(full.projects.length, PROJECT_PAGE);
+    assert.equal(full.chosenProjects, PROJECT_PAGE + 2);
+    assert.equal(full.chosenSessions, (PROJECT_PAGE + 2) * (SESSION_PAGE + 1) - 1);
+    assert.equal(full.fullProjects, PROJECT_PAGE + 1);
+    assert.equal(catalog.selected(0, '1').some(row => row.id === '0'), false);
+    const detached = catalog.read({ ...view, offset: PROJECT_PAGE, sessionOffset: SESSION_PAGE });
+    assert.equal(detached.detached.id, '1');
+    assert.equal(detached.detached.sessions[0].pick, 1);
+    catalog.select({ project: '1', checked: false });
+    assert.equal(catalog.read(view).chosenProjects, PROJECT_PAGE + 1);
+    assert.equal(full.more, true);
+    assert.equal(catalog.read({ ...view, offset: PROJECT_PAGE }).projects.length, 2);
+    assert.deepEqual(catalog.read({ ...view, sessionOffset: SESSION_PAGE }).projects[0].sessions.map(s => s.id), [String(SESSION_PAGE)]);
+    assert.equal(described, PROJECT_PAGE + 3);
+  } finally {
+    resume.resolve();
+    catalog.close();
+  }
+});
+
+test('merged import list groups canonical directories, seeks across sources and keeps selections source-scoped', async () => {
+  const { createCatalog, mergedWindow } = await import('../packages/dsh-external-session-import/catalog.mjs');
+  const lifetime = new AbortController();
+  const entries = ['codex', 'claude'].map((id, idx) => {
+    const source = { id, signal: lifetime.signal, importer: {
+      async scan({ emit }) {
+        for (const path of ['/a/demo','/b/demo']) {
+          const project = { id: id + path, title:'demo', path, invalid:false, existing:false };
+          for (let n = 0; n < 60; n++) {
+            await emit(project, { id:String(n), title:'Same title', updatedAt:2000 - 2*n - idx });
+          }
+        }
+      },
+    } };
+    return { source, catalog:createCatalog(source,p => p,s => s,lifetime.signal) };
+  });
+  try {
+    await Promise.all(entries.map(e => e.catalog.start(async () => {})));
+    for (const {catalog} of entries) catalog.select({ group:'/a/demo', checked:true });
+    entries[0].catalog.select({ project:'codex/a/demo', session:'55', checked:false });
+    const late = mergedWindow(entries,{feedOffset:110,anchor:'/b/demo'});
+    assert.equal(late.total,2);
+    assert.equal(late.feedTotal,242);
+    assert.equal(late.chosen,1);
+    assert.equal(late.anchorStart,121);
+    assert.equal(late.anchorUnit,241);
+    assert.equal(late.startUnit,219);
+    assert.equal(late.totalUnits,482);
+    for (const [feedUnit, startUnit, feedOffset] of [[240,239,120],[241,241,121],[242,242,122],[243,242,122]]) {
+      const window = mergedWindow(entries,{feedUnit});
+      assert.deepEqual([window.startUnit, window.feedOffset],[startUnit,feedOffset]);
+    }
+    assert.deepEqual(late.projects.map(p => p.chosen),[119,0]);
+    assert.deepEqual(late.feed.slice(0,3).map(r => [r.source,r.id,r.pick]),[
+      ['claude','54',1],['codex','55',0],['claude','55',1],
+    ]);
+    assert.equal(late.feed[11].group.path,'/b/demo');
+    assert.equal(mergedWindow(entries.slice(1),{}).projects[0].chosen,60);
+  } finally {
+    for (const entry of entries) entry.catalog.close();
+  }
+});

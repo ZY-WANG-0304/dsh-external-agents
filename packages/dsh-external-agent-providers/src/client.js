@@ -1415,7 +1415,8 @@ window.__ModuleLoader__.load({
 
 
     return {
-        inject: ['slots', 'locale', 'sessions', 'modelDirectories'],
+      EngineGlyph,
+      inject: ['slots', 'locale', 'sessions', 'modelDirectories'],
       apply(ctx) {
         const driversStore = createDriversStore();
         driversStore.refresh();
