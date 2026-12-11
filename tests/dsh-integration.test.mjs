@@ -868,7 +868,7 @@ test('Third-party zero-@deepseek-ai driver plugin + TurnContributor LIFO cleanup
       assert.ok(ctx.llm.listProviders().some((p) => p.id === 'local-codex'));
       assert.deepEqual(driverEvents, [
         { action: 'registered', driverId: 'opencode', providerId: 'local-opencode' },
-        { action: 'models-updated', driverId: 'opencode', providerId: 'local-opencode' },
+        { action: 'models-updated', changed: true, driverId: 'opencode', providerId: 'local-opencode' },
         { action: 'unregistered', driverId: 'opencode', providerId: 'local-opencode' },
       ]);
 
@@ -1870,7 +1870,7 @@ test('registry validates iconUrl/iconSvg caps, external-driver accepts notice te
 test('refreshDriverModels enforces cooldown & in-flight dedup, supports force, and updates routes', async () => {
   const root = mkdtempSync(join(tmpdir(), 'dsh-hybrid-refresh-'));
   try {
-    const ctx = await createRuntimeContext(root);
+    const { ctx } = await bootTestHarness(root, join(root, 'sessions'));
     try {
       let probeCount = 0;
       let cancelledCount = 0;
@@ -1885,7 +1885,6 @@ test('refreshDriverModels enforces cooldown & in-flight dedup, supports force, a
       });
 
       const disposeDriver = ctx.externalAgents.registerDriver(
-        ctx,
         {
           contractVersion: 1,
           id: 'refreshable-driver',
@@ -1968,7 +1967,6 @@ test('refreshDriverModels enforces cooldown & in-flight dedup, supports force, a
       let warmAsyncUpdate = null;
       let warmDone = null;
       const disposeWarm = ctx.externalAgents.registerDriver(
-        ctx,
         {
           contractVersion: 1,
           id: 'warm-cache-driver',
@@ -2011,7 +2009,6 @@ test('refreshDriverModels enforces cooldown & in-flight dedup, supports force, a
       // 3. Unavailable drivers (!isAvailable()) must be skipped and never stuck refreshing.
       let unavailableProbes = 0;
       const disposeUnavailable = ctx.externalAgents.registerDriver(
-        ctx,
         {
           contractVersion: 1,
           id: 'missing-cli-driver',
