@@ -2,6 +2,7 @@ window.__ModuleLoader__.load({
   id: 'dsh-external-session-import',
   factory(require) {
     const { createElement: h, Fragment, useEffect, useLayoutEffect, useId, useRef, useState } = require('react');
+    const { createPortal } = require('react-dom');
     const { createSnapshotStore } = require('@deepseek-ai/dsh-client-store');
     const {
       Button,
@@ -9,7 +10,6 @@ window.__ModuleLoader__.load({
       IconCloseOutlineRegular,
       IconDownloadOutlineRegular,
       IconLoadingOutlineRegular,
-      MenuItemButton,
       Modal,
       Tag,
     } = require('@deepseek-ai/dsh-client-ui-primitives');
@@ -208,7 +208,7 @@ window.__ModuleLoader__.load({
       return {element,page,onScroll,jump,failure};
     }
 
-    function ImportDialog({ initialSourceId, openSession, openWorkspace, close }) {
+    function ImportDialog({ initialSourceId, workspace, openSession, openWorkspace, close }) {
       const heading = useId();
       const [sources, setSources] = useState([]);
       const [focusedPath, setFocusedPath] = useState('');
@@ -223,6 +223,14 @@ window.__ModuleLoader__.load({
       const work = useRef(null);
       const isChinese = document.documentElement.lang.toLowerCase().startsWith('zh');
       const t = (en, zh) => isChinese ? zh : en;
+      const title = workspace
+        ? t(`Import external sessions into “${workspace.displayTitle}”`, `导入外部会话到 「${workspace.displayTitle}」`)
+        : t('Import external projects and sessions', '导入外部项目与会话');
+
+      const description = workspace
+        ? t(`Select sessions from other agents in this directory to import into the “${workspace.displayTitle}” workspace.`,
+          `选择其他 Agent 在此目录下的历史会话，导入到「${workspace.displayTitle}」工作区。`)
+        : t('Existing workspaces are reused by directory.', '同目录的工作区会自动复用。');
 
       async function run(kind, action) {
         work.current?.abort();
@@ -265,6 +273,7 @@ window.__ModuleLoader__.load({
         const controller = new AbortController();
         scan.controller = controller;
         const params = { source: id, key: scan.key, status: '1', resume: scan.started ? '1' : '0', revision: scan.revision ?? '' };
+        if (workspace) params.workspaceId = workspace.workspaceId;
         await request('scan', { params, signal: controller.signal }).then(page => {
           if (controller.signal.aborted) return;
           scan.started = true;
@@ -523,14 +532,14 @@ window.__ModuleLoader__.load({
       return h(Modal, {
         open: true,
         headless: true,
-        title: t('Import external projects and sessions', '导入外部项目与会话'),
+        title,
         className: 'dsh-import-modal',
         onClose() { if (!saving) close(); },
       }, h('div', { className: 'dsh-import-content' },
         h('header', { className: 'dsh-import-header' },
           h('div', { className: 'dsh-import-header-copy' },
-            h('h2', { id: heading }, t('Import external projects and sessions', '导入外部项目与会话')),
-            h('p', null, t('Existing workspaces are reused by directory.', '同目录的工作区会自动复用。'))),
+            h('h2', { id: heading }, title),
+            h('p', null, description)),
           h('button', { type: 'button', className: 'dsh-import-close', 'aria-label': t('Close dialog', '关闭弹窗'),
             onClick: close, disabled: saving }, h(IconCloseOutlineRegular, { size: 16, 'aria-hidden': true }))),
         h('div', { className: 'dsh-import-columns' },
@@ -628,22 +637,49 @@ window.__ModuleLoader__.load({
                   ready ? t('Done', '完成') : t('Close', '关闭')),
                 h(Button, { variant: 'primary', disabled: Boolean(loading) || pendingChoice > 0 || sources.some(item => item.bulk && item.scanning) || !chosenCount, onClick: confirm },
                   saving ? t('Importing…', '导入中…') : retry ? t(`Retry ${retryCount} failures`, `重试 ${retryCount} 项失败`)
-                    : chosenCount ? t(`Import ${chosenCount} projects`, `导入 ${chosenCount} 个项目`) : t('Import', '导入'))),
+                    : selectedCount ? t(`Import ${selectedCount} session${selectedCount === 1 ? '' : 's'}`, `导入 ${selectedCount} 条会话`) : t('Import', '导入'))),
           ),
         ),
       ));
     }
 
-    function ImportMenuItem({ onDismiss, openImport }) {
-      const label = document.documentElement.lang.toLowerCase().startsWith('zh')
-        ? '导入外部会话' : 'Import external session';
-      return h(MenuItemButton, {
-        icon: h(IconDownloadOutlineRegular, { size: 16, 'aria-hidden': true }),
-        onSelect() {
-          onDismiss();
-          openImport();
-        },
-      }, label);
+    function importLabel() {
+      return document.documentElement.lang.toLowerCase().startsWith('zh')
+        ? '导入外部会话' : 'Import external sessions';
+    }
+
+    // The workspace header has a DOM marker but does not expose an action slot.
+    function HeaderAction({ addLabel, openImport }) {
+      const [placement, setPlacement] = useState(null);
+      useLayoutEffect(() => {
+        const mount = document.createElement('span');
+        mount.dataset.externalSessionImport = '';
+        mount.style.display = 'contents';
+        const style = document.createElement('style');
+        style.textContent = '[data-sidebar-workspace-header]:not(:has(input[tabindex="0"])) div:has(> [data-external-session-import]){max-width:none}';
+        mount.append(style);
+        let anchor;
+        function sync() {
+          if (anchor?.isConnected && anchor.previousSibling === mount) return;
+          const add = [...document.querySelectorAll('[data-sidebar-workspace-header] button[aria-label]')]
+            .find(button => button.getAttribute('aria-label') === addLabel());
+          anchor = add;
+          if (!add) {
+            mount.remove();
+            setPlacement(null);
+            return;
+          }
+          if (mount.nextSibling !== add) add.before(mount);
+          setPlacement(previous => previous?.className === add.className ? previous : { mount, className: add.className });
+        }
+        sync();
+        const observer = new MutationObserver(sync);
+        observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['aria-label'] });
+        return () => { observer.disconnect(); mount.remove(); };
+      }, [addLabel]);
+      return placement && createPortal(h('button', {
+        type: 'button', className: placement.className, title: importLabel(), 'aria-label': importLabel(), onClick: openImport,
+      }, h(IconDownloadOutlineRegular, { size: 16, 'aria-hidden': true })), placement.mount);
     }
 
     function ImportOverlay({ useImportState, openSession, openWorkspace, closeImport }) {
@@ -653,6 +689,7 @@ window.__ModuleLoader__.load({
         h(ImportDialog, {
           key: state.requestId || 0,
           initialSourceId: state.sourceId || null,
+          workspace: state.workspace,
           openSession,
           openWorkspace,
           close: closeImport,
@@ -662,14 +699,14 @@ window.__ModuleLoader__.load({
 
     return {
       name: 'external-agent-session-import-client',
-      inject: ['slots', 'uiWorkspace'],
+      inject: ['slots', 'uiWorkspace', 'contextMenus', 'locale'],
       apply(ctx) {
         let requestSeq = 0;
         const importState = createSnapshotStore({ open: false, sourceId: null, requestId: 0 });
-        const openImport = (sourceId = null) => {
+        const openImport = (sourceId = null, workspace = null) => {
           requestSeq += 1;
           importState.set({
-            open: true,
+            open: true, workspace,
             sourceId: typeof sourceId === 'string' && sourceId.trim() ? sourceId.trim() : null,
             requestId: requestSeq,
           });
@@ -688,11 +725,21 @@ window.__ModuleLoader__.load({
             return () => window.removeEventListener(OPEN_IMPORT_EVENT, onOpen);
           }, 'external-agent-session-import: open event listener');
         }
-        ctx.slots.inject('sidebar.panellist.actions', () => ctx.slots.register({
-          name: 'sidebar.panellist.actions',
-          id: 'external-agent-session-import',
-          inject: () => ({ openImport: () => openImport(null) }),
-        }, ImportMenuItem));
+        const menuId = 'external-agent-session-import';
+        ctx.slots.inject('contextMenu.icon', () => ctx.slots.register({
+          name: 'contextMenu.icon', key: menuId,
+        }, IconDownloadOutlineRegular));
+        ctx.effect(() => ctx.contextMenus.register({
+          id: menuId, target: 'workspace', order: 225,
+          resolve: ({ workspaceId, displayTitle }) => [{
+            id: menuId, label: importLabel(), icon: { key: menuId },
+            run: () => openImport(null, { workspaceId, displayTitle }),
+          }],
+        }), 'external-agent-session-import: workspace menu');
+        const headerProps = { addLabel: () => ctx.locale.bind('workspace')('workspace.add'), openImport: () => openImport() };
+        ctx.slots.inject('shell.overlay', () => ctx.slots.register({
+          name: 'shell.overlay', id: 'external-session-import-header', inject: () => headerProps,
+        }, HeaderAction));
         ctx.slots.inject('shell.overlay', () => ctx.slots.register({
           name: 'shell.overlay',
           id: 'external-agent-session-import',
