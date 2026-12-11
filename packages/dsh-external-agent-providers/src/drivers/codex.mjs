@@ -206,7 +206,6 @@ export function createCodexDriver(options = {}) {
     ui: {
       shortLabel: 'Codex',
       iconKey: 'codex',
-      order: 10,
     },
     capabilities: {
       resume: true,

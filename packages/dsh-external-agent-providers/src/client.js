@@ -49,7 +49,8 @@ window.__ModuleLoader__.load({
         'models.syncing': '同步模型中…',
         'settings.nav': '外部智能体',
         'settings.title': '外部智能体',
-        'settings.intro': '管理已接入的外部编码智能体 Provider、CLI 路径与模型目录。',
+        'settings.reorder': '调整 {name} 的顺序，上下方向键也可移动',
+        'settings.intro': '拖动卡片可调整 Agent 选择框和模型分组的顺序。',
         'settings.connectMore': '如何接入更多外部智能体',
         'settings.refreshAll': '刷新全部模型',
         'settings.refreshing': '刷新中…',
@@ -95,7 +96,8 @@ window.__ModuleLoader__.load({
         'models.syncing': 'Syncing models…',
         'settings.nav': 'External Agents',
         'settings.title': 'External Agents',
-        'settings.intro': 'Manage connected external coding agent providers, CLI binary paths, and model catalogs.',
+        'settings.reorder': 'Reorder {name}. Use the up and down arrow keys to move.',
+        'settings.intro': 'Drag cards to reorder agents in the selector and model list.',
         'settings.connectMore': 'How to add more external agents',
         'settings.refreshAll': 'Refresh all models',
         'settings.refreshing': 'Refreshing…',
@@ -181,6 +183,10 @@ window.__ModuleLoader__.load({
       '.dsh-ext-settings-link:focus-visible,.dsh-ext-settings-btn:focus-visible,.dsh-ext-settings-switch:focus-visible{outline:none;box-shadow:0 0 0 2px var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary,#4d6bfe))}',
       '.dsh-ext-settings-link svg{width:12px;height:12px;flex:none}',
       '.dsh-ext-settings-list{list-style:none;margin:4px 0 0;padding:0;display:flex;flex-direction:column;gap:8px}',
+      '.dsh-ext-settings-grip{border:0;padding:2px;background:none;color:var(--dsw-alias-label-tertiary);font-size:18px;line-height:24px;cursor:grab}',
+      '.dsh-ext-settings-grip:active{cursor:grabbing}',
+      '.dsh-ext-settings-card[data-drop=before]{box-shadow:0 -3px var(--dsw-alias-state-business-primary,#4d6bfe)}',
+      '.dsh-ext-settings-card[data-drop=after]{box-shadow:0 3px var(--dsw-alias-state-business-primary,#4d6bfe)}',
       '.dsh-ext-settings-card{border:0.5px solid var(--dsw-alias-settings-card-stroke,var(--dsw-alias-border-l2));background:var(--dsw-alias-settings-card-fill,var(--dsw-alias-bg-secondary));border-radius:var(--dsw-radius-xl,12px);padding:12px 14px;display:flex;flex-direction:column;gap:10px}',
       '.dsh-ext-settings-card[data-disabled="true"]{opacity:0.72}',
       '.dsh-ext-settings-row{display:flex;align-items:center;justify-content:space-between;gap:10px}',
@@ -690,7 +696,17 @@ window.__ModuleLoader__.load({
         }
       }, [canSwitch, open]);
 
-      if (!available || !directory || !driversLoaded || !currentEngine) return null;
+      // Scope the prefix to model rows with a known native provider ID. Names can
+      // be localized or shared by a native provider and an external driver.
+      const nativeHeadings = driversLoaded && typeof CSS !== 'undefined'
+        ? nativeGroups.map(group =>
+            `[data-menu-group]:has(> [role="menuitemradio"] [data-provider-id="${CSS.escape(group.id)}"][data-model-id]) > [data-menu-group-heading]::before`)
+        : [];
+      const headingStyle = nativeHeadings.length
+        ? h('style', null, nativeHeadings.join(',\n') + ' { content: "Harness · "; }')
+        : null;
+
+      if (!available || !directory || !driversLoaded || !currentEngine) return headingStyle;
 
       const handleSelectById = async (id) => {
         setOpen(false);
@@ -750,7 +766,7 @@ window.__ModuleLoader__.load({
           : buttonEl;
 
       if (!canSwitch) {
-        return h('div', { className: 'dsh-ext-engine-root' }, anchorEl);
+        return h('div', { className: 'dsh-ext-engine-root' }, headingStyle, anchorEl);
       }
 
       const hasNativeChoice = engineChoices.some((item) => item.key === 'native');
@@ -784,6 +800,7 @@ window.__ModuleLoader__.load({
           portal: true,
           anchor: anchorEl,
         }),
+        headingStyle,
       );
     }
 
@@ -1064,6 +1081,9 @@ window.__ModuleLoader__.load({
         {
           className: 'dsh-ext-settings-card',
           'data-dsh-external-provider': driver.id,
+          'data-drop': props.dropPosition,
+          onDragOver: event => props.onDragOver(event, driver.id),
+          onDrop: event => props.onDrop(event, driver.id),
           'data-disabled': enabled ? undefined : 'true',
         },
         h(
@@ -1071,7 +1091,17 @@ window.__ModuleLoader__.load({
           { className: 'dsh-ext-settings-row' },
           h(
             'div',
-            { className: 'dsh-ext-settings-identity' },
+            { className: 'dsh-ext-settings-identity', draggable: !props.reordering,
+              onDragStart: event => props.onDragStart(event, driver.id), onDragEnd: props.onDragEnd },
+            h('button', {
+              type: 'button', className: 'dsh-ext-settings-grip', disabled: props.reordering,
+              'aria-label': t('settings.reorder', { name: driver.displayName }), title: t('settings.reorder', { name: driver.displayName }),
+              onKeyDown: event => {
+                if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return;
+                event.preventDefault();
+                props.onStep(driver.id, event.key === 'ArrowUp' ? -1 : 1);
+              },
+            }, '⠿'),
             h(
               'span',
               { className: 'dsh-ext-settings-glyph', 'aria-hidden': 'true' },
@@ -1333,6 +1363,32 @@ window.__ModuleLoader__.load({
       }, [driversStore]);
 
       const drivers = Array.isArray(driversSnapshot.drivers) ? driversSnapshot.drivers : [];
+      const dragging = React.useRef(null);
+      const [drop, setDrop] = React.useState(null);
+      const [reordering, setReordering] = React.useState(false);
+      const [reorderError, setReorderError] = React.useState('');
+
+      const move = async (id, targetId, position) => {
+        if (reordering || !targetId || id === targetId) return;
+        setReordering(true);
+        setReorderError('');
+        try {
+          await updateDriverConfigRequest(id, { move: { targetId, position } });
+          await driversStore.refresh();
+        } catch (error) {
+          setReorderError(translate('settings.saveFailed', { reason: error.message }));
+        } finally {
+          setReordering(false);
+        }
+      };
+      const dropPosition = event => {
+        const rect = event.currentTarget.getBoundingClientRect();
+        return event.clientY < rect.top + rect.height / 2 ? 'before' : 'after';
+      };
+      const endDrag = () => {
+        dragging.current = null;
+        setDrop(null);
+      };
       const anyRefreshing = Boolean(driversSnapshot.refreshing);
       const anyRefreshable = drivers.some((d) => d && d.enabled !== false && d.available);
 
@@ -1386,6 +1442,7 @@ window.__ModuleLoader__.load({
             ),
           ),
         ),
+        reorderError ? h('p', { role: 'alert' }, reorderError) : null,
         !driversSnapshot.loaded
           ? h('div', { className: 'dsh-ext-settings-empty' }, translate('settings.loading'))
           : drivers.length === 0
@@ -1393,7 +1450,7 @@ window.__ModuleLoader__.load({
             : h(
                 'ul',
                 { className: 'dsh-ext-settings-list' },
-                drivers.map((driver) =>
+                drivers.map((driver, index) =>
                   h(ExternalAgentProviderCard, {
                     key: driver.id,
                     driver,
@@ -1401,6 +1458,28 @@ window.__ModuleLoader__.load({
                     t: translate,
                     uid: uidRef.current,
                     onCloseSettings: close,
+                    reordering,
+                    dropPosition: drop?.id === driver.id ? drop.position : undefined,
+                    onDragStart: (event, id) => {
+                      dragging.current = id;
+                      event.dataTransfer.effectAllowed = 'move';
+                      event.dataTransfer.setData('text/plain', id);
+                      event.dataTransfer.setDragImage(event.currentTarget.closest('li'), 20, 20);
+                    },
+                    onDragEnd: endDrag,
+                    onDragOver: (event, id) => {
+                      if (!dragging.current || dragging.current === id) return;
+                      event.preventDefault();
+                      const position = dropPosition(event);
+                      if (drop?.id !== id || drop.position !== position) setDrop({ id, position });
+                    },
+                    onDrop: (event, id) => {
+                      if (!dragging.current) return;
+                      event.preventDefault();
+                      void move(dragging.current, id, dropPosition(event));
+                      endDrag();
+                    },
+                    onStep: (id, step) => void move(id, drivers[index + step]?.id, step < 0 ? 'before' : 'after'),
                   }),
                 ),
               ),

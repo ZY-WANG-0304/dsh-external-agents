@@ -147,7 +147,6 @@ interface ExternalAgentDriver {
     iconKey?: 'codex' | 'claude' | 'antigravity'; // Optional built-in icon key
     iconUrl?: string; // Safe base64 raster data URL (png/jpeg/webp, <= 64 KB)
     iconSvg?: string; // Safe standalone `<svg ...>...</svg>` string (<= 64 KB)
-    order?: number; // Sort order in engine switcher & settings (default: 100)
   };
   capabilities?: {
     resume?: boolean; // Supports resuming prior CLI threads (default: true)

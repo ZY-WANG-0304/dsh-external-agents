@@ -149,6 +149,15 @@ test('DSH app-boot loads dsh-external-agents over @deepseek-ai/dsh-base without 
       assert.ok(providerIds.includes('local-claude'));
       assert.ok(providerIds.includes('local-antigravity'));
 
+      for (const [position, expected] of [
+        ['before', ['local-claude', 'local-codex', 'local-antigravity']],
+        ['after', ['local-codex', 'local-claude', 'local-antigravity']],
+      ]) {
+        ctx.externalAgents.moveDriver('claude', 'codex', position);
+        assert.deepEqual(ctx.externalAgents.listDrivers().map(driver => driver.providerId), expected);
+        assert.deepEqual(ctx.llm.listProviders().slice(-3).map(provider => provider.id), expected);
+      }
+
       const parentURL = pathToFileURL(join(profileDir, 'package.json')).href;
       for (const [specifier, expectedEn, expectedZh] of [
         ['dsh-external-agent-providers', 'External Agent Engine Switcher UI', '外部编码引擎切换 UI'],
@@ -349,6 +358,10 @@ test('ExternalAgentsService persists provider config overrides and hot-toggles L
 
     assert.equal(llm1.listProviders().some((p) => p.id === 'local-mock-cli'), true);
 
+    const anotherDriver = { contractVersion: 1, id: 'other', provider: { id: 'local-other', displayName: 'Other' }, startTurn() {} };
+    ext1.registerDriver(anotherDriver, { discoverOnStart: false });
+    ext1.moveDriver('other', 'mock-cli', 'before');
+
     // Disable provider -> route removed immediately and persisted to disk
     const disabled = ext1.updateDriverConfig('mock-cli', { enabled: false });
     assert.equal(disabled.enabled, false);
@@ -395,6 +408,8 @@ test('ExternalAgentsService persists provider config overrides and hot-toggles L
     await ctx2.plugin(ExternalAgentsService).await();
     const ext2 = ctx2.get('externalAgents');
     ext2.registerDriver(makeMockDriver(), { discoverOnStart: false, exposeUnavailable: false });
+    ext2.registerDriver(anotherDriver, { discoverOnStart: false });
+    assert.deepEqual(ext2.listDrivers().map(driver => driver.id), ['other', 'mock-cli']);
     const reloaded = ext2.listDrivers().find((d) => d.id === 'mock-cli');
     assert.equal(reloaded.configuredBinaryPath, '/opt/custom/mock-cli');
     assert.equal(reloaded.binaryPath, '/opt/custom/mock-cli');
