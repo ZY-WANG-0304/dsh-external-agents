@@ -322,6 +322,7 @@ window.__ModuleLoader__.load({
       const listeners = new Set();
       const inflightReads = new Map();
       const versionBySessionId = new Map();
+      const pendingWritesBySessionId = new Map();
 
       const nextVersion = (sessionId) => {
         const next = (versionBySessionId.get(sessionId) || 0) + 1;
@@ -361,7 +362,10 @@ window.__ModuleLoader__.load({
         if (typeof window === 'undefined' || typeof window.fetch !== 'function') {
           return Promise.resolve(null);
         }
-        if (inflightReads.has(sessionId)) return inflightReads.get(sessionId);
+        const existingRead = inflightReads.get(sessionId);
+        if (existingRead && isCurrentVersion(sessionId, existingRead.version)) {
+          return existingRead.promise;
+        }
         const reqVersion = nextVersion(sessionId);
         updateSnapshot((prev) => ({
           ...prev,
@@ -424,13 +428,16 @@ window.__ModuleLoader__.load({
             return null;
           })
           .finally(() => {
-            inflightReads.delete(sessionId);
-            updateSnapshot((prev) => ({
-              ...prev,
-              loadingToolsBySessionId: { ...prev.loadingToolsBySessionId, [sessionId]: false },
-            }));
+            const currentRead = inflightReads.get(sessionId);
+            if (currentRead && currentRead.version === reqVersion) {
+              inflightReads.delete(sessionId);
+              updateSnapshot((prev) => ({
+                ...prev,
+                loadingToolsBySessionId: { ...prev.loadingToolsBySessionId, [sessionId]: false },
+              }));
+            }
           });
-        inflightReads.set(sessionId, req);
+        inflightReads.set(sessionId, { version: reqVersion, promise: req });
         return req;
       };
 
@@ -438,6 +445,7 @@ window.__ModuleLoader__.load({
         if (typeof sessionId !== 'string' || !sessionId.trim()) return null;
         if (typeof window === 'undefined' || typeof window.fetch !== 'function') return null;
         const reqVersion = nextVersion(sessionId);
+        pendingWritesBySessionId.set(sessionId, (pendingWritesBySessionId.get(sessionId) || 0) + 1);
         const previousOverride = snapshot.bySessionId[sessionId];
         const optimistic = normalizeState(patch, currentState || previousOverride);
         updateSnapshot((prev) => ({
@@ -481,7 +489,6 @@ window.__ModuleLoader__.load({
             },
             globalEnabled:
               typeof payload.globalEnabled === 'boolean' ? payload.globalEnabled : prev.globalEnabled,
-            pendingBySessionId: { ...prev.pendingBySessionId, [sessionId]: false },
             errorBySessionId: { ...prev.errorBySessionId, [sessionId]: null },
           }));
           return payload;
@@ -495,11 +502,21 @@ window.__ModuleLoader__.load({
             return {
               ...prev,
               bySessionId: nextBySession,
-              pendingBySessionId: { ...prev.pendingBySessionId, [sessionId]: false },
               errorBySessionId: { ...prev.errorBySessionId, [sessionId]: message },
             };
           });
           return null;
+        } finally {
+          const remaining = Math.max(0, (pendingWritesBySessionId.get(sessionId) || 1) - 1);
+          if (remaining === 0) {
+            pendingWritesBySessionId.delete(sessionId);
+            updateSnapshot((prev) => ({
+              ...prev,
+              pendingBySessionId: { ...prev.pendingBySessionId, [sessionId]: false },
+            }));
+          } else {
+            pendingWritesBySessionId.set(sessionId, remaining);
+          }
         }
       };
 
@@ -696,11 +713,11 @@ window.__ModuleLoader__.load({
       const globalEnabled = sessionBridgeState.globalEnabled !== false;
 
       const effectiveSource =
-        pending && localBridge
+        localBridge && typeof localBridge === 'object'
           ? localBridge
           : projectedBridge && typeof projectedBridge === 'object'
             ? projectedBridge
-            : localBridge;
+            : undefined;
       const sessionBridgeEnabled = effectiveSource?.enabled !== false;
       const hostContextEnabled = effectiveSource?.hostContext !== false;
       const disabledTools = Array.isArray(effectiveSource?.disabledTools)

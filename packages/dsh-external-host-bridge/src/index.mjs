@@ -440,13 +440,13 @@ export class ExternalHostBridgeService extends Service {
         const activeMcpTools = [];
         const activeMcpToDsh = new Map();
         const activeDshToMcp = new Map();
-        if (driverSupportsMcp) {
-          for (const mcpTool of catalog.mcpTools) {
-            const dshName = catalog.mcpToDsh.get(mcpTool.name) || mcpTool.name;
-            if (disabledSet.has(dshName)) continue;
+        for (const mcpTool of catalog.mcpTools) {
+          const dshName = catalog.mcpToDsh.get(mcpTool.name) || mcpTool.name;
+          if (disabledSet.has(dshName)) continue;
+          activeMcpToDsh.set(mcpTool.name, dshName);
+          activeDshToMcp.set(dshName, mcpTool.name);
+          if (driverSupportsMcp) {
             activeMcpTools.push(mcpTool);
-            activeMcpToDsh.set(mcpTool.name, dshName);
-            activeDshToMcp.set(dshName, mcpTool.name);
           }
         }
         const cwd =
@@ -632,6 +632,12 @@ export class ExternalHostBridgeService extends Service {
     const hasEnabled = typeof body.enabled === 'boolean';
     const hasHostContext = typeof body.hostContext === 'boolean';
     const hasDisabledTools = Array.isArray(body.disabledTools);
+    if (body.disabledTools !== undefined && !hasDisabledTools) {
+      return Response.json(
+        { error: 'disabledTools must be an array of strings (max 512 items)' },
+        { status: 400 },
+      );
+    }
     if (!hasEnabled && !hasHostContext && !hasDisabledTools) {
       return Response.json(
         { error: 'At least one of enabled, hostContext, or disabledTools must be provided' },
