@@ -1726,3 +1726,312 @@ test('settings.section & settings.section.icon render connected providers and po
     else globalThis.window = prevWindow;
   }
 });
+
+test('dsh-external-host-bridge client opens popover menu with details and toggles per-session bridge', async () => {
+  const clientSource = readFileSync(
+    new URL('../packages/dsh-external-host-bridge/src/client.js', import.meta.url),
+    'utf8',
+  );
+
+  const registeredSlots = new Map();
+  const fetchCalls = [];
+  let stateSlots = [];
+  let stateCursor = 0;
+  let sessionStateOnServer = {
+    enabled: true,
+    hostContext: true,
+    disabledTools: [],
+  };
+  const candidateTools = [
+    { name: 'skill', mcpName: 'skill', category: 'skill', description: 'Load a Harness skill' },
+    { name: 'schedule_create', mcpName: 'schedule_create', category: 'schedule', description: 'Create a scheduled task' },
+  ];
+
+  const fakeReact = {
+    createElement: (type, props, ...children) => ({
+      type,
+      props: props || {},
+      children: children.flat().filter((c) => c !== null && c !== undefined && c !== false),
+    }),
+    useState: (initial) => {
+      const idx = stateCursor++;
+      if (!(idx in stateSlots)) {
+        stateSlots[idx] = typeof initial === 'function' ? initial() : initial;
+      }
+      const setState = (next) => {
+        stateSlots[idx] = typeof next === 'function' ? next(stateSlots[idx]) : next;
+      };
+      return [stateSlots[idx], setState];
+    },
+    useEffect: () => {},
+    useSyncExternalStore: (_sub, getSnapshot) => getSnapshot(),
+  };
+
+  const fakePrimitives = {
+    Tooltip: (props, ...children) => ({
+      type: 'Tooltip',
+      props: props || {},
+      children: [props?.children, ...children].flat().filter(Boolean),
+    }),
+    Menu: (props, ...children) => ({
+      type: 'Menu',
+      props: { open: props?.open },
+      children: [props?.anchor, props?.open ? props?.children : null, ...(props?.open ? children : [])]
+        .flat()
+        .filter(Boolean),
+    }),
+    Switch: ({ checked, disabled, onChange, label }) => ({
+      type: 'Switch',
+      props: { role: 'switch', checked, disabled, onChange, 'aria-label': label },
+      children: [],
+    }),
+  };
+
+  const sessionsListeners = new Set();
+  let sessionsSnapshot = {
+    byId: {
+      'session-1': {
+        id: 'session-1',
+        projectionValues: {
+          agentPreset: 'standard',
+          externalHostBridge: { enabled: true },
+        },
+      },
+    },
+  };
+
+  const prevWindow = globalThis.window;
+  try {
+    globalThis.window = {
+      location: { href: 'http://localhost:3000/' },
+      fetch: async (url, init = {}) => {
+        fetchCalls.push({ url: String(url), init });
+        const urlStr = String(url);
+        if (urlStr.includes('/api/dsh-external-agents/drivers')) {
+          return {
+            ok: true,
+            json: async () => ({
+              drivers: [
+                {
+                  id: 'codex',
+                  providerId: 'local-codex',
+                  displayName: 'Codex',
+                  shortLabel: 'Codex',
+                  capabilities: { mcpServers: true, systemPromptAppend: true },
+                },
+              ],
+            }),
+          };
+        }
+        if (urlStr.includes('/api/dsh-external-agents/host-bridge/session')) {
+          if ((init.method || 'GET').toUpperCase() === 'POST') {
+            const body = JSON.parse(init.body);
+            sessionStateOnServer = {
+              enabled: typeof body.enabled === 'boolean' ? body.enabled : sessionStateOnServer.enabled,
+              hostContext:
+                typeof body.hostContext === 'boolean'
+                  ? body.hostContext
+                  : sessionStateOnServer.hostContext,
+              disabledTools: Array.isArray(body.disabledTools)
+                ? body.disabledTools
+                : sessionStateOnServer.disabledTools,
+            };
+            sessionsSnapshot = {
+              byId: {
+                'session-1': {
+                  id: 'session-1',
+                  projectionValues: {
+                    agentPreset: 'standard',
+                    externalHostBridge: { ...sessionStateOnServer },
+                  },
+                },
+              },
+            };
+            for (const cb of sessionsListeners) cb();
+            return {
+              ok: true,
+              json: async () => ({
+                sessionId: body.sessionId,
+                ...sessionStateOnServer,
+                tools: candidateTools.map((tool) => ({
+                  ...tool,
+                  enabled: !sessionStateOnServer.disabledTools.includes(tool.name),
+                })),
+                hostContextPreview: '<dsh-host-environment>\nHost runtime: preset=standard\n</dsh-host-environment>',
+                globalEnabled: true,
+              }),
+            };
+          }
+          return {
+            ok: true,
+            json: async () => ({
+              sessionId: 'session-1',
+              ...sessionStateOnServer,
+              tools: candidateTools.map((tool) => ({
+                ...tool,
+                enabled: !sessionStateOnServer.disabledTools.includes(tool.name),
+              })),
+              hostContextPreview: '<dsh-host-environment>\nHost runtime: preset=standard\n</dsh-host-environment>',
+              globalEnabled: true,
+            }),
+          };
+        }
+        return { ok: false, status: 404, json: async () => ({}) };
+      },
+      __ModuleLoader__: {
+        load(def) {
+          const plugin = def.factory((mod) => {
+            if (mod === 'react') return fakeReact;
+            if (mod === '@deepseek-ai/dsh-client-ui-primitives') return fakePrimitives;
+            throw new Error(`Unexpected require: ${mod}`);
+          });
+          plugin.apply({
+            effect: () => () => {},
+            locale: { register: () => () => {} },
+            slots: {
+              inject: (_name, cb) => cb(),
+              register: (meta, Comp) => {
+                registeredSlots.set(meta.name, { meta, Comp });
+                return () => {};
+              },
+            },
+            sessions: {
+              subagentAddress: () => undefined,
+              list: {
+                getSnapshot: () => sessionsSnapshot,
+                subscribe: (cb) => {
+                  sessionsListeners.add(cb);
+                  return () => sessionsListeners.delete(cb);
+                },
+              },
+            },
+            modelDirectories: {
+              directoryFor: () => ({
+                store: {
+                  getSnapshot: () => ({ current: { provider: 'local-codex', model: 'gpt-5.4' }, groups: [] }),
+                  subscribe: () => () => {},
+                },
+                load: async () => {},
+              }),
+            },
+          });
+        },
+      },
+    };
+
+    new Function(clientSource)();
+    const dockSlot = registeredSlots.get('conversation.composer.dock');
+    assert.ok(dockSlot, 'conversation.composer.dock must be registered');
+    const injected = dockSlot.meta.inject('session-1');
+    await injected.driversStore.refresh();
+
+    const render = () => {
+      stateCursor = 0;
+      return dockSlot.Comp({ ...injected, t: (k) => k });
+    };
+    const findNodes = (node, pred, acc = []) => {
+      if (!node || typeof node !== 'object') return acc;
+      if (typeof node.type === 'function') {
+        return findNodes(node.type({ ...node.props, children: node.children }), pred, acc);
+      }
+      if (pred(node)) acc.push(node);
+      for (const child of node.children || []) findNodes(child, pred, acc);
+      return acc;
+    };
+
+    // Closed initially; click trigger to open popover menu
+    let tree = render();
+    const trigger = findNodes(tree, (n) => n.props?.['data-dsh-host-bridge-hint'] === 'true')[0];
+    assert.ok(trigger);
+    assert.equal(trigger.props['data-bridge-mode'], 'standard');
+    assert.equal(trigger.props['data-bridge-enabled'], 'true');
+    assert.equal(findNodes(tree, (n) => n.props?.['data-dsh-host-bridge-popover'] === 'true').length, 0);
+
+    trigger.props.onClick();
+    tree = render();
+    await injected.sessionBridgeStore.loadSession('session-1');
+    tree = render();
+    const popover = findNodes(tree, (n) => n.props?.['data-dsh-host-bridge-popover'] === 'true')[0];
+    assert.ok(popover, 'clicking trigger should open popover menu');
+
+    // Host context card is separated from Bridged tools and can expand to show live content preview
+    const previewToggle = findNodes(
+      popover,
+      (n) => n.props?.['data-dsh-bridge-context-preview-toggle'] === 'true',
+    )[0];
+    assert.ok(previewToggle, 'Host context card must offer a View content toggle');
+    assert.equal(
+      findNodes(popover, (n) => n.props?.['data-dsh-bridge-context-preview'] === 'true').length,
+      0,
+    );
+    previewToggle.props.onClick();
+    tree = render();
+    const previewBlock = findNodes(
+      tree,
+      (n) => n.props?.['data-dsh-bridge-context-preview'] === 'true',
+    )[0];
+    assert.ok(previewBlock, 'clicking View content must expand Host context preview');
+    assert.match(String(previewBlock.children?.[0] || ''), /<dsh-host-environment>/);
+
+    // Capability list uses trailing Switch controls; toggling one tool off posts disabledTools
+    const skillRow = findNodes(popover, (n) => n.props?.['data-dsh-bridge-tool'] === 'skill')[0];
+    assert.ok(skillRow, 'should list discovered bridgeable tool "skill"');
+    const skillSwitch = findNodes(skillRow, (n) => n.props?.role === 'switch')[0];
+    assert.ok(skillSwitch, 'tool row must render a trailing Switch control');
+    assert.equal(skillSwitch.props.checked, true);
+    fetchCalls.length = 0;
+    skillSwitch.props.onChange(false);
+    await new Promise((r) => setTimeout(r, 10));
+    const toolPostCall = fetchCalls.find((c) => c.init?.method === 'POST' && c.url.includes('/host-bridge/session'));
+    assert.ok(toolPostCall, 'toggling a tool off must POST disabledTools');
+    assert.deepEqual(JSON.parse(toolPostCall.init.body), {
+      sessionId: 'session-1',
+      disabledTools: ['skill'],
+    });
+    tree = render();
+    const partialTrigger = findNodes(tree, (n) => n.props?.['data-dsh-host-bridge-hint'] === 'true')[0];
+    assert.equal(partialTrigger.props['data-bridge-mode'], 'partial');
+
+    // Toggle master switch off -> POST /api/dsh-external-agents/host-bridge/session { sessionId: 'session-1', enabled: false }
+    const sw = findNodes(tree, (n) => n.props?.role === 'switch')[0];
+    assert.ok(sw);
+    assert.equal(sw.props.checked, true);
+    fetchCalls.length = 0;
+    sw.props.onChange(false);
+    await new Promise((r) => setTimeout(r, 10));
+
+    const postCall = fetchCalls.find((c) => c.init?.method === 'POST' && c.url.includes('/host-bridge/session'));
+    assert.ok(postCall, 'toggling switch must POST /api/dsh-external-agents/host-bridge/session');
+    assert.deepEqual(JSON.parse(postCall.init.body), { sessionId: 'session-1', enabled: false });
+
+    tree = render();
+    const updatedTrigger = findNodes(tree, (n) => n.props?.['data-dsh-host-bridge-hint'] === 'true')[0];
+    assert.equal(updatedTrigger.props['data-bridge-mode'], 'session_off');
+    assert.equal(updatedTrigger.props['data-bridge-enabled'], 'false');
+
+    // In minimal preset, host bridging is unsupported and cannot be force-enabled
+    sessionsSnapshot = {
+      byId: {
+        'session-1': {
+          id: 'session-1',
+          projectionValues: {
+            agentPreset: 'minimal',
+            externalHostBridge: { enabled: true, hostContext: true, disabledTools: [] },
+          },
+        },
+      },
+    };
+    for (const cb of sessionsListeners) cb();
+    tree = render();
+    const minimalTrigger = findNodes(tree, (n) => n.props?.['data-dsh-host-bridge-hint'] === 'true')[0];
+    assert.equal(minimalTrigger.props['data-bridge-mode'], 'minimal');
+    assert.equal(minimalTrigger.props['data-bridge-enabled'], 'false');
+    const minimalMasterSwitch = findNodes(tree, (n) => n.props?.role === 'switch')[0];
+    assert.equal(minimalMasterSwitch.props.checked, false);
+    assert.equal(minimalMasterSwitch.props.disabled, true);
+    assert.equal(findNodes(tree, (n) => Boolean(n.props?.['data-dsh-bridge-tool'])).length, 0);
+  } finally {
+    if (prevWindow === undefined) delete globalThis.window;
+    else globalThis.window = prevWindow;
+  }
+});

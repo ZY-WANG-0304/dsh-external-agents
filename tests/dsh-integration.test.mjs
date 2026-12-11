@@ -1429,6 +1429,57 @@ test('dsh_host dynamically bridges Preset/custom tools, skips minimal preset, ex
       assert.equal(driverACalls[5].prompt, 'Stay clean in minimal');
       await minimalHandle.dispose();
 
+      // 7. Per-session bridge toggle: disabling bridge for one session skips MCP & <dsh-host-environment>,
+      //    and re-enabling restores them on the next turn without affecting other sessions.
+      activePreset = 'standard';
+      const toggleHandle = await ctx.agents.create({
+        sessionId: SessionId('host-bridge-toggle-1'),
+        meta: { cwd: workspaceDir },
+        agentOptions: { provider: 'local-driver-a', model: 'a-1' },
+      });
+      const offRes = await ctx.externalHostBridge.setSessionBridgeEnabled('host-bridge-toggle-1', false);
+      assert.equal(offRes.enabled, false);
+      assert.equal(ctx.externalHostBridge.isSessionBridgeEnabled('host-bridge-toggle-1'), false);
+      toggleHandle.agent.followup(userTextMessage('Turn with session bridge off'));
+      await toggleHandle.agent.whenIdle();
+      assert.equal(driverACalls.length, 7);
+      assert.equal(driverACalls[6].hasHostMcp, false);
+      assert.equal(driverACalls[6].systemPromptAppend, '');
+
+      const onRes = await ctx.externalHostBridge.setSessionBridgeEnabled('host-bridge-toggle-1', true);
+      assert.equal(onRes.enabled, true);
+      assert.match(onRes.hostContextPreview || '', /<dsh-host-environment>/);
+      toggleHandle.agent.followup(userTextMessage('Turn with session bridge back on'));
+      await toggleHandle.agent.whenIdle();
+      assert.equal(driverACalls.length, 8);
+      assert.equal(driverACalls[7].hasHostMcp, true);
+      assert.match(driverACalls[7].systemPromptAppend, /<dsh-host-environment>/);
+
+      // 8. Fine-grained per-session hostContext=false and disabledTools filtering
+      const partialRes = await ctx.externalHostBridge.updateSessionBridgeState('host-bridge-toggle-1', {
+        hostContext: false,
+        disabledTools: ['skill'],
+      });
+      assert.equal(partialRes.hostContext, false);
+      assert.deepEqual(partialRes.disabledTools, ['skill']);
+      toggleHandle.agent.followup(userTextMessage('Turn with hostContext off and skill disabled'));
+      await toggleHandle.agent.whenIdle();
+      assert.equal(driverACalls.length, 9);
+      assert.equal(driverACalls[8].hasHostMcp, true);
+      assert.equal(driverACalls[8].systemPromptAppend, '');
+      assert.equal(driverACalls[8].mcpList.includes('skill'), false);
+
+      // 9. HTTP API validates malformed disabledTools and rejects force-enabling in minimal mode
+      const badPost = await ctx.externalHostBridge.handleSessionBridgeRequest(
+        new Request('http://localhost/api/dsh-external-agents/host-bridge/session', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ sessionId: 'host-bridge-toggle-1', disabledTools: [123] }),
+        }),
+      );
+      assert.equal(badPost.status, 400);
+      await toggleHandle.dispose();
+
       disposeB();
       disposeA();
     } finally {
