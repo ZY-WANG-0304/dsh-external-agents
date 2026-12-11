@@ -182,7 +182,12 @@ window.__ModuleLoader__.load({
 
     const CSS_TEXT = [
       '.dsh-host-bridge-hint{display:inline-flex;align-items:center;gap:5px;min-width:0;max-width:380px;padding:1px 6px;border:none;background:transparent;border-radius:var(--dsw-radius-sm,6px);color:var(--dsw-alias-label-tertiary,rgba(128,128,128,.85));font-family:inherit;font-size:var(--dsh-content-font-size-secondary,12px);line-height:calc(20px + var(--dsh-content-font-delta-secondary,0px));white-space:nowrap;user-select:none;cursor:pointer;transition:color 120ms ease,background-color 120ms ease}',
-      '.dsh-host-bridge-hint[data-surface="hero"]{font-size:12px;line-height:18px;padding:2px 7px}',
+      // Let the hero options fill the row. The hint takes the leading edge and
+      // its auto margin keeps the remaining options at the trailing edge.
+      '[class*="heroOptions"]:has(.dsh-host-bridge-hero-entry){flex:1 1 0;margin-left:0}',
+      '[class*="heroOptions"]>:has(.dsh-host-bridge-hero-entry){margin-inline-end:auto}',
+      '.dsh-host-bridge-hero-entry{display:flex;min-width:0;margin-inline-end:auto}',
+      '.dsh-host-bridge-hero-entry>*{min-width:0;max-width:100%}',
       '.dsh-host-bridge-hint[aria-expanded="true"]{background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.12));color:var(--dsw-alias-label-primary,inherit)}',
       '.dsh-host-bridge-hint:focus-visible{outline:var(--dsw-focus-ring-width,2px) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary,#3b82f6));outline-offset:1px}',
       '@media (hover:hover){.dsh-host-bridge-hint:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.1));color:var(--dsw-alias-label-secondary,inherit)}}',
@@ -191,6 +196,9 @@ window.__ModuleLoader__.load({
       '.dsh-host-bridge-hint-text{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
       '.dsh-host-bridge-hint-chevron{display:inline-flex;align-items:center;justify-content:center;flex:none;width:11px;height:11px;opacity:.65;transition:transform 140ms ease}',
       '.dsh-host-bridge-hint[aria-expanded="true"] .dsh-host-bridge-hint-chevron{transform:rotate(180deg);opacity:.9}',
+      '.dsh-host-bridge-hint[data-surface="hero"]{color:var(--dsw-alias-label-primary,inherit);font-size:12px;line-height:18px;padding:2px 7px}',
+      '.dsh-host-bridge-hint[data-surface="hero"] .dsh-host-bridge-hint-icon{opacity:1}',
+      '.dsh-host-bridge-hint[data-surface="hero"] .dsh-host-bridge-hint-chevron{color:var(--dsw-alias-label-caption,currentColor);opacity:1}',
       '.dsh-host-bridge-hint-chevron svg{width:11px;height:11px;display:block}',
       '.dsh-host-bridge-menu{width:320px;max-width:min(340px,calc(100vw - 24px))}',
       '.dsh-host-bridge-popover{display:flex;flex-direction:column;gap:8px;padding:10px 10px 9px;font-family:var(--dsw-font-family,inherit);color:var(--dsw-alias-label-primary,inherit)}',
@@ -891,7 +899,10 @@ window.__ModuleLoader__.load({
             )
           : trigger;
 
-      if (!Menu) return anchor;
+      const placeHint = (content) => surface === 'hero'
+        ? h('div', { className: 'dsh-host-bridge-hero-entry' }, content)
+        : content;
+      if (!Menu) return placeHint(anchor);
 
       const SwitchControl = Switch || FallbackSwitch;
       const hostContextName = translate('menu.item.hostContext.name');
@@ -1128,7 +1139,7 @@ window.__ModuleLoader__.load({
         ),
       );
 
-      return h(
+      const menu = h(
         Menu,
         {
           open: menuOpen,
@@ -1141,6 +1152,7 @@ window.__ModuleLoader__.load({
         },
         popoverBody,
       );
+      return placeHint(menu);
     }
 
     function createDefaultPresetStore() {
@@ -1267,7 +1279,7 @@ window.__ModuleLoader__.load({
             {
               name: 'conversation.hero.options',
               id: 'dsh-external-host-bridge/hero-preset-hint',
-              order: 20,
+              order: -10,
               locale: LOCALE_NS,
               inject: makeInject('hero'),
             },
