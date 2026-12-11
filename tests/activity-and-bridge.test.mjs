@@ -2095,15 +2095,15 @@ test('catalog exposes partial scans, pages projects and summaries, and reuses sc
 });
 
 test('merged import list groups canonical directories, seeks across sources and keeps selections source-scoped', async () => {
-  const { createCatalog, mergedWindow } = await import('../packages/dsh-external-session-import/catalog.mjs');
+  const { createCatalog, cursorWindow, selectionSummary } = await import('../packages/dsh-external-session-import/catalog.mjs');
   const lifetime = new AbortController();
-  const entries = ['codex', 'claude'].map((id, idx) => {
+  const entries = ['codex', 'claude'].map(id => {
     const source = { id, signal: lifetime.signal, importer: {
       async scan({ emit }) {
         for (const path of ['/a/demo','/b/demo']) {
           const project = { id: id + path, title:'demo', path, invalid:false, existing:false };
           for (let n = 0; n < 60; n++) {
-            await emit(project, { id:String(n), title:'Same title', updatedAt:2000 - 2*n - idx });
+            await emit(project, { id:String(n), title:'Same title', updatedAt:2000 - Math.floor(n/4) });
           }
         }
       },
@@ -2114,24 +2114,32 @@ test('merged import list groups canonical directories, seeks across sources and 
     await Promise.all(entries.map(e => e.catalog.start(async () => {})));
     for (const {catalog} of entries) catalog.select({ group:'/a/demo', checked:true });
     entries[0].catalog.select({ project:'codex/a/demo', session:'55', checked:false });
-    const late = mergedWindow(entries,{feedOffset:110,anchor:'/b/demo'});
-    assert.equal(late.total,2);
-    assert.equal(late.feedTotal,242);
-    assert.equal(late.chosen,1);
-    assert.equal(late.anchorStart,121);
-    assert.equal(late.anchorUnit,241);
-    assert.equal(late.startUnit,219);
-    assert.equal(late.totalUnits,482);
-    for (const [feedUnit, startUnit, feedOffset] of [[240,239,120],[241,241,121],[242,242,122],[243,242,122]]) {
-      const window = mergedWindow(entries,{feedUnit});
-      assert.deepEqual([window.startUnit, window.feedOffset],[startUnit,feedOffset]);
+    const query = cursor => cursorWindow(entries, {pane:'sessions',cursor});
+    assert.deepEqual(selectionSummary(entries), {eligible:2,chosen:1,full:0,available:240});
+    const joined = query({path:'/b/demo'});
+    const boundary = joined.rows.findIndex(r => r.header);
+    assert.equal(boundary,20);
+    assert.equal(joined.rows[boundary].group.path,'/b/demo');
+    assert.equal(joined.rows[boundary-1].id,'59');
+    let page = query(null);
+    const keys = rows => rows.map(row => JSON.stringify(row.cursor));
+    const all = keys(page.rows);
+    while (page.after) {
+      const last = all.at(-1);
+      page = query(JSON.parse(last));
+      const slice = keys(page.rows);
+      all.push(...slice.slice(slice.indexOf(last)+1));
     }
-    assert.deepEqual(late.projects.map(p => p.chosen),[119,0]);
-    assert.deepEqual(late.feed.slice(0,3).map(r => [r.source,r.id,r.pick]),[
-      ['claude','54',1],['codex','55',0],['claude','55',1],
-    ]);
-    assert.equal(late.feed[11].group.path,'/b/demo');
-    assert.equal(mergedWindow(entries.slice(1),{}).projects[0].chosen,60);
+    assert.equal(all.length,242);
+    assert.equal(new Set(all).size,242);
+    while (page.before) {
+      const first = JSON.stringify(page.rows[0].cursor);
+      page = query(JSON.parse(first));
+      assert.deepEqual(keys(page.rows),all.slice(all.indexOf(keys(page.rows)[0]),all.indexOf(keys(page.rows)[0])+page.rows.length));
+    }
+    const chosen = joined.rows.find(r => r.source==='codex' && r.id==='55');
+    assert.equal(chosen.pick,0);
+    assert.equal(cursorWindow(entries,{pane:'projects'}).rows[0].chosen,119);
   } finally {
     for (const entry of entries) entry.catalog.close();
   }

@@ -1,4 +1,4 @@
-import { createCatalog, mergedWindow } from './catalog.mjs';
+import { createCatalog, cursorWindow, selectionSummary } from './catalog.mjs';
 import { createHash } from 'node:crypto';
 import { realpath, stat } from 'node:fs/promises';
 import { isAbsolute } from 'node:path';
@@ -751,13 +751,16 @@ export function apply(ctx) {
       });
     }
     register('/scan/view', 'POST', async request => {
-      const { keys, offset, feedOffset, feedUnit, showInvalid, anchor } = await requestBody(request);
-      if (!Array.isArray(keys) || keys.length > 64 || ![offset,feedOffset,feedUnit ?? 0].every(n => Number.isSafeInteger(n) && n >= 0)) {
-        throw new ImportError(400, 'Invalid view window');
+      const { keys, pane, showInvalid, cursor } = await requestBody(request);
+      if (!Array.isArray(keys) || keys.length > 64 || !['projects','sessions','summary'].includes(pane) ||
+          (cursor != null && (typeof cursor.path !== 'string' || (cursor.id !== undefined &&
+            (pane !== 'sessions' || typeof cursor.id !== 'string' || typeof cursor.source !== 'string' ||
+              typeof cursor.project !== 'string' || !Number.isFinite(cursor.time)))))) {
+        throw new ImportError(400, 'Invalid view cursor');
       }
       const entries = [...new Set(keys)].map(key => catalogs.get(key));
       if (entries.some(e => !e || e.source.signal.aborted)) throw new ImportError(410, 'Scan expired');
-      return mergedWindow(entries, { offset, feedOffset, feedUnit, showInvalid, anchor });
+      return pane === 'summary' ? selectionSummary(entries) : cursorWindow(entries, {pane, showInvalid, cursor});
     });
     register('/scan', 'GET', async request => {
       const params = new URL(request.url).searchParams;

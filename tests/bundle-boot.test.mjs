@@ -615,6 +615,14 @@ test('DSH web-app bridges PTC tools and imports provider history through the bun
       assert.ok(scan.data.done);
       assert.deepEqual(scan.data.projects.map(p => p.sessions.length), [2, 0]);
       assert.equal((await importApi('scan', { ...scanParams, revision: scan.data.revision })).data.unchanged, true);
+      const windowRequest = { keys:[scanParams.key], pane:'sessions', cursor:{path:workspaceDir} };
+      const window = await importApi('scan/view', null, windowRequest);
+      assert.equal(window.status, 200);
+      const row = window.data.rows.find(entry => entry.id === summary.id);
+      assert.ok(row);
+      const resumed = await importApi('scan/view', null, { ...windowRequest, cursor:row.cursor });
+      assert.deepEqual(resumed.data.rows, window.data.rows);
+      assert.equal((await importApi('scan/view', null, { ...windowRequest, cursor:{path:workspaceDir,id:1} })).status, 400);
       await importApi('scan/select', null, { key: scanParams.key, checked: true });
       assert.deepEqual((await importApi('scan/selected', null, { key: scanParams.key })).data.rows.map(p=>p.id), ['planning']);
       const projects = await importApi('projects', { source });

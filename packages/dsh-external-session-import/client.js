@@ -1,7 +1,7 @@
 window.__ModuleLoader__.load({
   id: 'dsh-external-session-import',
   factory(require) {
-    const { createElement: h, Fragment, useEffect, useId, useRef, useState } = require('react');
+    const { createElement: h, Fragment, useEffect, useLayoutEffect, useId, useRef, useState } = require('react');
     const { createSnapshotStore } = require('@deepseek-ai/dsh-client-store');
     const {
       Button,
@@ -132,16 +132,79 @@ window.__ModuleLoader__.load({
           item.iconUrl ? h('img', { src: item.iconUrl, width: 16, height: 16, alt: '' }) : item.displayName.slice(0, 1));
     }
 
+    function visibleAnchor(element) {
+      if (!element) return null;
+      const top = element.getBoundingClientRect().top + element.clientTop;
+      for (const row of element.children) {
+        const rect = row.getBoundingClientRect();
+        if (row.dataset.cursor && rect.bottom > top) {
+          return {cursor: JSON.parse(row.dataset.cursor), offset: rect.top - top};
+        }
+      }
+      return null;
+    }
+
+    function useCursorList(pane, versions, showInvalid) {
+      const element = useRef(null);
+      const restore = useRef(null);
+      const pending = useRef(false);
+      const [navigation, navigate] = useState(null);
+      const [page, setPage] = useState({rows:[], before:false, after:false});
+      const [failure, setFailure] = useState('');
+      const handled = useRef(null);
+      useEffect(() => {
+        const controller = new AbortController();
+        const explicit = navigation !== handled.current;
+        const anchor = explicit ? navigation : visibleAnchor(element.current);
+        pending.current = true;
+        const keys = JSON.parse(versions).map(([key]) => key);
+        request('scan/view', {body:{keys,pane,showInvalid,cursor:anchor?.cursor},signal:controller.signal})
+          .then(result => {
+            if (controller.signal.aborted) return;
+            handled.current = navigation;
+            restore.current = explicit && navigation?.jump ? navigation : visibleAnchor(element.current);
+            setFailure('');
+            setPage(result);
+          }).catch(err => {
+            if (!controller.signal.aborted) { pending.current = false; setFailure(err.message); }
+          });
+        return () => controller.abort();
+      }, [versions,showInvalid,navigation]);
+
+      useLayoutEffect(() => {
+        const anchor = restore.current;
+        const root = element.current;
+        if (root && anchor) {
+          const key = JSON.stringify(anchor.cursor);
+          const row = Array.from(root.children).find(n => n.dataset.cursor === key);
+          if (row) root.scrollTop += row.getBoundingClientRect().top - root.getBoundingClientRect().top - root.clientTop - anchor.offset;
+          else if (anchor.jump) root.scrollTop = 0;
+        }
+        pending.current = false;
+      }, [page]);
+
+      function onScroll() {
+        const root = element.current;
+        if (!root || pending.current) return;
+        if ((page.before && root.scrollTop < 128) ||
+            (page.after && root.scrollHeight - root.scrollTop - root.clientHeight < 160)) {
+          const anchor = visibleAnchor(root);
+          if (anchor) { pending.current = true; navigate(anchor); }
+        }
+      }
+
+      function jump(cursor) {
+        pending.current = true;
+        navigate({cursor,offset:0,jump:true});
+      }
+      return {element,page,onScroll,jump,failure};
+    }
+
     function ImportDialog({ initialSourceId, openSession, openWorkspace, close }) {
       const heading = useId();
       const [sources, setSources] = useState([]);
       const [focusedPath, setFocusedPath] = useState('');
-      const [position, setPosition] = useState({ offset: 0, feedOffset: 0 });
-      const [view, setView] = useState({ projects: [], feed: [], offset: 0, feedOffset: 0 });
-      const projectList = useRef(null);
-      const pendingJump = useRef(null);
-      const pinnedGroup = useRef(null);
-      const sessionList = useRef(null);
+      const [summary, setSummary] = useState({});
       const commands = useRef(Promise.resolve());
       const [pendingChoice, setPendingChoice] = useState(0);
       const allSourcesCheckbox = useRef(null);
@@ -236,45 +299,20 @@ window.__ModuleLoader__.load({
       // A view cursor contains only ready sources; new discoveries invalidate the same window.
       const versions = JSON.stringify(sources.filter(item => item.enabled && item.revision != null)
         .map(item => [scans.current.get(item.id)?.key, item.revision]).filter(([key]) => key));
+      const projectList = useCursorList('projects',versions,showInvalid);
+      const sessionList = useCursorList('sessions',versions,showInvalid);
       useEffect(() => {
         const controller = new AbortController();
         const keys = JSON.parse(versions).map(([key]) => key);
-        const anchor = pendingJump.current || pinnedGroup.current?.path;
-        request('scan/view', { body: { keys, ...position, showInvalid, anchor }, signal: controller.signal })
-          .then(next => {
-            if (controller.signal.aborted) return;
-            if (anchor && next.anchorStart == null) {
-              pendingJump.current = null;
-              pinnedGroup.current = null;
-            }
-            if (anchor && next.anchorStart != null && (pendingJump.current === anchor || pinnedGroup.current?.path === anchor)) {
-              const start = Math.max(0, (next.anchorUnit ?? next.anchorStart * 2) - 12);
-              if (position.feedUnit !== start) {
-                setPosition(prev => ({ ...prev, feedUnit: start, feedOffset: Math.floor(start / 2) }));
-                return;
-              }
-              if (sessionList.current) {
-                sessionList.current.scrollTop = (next.anchorUnit ?? next.anchorStart * 2) * 26;
-                pinnedGroup.current = { path: anchor, top: sessionList.current.scrollTop };
-              }
-              pendingJump.current = null;
-            }
-            const offset = Math.min(next.offset, Math.max(0, next.total - 1));
-            if (next.totalUnits > 0 && position.feedUnit >= next.totalUnits) {
-              setPosition(prev => ({ ...prev, feedUnit: next.totalUnits - 1 }));
-              return;
-            }
-            const feedOffset = Math.min(next.feedOffset, Math.max(0, next.feedTotal - 1));
-            if (offset !== next.offset || feedOffset !== next.feedOffset) setPosition({offset, feedOffset});
-            else setView(next);
-          }).catch(err => { if (!controller.signal.aborted) setError(err.message); });
+        request('scan/view', {body:{keys,pane:'summary'},signal:controller.signal})
+          .then(next => { if (!controller.signal.aborted) setSummary(next); })
+          .catch(err => { if (!controller.signal.aborted) setError(err.message); });
         return () => controller.abort();
-      }, [versions, position, showInvalid]);
+      }, [versions]);
 
-      function jump(path, start = 0) {
+      function jump(path) {
         setFocusedPath(path);
-        pendingJump.current = path;
-        setPosition(prev => ({ ...prev, feedUnit: undefined, feedOffset: Math.max(0, start - 6) }));
+        sessionList.jump({path});
       }
 
       function chooseAcross(change) {
@@ -307,44 +345,9 @@ window.__ModuleLoader__.load({
       }
 
       function changeFilter() {
-        pinnedGroup.current = null;
         setShowInvalid(!showInvalid);
-        pendingJump.current = null;
-        setPosition({ offset: 0, feedOffset: 0 });
-        if (projectList.current) projectList.current.scrollTop = 0;
-        if (sessionList.current) sessionList.current.scrollTop = 0;
-      }
-
-      function scrollWindow(element, sessions) {
-        if (pendingJump.current || !element.clientHeight) return;
-        if (sessions && pinnedGroup.current && Math.abs(element.scrollTop - pinnedGroup.current.top) > 1) pinnedGroup.current = null;
-        if (sessions && view.totalUnits != null) {
-          const first = Math.floor(element.scrollTop / 26);
-          const last = Math.ceil((element.scrollTop + element.clientHeight) / 26);
-          const end = view.startUnit + renderedUnits;
-          if ((view.startUnit === 0 || first >= view.startUnit + 4) &&
-              (end >= view.totalUnits || last <= end - 4)) return;
-          const feedUnit = Math.max(0, Math.min(view.totalUnits - 1, first - 8));
-          setPosition(prev => prev.feedUnit === feedUnit ? prev : { ...prev, feedUnit });
-          return;
-        }
-        const size = sessions ? 40 : 32;
-        const total = sessions ? view.feedTotal : view.total;
-        const height = sessions ? 52 : 64;
-        if (!total || total <= size) return;
-        const first = Math.floor(element.scrollTop / height);
-        const last = Math.ceil((element.scrollTop + element.clientHeight) / height);
-        const field = sessions ? 'feedOffset' : 'offset';
-        setPosition(prev => {
-          const start = prev[field];
-          if ((start === 0 || first >= start + 4) && (start + size >= total || last <= start + size - 4)) return prev;
-          const next = Math.max(0, Math.min(total - size, first - 8));
-          return next === start ? prev : { ...prev, [field]: next };
-        });
-      }
-
-      function spacer(count, height) {
-        return count > 0 ? h('div', { 'aria-hidden': true, style: { flex: 'none', height: count * height } }) : null;
+        projectList.jump(null);
+        sessionList.jump(null);
       }
 
       function describeError(error) {
@@ -361,9 +364,9 @@ window.__ModuleLoader__.load({
       }
 
       const saving = loading === 'import';
-      const chosenInActive = view.chosen || 0;
-      const eligibleInActive = view.eligible || 0;
-      const allChosenInActive = eligibleInActive > 0 && view.full === eligibleInActive;
+      const chosenInActive = summary.chosen || 0;
+      const eligibleInActive = summary.eligible || 0;
+      const allChosenInActive = eligibleInActive > 0 && summary.full === eligibleInActive;
       const sourceById = new Map(sources.map(item => [item.id, item]));
 
       const allEntries = sources.flatMap(item => item.projects.map(project => ({ sourceId: item.id, sourceName: item.displayName, project })));
@@ -469,11 +472,11 @@ window.__ModuleLoader__.load({
 
       function renderProject(group) {
         const active = group.path === focusedPath;
-        return h('div', { key: group.path, className: 'dsh-import-project' + (active ? ' is-focused' : '') },
+        return h('div', { key: group.path, 'data-cursor':JSON.stringify(group.cursor), className: 'dsh-import-project' + (active ? ' is-focused' : '') },
           h('input', { type: 'checkbox', className: 'dsh-import-checkbox', 'aria-label': t('Select project ', '选择项目 ') + group.title,
             checked: group.selected && group.full, ref: n => { if (n) n.indeterminate = group.selected && !group.full; },
             disabled: saving || group.invalid || !group.available, onChange: e => chooseAcross({ group: group.path, checked: e.target.checked }) }),
-          h('button', { type: 'button', className: 'dsh-import-project-btn', onClick: () => jump(group.path, group.start),
+          h('button', { type: 'button', className: 'dsh-import-project-btn', onClick: () => jump(group.path),
             'aria-pressed': active, title: group.path },
             h('span', { className: 'dsh-import-project-title' }, h('strong', null, group.title),
               group.members.some(m => sourceById.get(m.source)?.current === m.project) ? spinner() : null),
@@ -481,7 +484,7 @@ window.__ModuleLoader__.load({
             group.invalid && h('small', {className:'dsh-import-error'}, t('Unavailable', '目录不可用'))));
       }
 
-      const renderedUnits = view.feed.reduce((units, row) => units + (row.header ? 1 : 2), 0);
+
 
       function renderFeed(row) {
         if (row.header) {
@@ -489,7 +492,7 @@ window.__ModuleLoader__.load({
           const members = g.members.map(m => sourceById.get(m.source)?.projects.find(p => p.id === m.project));
           const ready = members.find(p => p?.workspaceId);
           const problem = members.find(p => p?.importError)?.importError || g.members.find(m => m.error)?.error;
-          return h('div', { key: JSON.stringify(['group', g.path]), className: 'dsh-import-group', title: g.path },
+          return h('div', { key: JSON.stringify(['group', g.path]), 'data-cursor':JSON.stringify(row.cursor), className: 'dsh-import-group', title: g.path },
             h('span', {className:'dsh-import-group-name'}, g.title), h('small', null, g.count),
             problem && h('small', {className:'dsh-import-error',title:problem}, problem),
             ready && h(Button, { size:'sm', variant:'ghost', disabled:saving,
@@ -498,7 +501,7 @@ window.__ModuleLoader__.load({
         const item = sourceById.get(row.source);
         if (!item?.enabled) return null;
         const result = item.projects.find(p => p.id === row.project)?.results.get(row.id);
-        return h('div', { key: JSON.stringify([row.source,row.project,row.id]), className:'dsh-import-row dsh-import-child' },
+        return h('div', { key: JSON.stringify([row.source,row.project,row.id]), 'data-cursor':JSON.stringify(row.cursor), className:'dsh-import-row dsh-import-child' },
           h('label', null, result?.sessionId ? h(IconCheckOutlineRegular, {size:15}) :
             h('input', {type:'checkbox',className:'dsh-import-checkbox',checked:!!row.pick,disabled:saving || row.invalid || !!row.imported,
               onChange:e => choose(item.id,{project:row.project,session:row.id,checked:e.target.checked})}),
@@ -584,23 +587,22 @@ window.__ModuleLoader__.load({
                   title: showInvalid ? t('Hide unavailable directories', '隐藏不可用目录') : t('Show unavailable directories', '显示不可用目录'),
                   onClick: changeFilter }, h(Eye, { open: showInvalid }), t('Unavailable', '不可用目录')),
               ),
-              h('div', { className:'dsh-import-items',ref:projectList,onScroll:e=>scrollWindow(e.currentTarget,false) },
-                spacer(view.offset,64), view.projects.map(renderProject), spacer(view.total-view.offset-view.projects.length,64))),
-            h('section',{className:'dsh-import-list dsh-import-session-list' + (view.totalUnits != null ? ' dsh-import-compact-groups' : ''),'aria-label':t('All sessions','全部会话')},
+              h('div', { className:'dsh-import-items',ref:projectList.element,onScroll:projectList.onScroll },
+                projectList.page.rows.map(renderProject))),
+            h('section',{className:'dsh-import-list dsh-import-session-list dsh-import-compact-groups','aria-label':t('All sessions','全部会话')},
               h('div',{className:'dsh-import-list-heading'},h('label',null,
-                h('input',{type:'checkbox',className:'dsh-import-checkbox',checked:!!view.available && selectedCount===view.available,
-                  ref:n=>{if(n)n.indeterminate=selectedCount>0 && selectedCount<view.available;},
-                  disabled:saving || !view.available,onChange:e=>chooseAcross({checked:e.target.checked})}),t('Sessions','会话')),
-                h('span',{className:'dsh-import-result'},t('Selected ','已选 ')+selectedCount+'/'+(view.available||0))),
-              h('div',{className:'dsh-import-items',ref:sessionList,onScroll:e=>scrollWindow(e.currentTarget,true)},
-                spacer(view.startUnit ?? view.feedOffset * 2,26),view.feed.map(renderFeed),
-                spacer(view.totalUnits == null ? (view.feedTotal-view.feedOffset-view.feed.length)*2 : view.totalUnits-view.startUnit-renderedUnits,26),
-                view.feedTotal>0 && h('div',{'aria-hidden':true,style:{flex:'none',height:'calc(100% - 26px)'}}))),
+                h('input',{type:'checkbox',className:'dsh-import-checkbox',checked:!!summary.available && selectedCount===summary.available,
+                  ref:n=>{if(n)n.indeterminate=selectedCount>0 && selectedCount<summary.available;},
+                  disabled:saving || !summary.available,onChange:e=>chooseAcross({checked:e.target.checked})}),t('Sessions','会话')),
+                h('span',{className:'dsh-import-result'},t('Selected ','已选 ')+selectedCount+'/'+(summary.available||0))),
+              h('div',{className:'dsh-import-items',ref:sessionList.element,onScroll:sessionList.onScroll},
+                sessionList.page.rows.map(renderFeed),
+                sessionList.page.rows.length > 0 && !sessionList.page.after && h('div',{'aria-hidden':true,style:{flex:'none',height:'calc(100% - 26px)'}}))),
           ),
         ),
         h('footer', { className: 'dsh-import-footer' },
           h('div', { className: 'dsh-import-summary', 'aria-live': 'polite' },
-            error || progress || sources.find(item => item.enabled && item.projectsError)?.projectsError || (loading ? t('Loading…', '正在加载…') : null)
+            error || projectList.failure || sessionList.failure || progress || sources.find(item => item.enabled && item.projectsError)?.projectsError || (loading ? t('Loading…', '正在加载…') : null)
               || (counts.length || failures ? h(Fragment, null,
                 counts.map((item) => h(Tag, { key: item, tone: 'neutral' }, item)),
                 failures ? h('button', { type: 'button', className: 'dsh-import-fail-btn', onClick: showFailure },

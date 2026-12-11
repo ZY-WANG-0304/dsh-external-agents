@@ -12,7 +12,7 @@ export function createCatalog(source, describe, summarize, parentSignal) {
   const db = new DatabaseSync(''); // SQLite-managed temporary file
   db.exec(`PRAGMA cache_size=-1024; PRAGMA max_page_count=32768;
     CREATE TABLE project (id TEXT PRIMARY KEY, title TEXT, path TEXT, invalid INTEGER, existing INTEGER, error TEXT, inherit INTEGER DEFAULT 0);
-    CREATE TABLE session (project TEXT, id TEXT, title TEXT, updatedAt, time INTEGER, pick INTEGER DEFAULT 0, imported INTEGER DEFAULT 0, UNIQUE(project,id));
+    CREATE TABLE session (project TEXT, id TEXT, title TEXT, updatedAt, sort_time INTEGER, pick INTEGER DEFAULT 0, imported INTEGER DEFAULT 0, UNIQUE(project,id));
     CREATE TABLE project_count(project TEXT PRIMARY KEY, n INTEGER DEFAULT 0, chosen INTEGER DEFAULT 0, imported INTEGER DEFAULT 0);
     CREATE TRIGGER project_count_init AFTER INSERT ON project BEGIN
       INSERT INTO project_count(project) VALUES(new.id); END;
@@ -22,7 +22,8 @@ export function createCatalog(source, describe, summarize, parentSignal) {
       UPDATE project_count SET chosen=chosen+new.pick-old.pick,imported=imported+new.imported-old.imported WHERE project=new.project; END;
     CREATE INDEX project_path ON project(path,id);
     CREATE TABLE group_choice(path TEXT PRIMARY KEY, inherit INTEGER);
-    CREATE INDEX session_project ON session(project,time DESC);`);
+    CREATE INDEX session_seek ON session(project,sort_time,id);
+    CREATE INDEX visible_project_path ON project(path,id) WHERE invalid=0;`);
   const getProject = db.prepare('SELECT * FROM project WHERE id=?');
   const addProject = db.prepare('INSERT INTO project VALUES(?,?,?,?,?,NULL,?)');
   const addSession = db.prepare('INSERT OR IGNORE INTO session VALUES(?,?,?,?,?,?,0)');
@@ -47,7 +48,7 @@ export function createCatalog(source, describe, summarize, parentSignal) {
       const session = summarize(raw);
       if (session) {
         const time = typeof session.updatedAt === 'number' ? session.updatedAt : Date.parse(session.updatedAt);
-        addSession.run(current, session.id, session.title.slice(0, 512), session.updatedAt, Number.isFinite(time) ? time : 0, record.inherit);
+        addSession.run(current, session.id, session.title.slice(0, 512), session.updatedAt, Number.isFinite(time) ? -time : 0, record.inherit);
       }
     }
     if (++writes % 40 === 0) await yieldTurn();
@@ -91,17 +92,30 @@ export function createCatalog(source, describe, summarize, parentSignal) {
       finally { done = true; current = ''; writes++; }
     },
     status() { updateTotals(); return { ...totals, done, error, current, revision: String(writes), bulk: selectFuture || Boolean(totals.bulk) }; },
-    projectsForView(source, showInvalid) {
+    projectsForView(source, showInvalid, cursor, backwards) {
+      const where = [];
+      if (!showInvalid) where.push('p.invalid=0');
+      if (cursor) where.push(backwards ? 'p.path<=?' : 'p.path>=?');
+      const order = backwards ? 'DESC' : 'ASC';
       return db.prepare(`SELECT ? AS source,p.*,c.n AS count,c.chosen,c.n-c.imported AS available
-        FROM project p JOIN project_count c ON c.project=p.id ${showInvalid ? '' : 'WHERE p.invalid=0'}
-        ORDER BY p.path,p.id`).iterate(source);
+        FROM project p JOIN project_count c ON c.project=p.id
+        ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
+        ORDER BY p.path ${order},p.id ${order}`).iterate(source, ...(cursor ? [cursor.path] : []));
     },
-    newerCount(project, time) {
-      return db.prepare('SELECT count(*) AS n FROM session WHERE project=? AND time>?').get(project,time).n;
-    },
-    sessionsForView(source, project, offset, maxTime = Number.MAX_SAFE_INTEGER) {
-      return db.prepare(`SELECT id,title,updatedAt,pick,imported,time,? AS source,project
-        FROM session WHERE project=? AND time<=? ORDER BY time DESC,rowid LIMIT -1 OFFSET ?`).iterate(source,project,maxTime,offset);
+    sessionsForView(source, project, cursor, backwards) {
+      const args = [source, project];
+      let boundary = '';
+      if (cursor) {
+        // Break ties across independent SQLite files using the source and project IDs.
+        const tie = compareText(source, cursor.source) || compareText(project, cursor.project);
+        const inclusive = backwards ? tie < 0 : tie >= 0;
+        const op = (backwards ? '<' : '>') + (inclusive ? '=' : '');
+        boundary = `AND (sort_time,id) ${op} (?,?)`;
+        args.push(-cursor.time, cursor.id);
+      }
+      const order = backwards ? 'DESC' : 'ASC';
+      return db.prepare(`SELECT id,title,updatedAt,pick,imported,-sort_time AS time,? AS source,project
+        FROM session WHERE project=? ${boundary} ORDER BY sort_time ${order},id ${order}`).iterate(...args);
     },
     select({ project, group, session, checked, imported }) {
       const pick = Number(checked === true);
@@ -176,76 +190,81 @@ function* mergeOrdered(iterators, compare) {
   }
 }
 
-export function mergedWindow(entries, { offset = 0, feedOffset = 0, feedUnit, showInvalid = false, anchor = '' }) {
-  const projects = [], feed = [];
-  let total = 0, feedTotal = 0, eligible = 0, chosen = 0, full = 0, available = 0, anchorStart;
-  // One layout unit per group heading, two per session.
-  let totalUnits = 0, startUnit = 0, anchorUnit;
-  const catalogs = new Map(entries.map(entry => [entry.source.id, entry.catalog]));
-  function flush(group) {
-    if (!group) return;
-    const start = feedTotal;
-    group.start = start;
-    group.startUnit = totalUnits;
-    totalUnits += 1 + 2 * group.count;
-    if (feedUnit != null && !feed.length) {
-      const within = Math.min(1 + 2 * group.count, Math.max(0, feedUnit - group.startUnit));
-      feedOffset = start + Math.ceil(within / 2);
-    }
-    if (start < feedOffset) startUnit = group.startUnit + Math.min(totalUnits - group.startUnit, (feedOffset - start) * 2 - 1);
-    if (group.path === anchor) anchorUnit = group.startUnit;
-    if (group.path === anchor) anchorStart = start;
-    if (total >= offset && projects.length < PROJECT_PAGE) projects.push(group);
-    total++;
-    eligible += Number(!group.invalid && group.available > 0);
-    chosen += Number(group.selected);
-    full += Number(group.selected && group.full);
-    if (!group.invalid) available += group.available;
-    feedTotal += 1 + group.count;
-    if (feed.length >= SESSION_PAGE || feedTotal <= feedOffset) return;
-    if (start >= feedOffset) feed.push({ header: true, group });
-    const skip = Math.max(0, feedOffset - start - 1);
-    const members = group.members;
-    if (!group.count || feed.length >= SESSION_PAGE) return;
-    let cutoff = Number.MAX_SAFE_INTEGER;
-    let ignored = skip;
-    if (members.length > 1) {
-      ignored = 0;
-      // Seek across the source indexes without fetching the skipped summaries into JavaScript.
-      if (skip >= SESSION_PAGE) {
-        const newer = time => members.reduce((n,m) => n + catalogs.get(m.source).newerCount(m.project,time),0);
-        let lo = -8640000000000000, hi = 8640000000000000;
-        while (lo < hi) {
-          const mid = Math.floor(lo / 2 + hi / 2);
-          if (newer(mid) <= skip) hi = mid;
-          else lo = mid + 1;
-        }
-        cutoff = lo;
-        ignored = newer(cutoff);
-      }
-    }
-    const streams = members.map(m => catalogs.get(m.source).sessionsForView(m.source, m.project, members.length === 1 ? skip : 0, cutoff));
-    for (const session of mergeOrdered(streams, (a,b) => b.time - a.time)) {
-      if (ignored++ < skip) continue;
-      feed.push({ ...session, path: group.path, invalid: group.invalid });
-      if (feed.length >= SESSION_PAGE) break;
-    }
-  }
+function compareText(a, b) {
+  return Buffer.compare(Buffer.from(a), Buffer.from(b));
+}
+
+function* projectGroups(entries, showInvalid, cursor, backwards) {
+  const streams = entries.map(e => e.catalog.projectsForView(e.source.id, showInvalid, cursor, backwards));
+  const sign = backwards ? -1 : 1;
   let group;
-  for (const p of mergeOrdered(entries.map(e => e.catalog.projectsForView(e.source.id, showInvalid)),
-    (a,b) => Buffer.compare(Buffer.from(a.path), Buffer.from(b.path)))) {
+  for (const p of mergeOrdered(streams, (a,b) => sign * compareText(a.path,b.path))) {
     if (group?.path !== p.path) {
-      flush(group);
-      group = { path: p.path, title: p.title, invalid: Boolean(p.invalid), members: [],
-        available: 0, count: 0, chosen: 0, selected: false, full: true };
+      if (group) yield group;
+      group = { path:p.path, title:p.title, invalid:!!p.invalid, members:[], available:0,
+        count:0, chosen:0, selected:false, full:true };
     }
-    group.members.push({ source: p.source, project: p.id, error: p.error });
+    group.members.push({ source:p.source, project:p.id, error:p.error });
     group.count += p.count;
     group.available += p.available;
     group.chosen += p.chosen;
     group.selected ||= p.chosen > 0;
     group.full &&= p.chosen === p.available;
   }
-  flush(group);
-  return { projects, feed, total, feedTotal, startUnit, totalUnits, anchorUnit, eligible, chosen, full, available, anchorStart, offset, feedOffset };
+  if (group) yield group;
+}
+
+// Aggregate only when the catalog revision changes, independently of scroll requests.
+export function selectionSummary(entries) {
+  let eligible = 0, chosen = 0, full = 0, available = 0;
+  for (const g of projectGroups(entries, false, null, false)) {
+    eligible += Number(g.available > 0);
+    chosen += Number(g.selected);
+    full += Number(g.selected && g.full);
+    available += g.available;
+  }
+  return {eligible, chosen, full, available};
+}
+
+function compareSession(a,b) {
+  return b.time - a.time || compareText(a.id,b.id) ||
+    compareText(a.source,b.source) || compareText(a.project,b.project);
+}
+
+function* seekRows(entries, pane, showInvalid, cursor, backwards) {
+  const catalogs = new Map(entries.map(e => [e.source.id,e.catalog]));
+  for (const group of projectGroups(entries, showInvalid, cursor, backwards)) {
+    const atCursor = group.path === cursor?.path;
+    const header = {path:group.path};
+    if (pane === 'projects') {
+      if (!backwards || !atCursor) yield {...group, cursor:header};
+      continue;
+    }
+    const atSession = atCursor && cursor.id !== undefined;
+    if (backwards && atCursor && !atSession) continue;
+    if (!backwards && !atSession) yield {header:true, group, cursor:header};
+    const streams = group.members.map(m => catalogs.get(m.source).sessionsForView(
+      m.source, m.project, atSession ? cursor : null, backwards));
+    for (const row of mergeOrdered(streams, (a,b) => backwards ? compareSession(b,a) : compareSession(a,b))) {
+      const {source,project,id,time} = row;
+      yield {...row, path:group.path, invalid:group.invalid, cursor:{path:group.path,source,project,id,time}};
+    }
+    if (backwards) yield {header:true, group, cursor:header};
+  }
+}
+
+function takeWindow(rows, limit) {
+  const items = [];
+  for (const row of rows) {
+    if (items.length === limit) return {items, more:true};
+    items.push(row);
+  }
+  return {items, more:false};
+}
+
+export function cursorWindow(entries, { pane, showInvalid, cursor }) {
+  const size = pane === 'projects' ? PROJECT_PAGE : SESSION_PAGE;
+  const before = takeWindow(cursor ? seekRows(entries,pane,showInvalid,cursor,true) : [], size / 2);
+  const after = takeWindow(seekRows(entries,pane,showInvalid,cursor,false), size);
+  return {rows:before.items.reverse().concat(after.items), before:before.more, after:after.more};
 }
