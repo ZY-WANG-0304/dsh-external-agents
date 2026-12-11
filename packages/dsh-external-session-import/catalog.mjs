@@ -33,16 +33,20 @@ export function createCatalog(source, describe, summarize, parentSignal) {
   let selectFuture = false;
   let done = false, error = '', current = '', writes = 0;
 
-  let skippedProject;
+  const skippedProjects = new Set();
   async function emit(project, raw) {
     signal.throwIfAborted();
-    if (skippedProject === project.id) return;
+    if (skippedProjects.has(project.id)) return;
     current = project.id;
     let record = getProject.get(current);
     if (!record) {
       const p = await describe(project);
       signal.throwIfAborted();
-      if (!p) { skippedProject = project.id; return; }
+      if (!p) {
+        if (skippedProjects.size >= 256) skippedProjects.delete(skippedProjects.values().next().value);
+        skippedProjects.add(project.id);
+        return;
+      }
       const choice = db.prepare('SELECT inherit FROM group_choice WHERE path=?').get(p.path ?? '');
       addProject.run(p.id, p.title, p.path ?? '', Number(p.invalid), Number(p.existing), Number(!p.invalid && (choice?.inherit ?? selectFuture)));
       record = getProject.get(current);

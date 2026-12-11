@@ -656,21 +656,30 @@ window.__ModuleLoader__.load({
         mount.dataset.externalSessionImport = '';
         mount.style.display = 'contents';
         const style = document.createElement('style');
-        style.textContent = '[data-sidebar-workspace-header]:not(:has(input[tabindex="0"])) div:has(> [data-external-session-import]){max-width:none}';
+        style.textContent = `
+          [data-sidebar-workspace-header]:not(:has(input[tabindex="0"])) div:has(> [data-external-session-import]) { max-width: none }
+          [data-sidebar-workspace-header]:not(:has(input)):has([data-external-session-import]) { height: auto }
+          [data-sidebar-workspace-header]:not(:has(input)) div:has(> [data-external-session-import]) { flex-direction: column }
+        `;
         mount.append(style);
         let anchor;
         function sync() {
           if (anchor?.isConnected && anchor.previousSibling === mount) return;
-          const add = [...document.querySelectorAll('[data-sidebar-workspace-header] button[aria-label]')]
+          if (!anchor && mount.isConnected && !mount.nextSibling) return;
+          const header = document.querySelector('[data-sidebar-workspace-header]');
+          const add = [...(header?.querySelectorAll('button[aria-label]') ?? [])]
             .find(button => button.getAttribute('aria-label') === addLabel());
           anchor = add;
-          if (!add) {
+          // Profiles without a directory picker still have a header action group.
+          const group = add?.parentElement ?? header?.querySelector(':scope > div[class*="headerActions"]');
+          if (!group) {
             mount.remove();
             setPlacement(null);
             return;
           }
-          if (mount.nextSibling !== add) add.before(mount);
-          setPlacement(previous => previous?.className === add.className ? previous : { mount, className: add.className });
+          group.insertBefore(mount, add ?? null);
+          const className = add?.className ?? group.querySelector('button')?.className;
+          setPlacement(previous => previous && previous.className === className ? previous : { mount, className });
         }
         sync();
         const observer = new MutationObserver(sync);
@@ -678,7 +687,9 @@ window.__ModuleLoader__.load({
         return () => { observer.disconnect(); mount.remove(); };
       }, [addLabel]);
       return placement && createPortal(h('button', {
-        type: 'button', className: placement.className, title: importLabel(), 'aria-label': importLabel(), onClick: openImport,
+        type: 'button', className: placement.className,
+        style: placement.className ? undefined : { width: 36, height: 36, border: 0, background: 'transparent', color: 'inherit', cursor: 'pointer' },
+        title: importLabel(), 'aria-label': importLabel(), onClick: openImport,
       }, h(IconDownloadOutlineRegular, { size: 16, 'aria-hidden': true })), placement.mount);
     }
 
