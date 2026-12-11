@@ -2164,3 +2164,24 @@ test('directory aliases keep their title and members across cursor directions', 
     }
   } finally { catalog.close(); }
 });
+
+test('workspace scan remembers excluded projects across interleaved sessions', async () => {
+  const { createCatalog } = await import('../packages/dsh-external-session-import/catalog.mjs');
+  const { signal } = new AbortController();
+  const source = { signal, importer: {
+    async scan({ emit }) {
+      for (let i = 0; i < 2000; i++) {
+        await emit({ id: String(i % 2) }, { id: String(i) });
+      }
+    },
+  } };
+  let descriptions = 0;
+  const catalog = createCatalog(source, () => { descriptions++; return null; }, row => row, signal);
+  try {
+    await catalog.start(() => {});
+    assert.equal(catalog.status().error, '');
+    assert.equal(descriptions, 2);
+  } finally {
+    catalog.close();
+  }
+});

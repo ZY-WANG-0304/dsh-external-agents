@@ -769,18 +769,23 @@ export function apply(ctx) {
       if (!/^[a-zA-Z0-9-]{16,64}$/.test(key)) throw new ImportError(400, 'Invalid scan key');
       let entry = catalogs.get(key);
       if (entry && entry.source !== source) throw new ImportError(409, 'Provider changed');
+      const workspaceId = params.get('workspaceId');
+      if (entry && entry.workspaceId !== workspaceId) throw new ImportError(409, 'Workspace changed');
       if (!entry) {
         if (params.get('resume') === '1') throw new ImportError(410, 'Scan expired. Reopen the import dialog.');
         if (catalogs.size >= 64) throw new ImportError(429, 'Too many open scans');
         const registered = new Set(ctx.get('workspaceRegistry')?.list().map(w => w.path));
+        const workspace = workspaceId === null ? null : ctx.get('workspaceRegistry')?.get(workspaceId);
+        if (workspaceId !== null && !workspace) throw new ImportError(404, 'The destination workspace is unavailable.');
         const catalog = createCatalog(source, async p => {
           const path = await localDirectory(p.path);
+          if (workspace && path !== workspace.path) return null;
           return { ...p, path: path || p.path || p.id, invalid: !path, existing: registered.has(path) };
         }, raw => {
           const row = normalizeSummary(raw);
           return index.findSessionId(source.providerId, [row.id, row.externalSessionId]) ? null : row;
         }, lifetime.signal);
-        entry = { catalog, source };
+        entry = { catalog, source, workspaceId };
         catalogs.set(key, entry);
         void catalog.start(signal => index.sync(signal));
       }
@@ -854,6 +859,12 @@ export function apply(ctx) {
         const path = await localDirectory(project.path);
         if (!path) throw new ImportError(400, 'The source directory is unavailable.', 'invalid-path');
         if (!ctx.get('workspaceRegistry')) throw new ImportError(503, 'The Harness workspace registry is unavailable.');
+        if (entry.workspaceId !== null) {
+          const workspace = ctx.get('workspaceRegistry').get(entry.workspaceId);
+          if (!workspace || workspace.path !== path) throw new ImportError(409, 'The destination workspace has changed.');
+          const result = await importSession(source, sessionId, workspace, signal);
+          return { ...result, workspaceId: workspace.id, reusedWorkspace: true };
+        }
         return importSession(source, sessionId, undefined, signal, { path, title: project.title });
       }
       const workspace = body.workspaceId === undefined ? undefined

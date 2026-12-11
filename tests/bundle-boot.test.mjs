@@ -637,6 +637,19 @@ test('DSH web-app bridges PTC tools and imports provider history through the bun
       assert.equal(failed.status, 400);
       assert.equal(failed.data.code, 'empty-session');
       const body = { source, sessionId: summary.id };
+      const repository = ctx.get('workspaceRegistry');
+      const named = await repository.create(workspaceDir, 'My Harness title');
+      const scoped = { source, key: 'scoped-workspace-test', workspaceId: named.id };
+      let scopedPage;
+      do {
+        const response = await importApi('scan', scoped);
+        assert.equal(response.status, 200);
+        scopedPage = response.data;
+        if (!scopedPage.done) await new Promise(r => setTimeout(r, 10));
+      } while (!scopedPage.done);
+      assert.deepEqual(scopedPage.projects.map(project => project.id), ['planning']);
+      assert.equal((await importApi('scan', { ...scoped, workspaceId: 'unknown' })).status, 409);
+      await importApi('scan/select', null, { key: scoped.key, checked: true });
       const copies = await Promise.all([importApi('import', null, body), importApi('import', null, body)]);
       assert.deepEqual(copies.map((result) => result.status), [200, 200]);
       assert.deepEqual(copies.map((result) => result.data.existing).sort(), [false, true]);
@@ -646,10 +659,8 @@ test('DSH web-app bridges PTC tools and imports provider history through the bun
       const listedAfterImport = await importApi('sessions', { source, projectId: 'planning' });
       assert.deepEqual(listedAfterImport.data.sessions.map((item) => item.id), [emptySession.id]);
 
-      const repository = ctx.get('workspaceRegistry');
-      const named = await repository.create(workspaceDir, 'My Harness title');
       assert.equal(named.sessionIds.includes(importedId), false);
-      const attached = await importApi('import', null, { ...body, projectId:'planning', key:scanParams.key });
+      const attached = await importApi('import', null, { ...body, projectId:'planning', key:scoped.key });
       assert.equal(attached.data.workspaceId, named.id);
       assert.equal(attached.data.reusedWorkspace, true);
       assert.equal(named.title, 'My Harness title');
