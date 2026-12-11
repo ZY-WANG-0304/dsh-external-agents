@@ -212,7 +212,8 @@ window.__ModuleLoader__.load({
 
       function startScan(id) {
         if (scans.current.has(id)) return;
-        scans.current.set(id, { key: crypto.randomUUID() });
+        const key = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
+        scans.current.set(id, { key });
         updateSource(id, item => ({ ...item, enabled: true, scanning: true, projectsError: '', revision: null }));
         scans.current.get(id).ready = refresh(id);
       }

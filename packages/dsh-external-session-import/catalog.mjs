@@ -79,7 +79,7 @@ export function createCatalog(source, describe, summarize, parentSignal) {
     totals = db.prepare(`SELECT coalesce(sum(c.n>c.imported),0) AS eligible,
       coalesce(sum(c.chosen>0),0) AS chosenProjects,
       coalesce(sum((c.chosen>0) AND c.chosen=c.n-c.imported),0) AS fullProjects,
-      coalesce(sum(c.chosen),0) AS chosenSessions,coalesce(max(p.inherit),0) AS bulk
+      coalesce(sum(c.chosen),0) AS chosenSessions,(coalesce(max(p.inherit),0) OR EXISTS(SELECT 1 FROM group_choice WHERE inherit=1)) AS bulk
       FROM project p JOIN project_count c ON c.project=p.id WHERE p.invalid=0`).get();
     totalsRevision = writes;
   }

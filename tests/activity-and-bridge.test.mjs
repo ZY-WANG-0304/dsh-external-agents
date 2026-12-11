@@ -2058,6 +2058,10 @@ test('catalog exposes partial scans, pages projects and summaries, and reuses sc
   try {
     const finished = catalog.start(async () => {});
     await partial.promise;
+    catalog.select({ group: '/not-yet-discovered', checked: true });
+    assert.equal(catalog.status().bulk, true);
+    catalog.select({ group: '/not-yet-discovered', checked: false });
+    assert.equal(catalog.status().bulk, false);
     const first = catalog.read(view);
     assert.equal(first.done, false);
     assert.deepEqual(first.projects.map(p => p.id), ['1']);
