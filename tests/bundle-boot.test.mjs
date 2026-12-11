@@ -424,6 +424,43 @@ test('ExternalAgentsService persists provider config overrides and hot-toggles L
   }
 });
 
+test('moving cards in a second profile preserves shared provider settings and the first profile order', async () => {
+  const { Context } = await import('@deepseek-ai/cordis');
+  const { default: Llm } = await import('@deepseek-ai/dsh-llm');
+  const { ExternalAgentsService } = await import('../packages/dsh-hybrid-agent-loop/src/registry.mjs');
+  const home = mkdtempSync(join(tmpdir(), 'dsh-order-profiles-'));
+  const contexts = [];
+  const profile = async (name) => {
+    const ctx = new Context();
+    contexts.push(ctx);
+    ctx.provide('profileContext', { dir: join(home, 'profiles', name), home });
+    await ctx.plugin(Llm).await();
+    await ctx.plugin(ExternalAgentsService).await();
+    const service = ctx.get('externalAgents');
+    for (const id of ['codex', 'claude']) {
+      service.registerDriver({
+        contractVersion: 1, id, provider: { id, displayName: id }, startTurn() {},
+      }, { discoverOnStart: false });
+    }
+    return service;
+  };
+  try {
+    const first = await profile('first');
+    const second = await profile('second');
+    first.updateDriverConfig('codex', { enabled: false });
+    second.moveDriver('claude', 'codex', 'before');
+    first.updateDriverConfig('claude', { exposeUnavailable: true });
+    const restoredFirst = (await profile('first')).listDrivers();
+    const restoredSecond = (await profile('second')).listDrivers();
+    assert.deepEqual(restoredFirst.map(driver => driver.id), ['codex', 'claude']);
+    assert.deepEqual(restoredSecond.map(driver => driver.id), ['claude', 'codex']);
+    assert.equal(restoredSecond.find(driver => driver.id === 'codex').enabled, false);
+  } finally {
+    for (const ctx of contexts) await ctx.fiber.dispose();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test('DSH web-app bridges PTC tools and imports provider history through the bundle', async () => {
   const tempRoot = mkdtempSync(join(tmpdir(), 'dsh-web-ptc-boot-'));
   const home = join(tempRoot, 'dsh-home');

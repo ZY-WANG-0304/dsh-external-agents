@@ -332,7 +332,7 @@ window.__ModuleLoader__.load({
                 typeof payload.refreshing === 'boolean'
                   ? payload.refreshing
                   : payload.drivers.some((d) => Boolean(d?.refreshing));
-              snapshot = { drivers: payload.drivers, loaded: true, refreshing };
+              snapshot = { drivers: payload.drivers, loaded: true, registryKnown: true, refreshing };
               notify();
             } else if (!snapshot.loaded) {
               snapshot = { drivers: snapshot.drivers, loaded: true, refreshing: false };
@@ -698,7 +698,7 @@ window.__ModuleLoader__.load({
 
       // Scope the prefix to model rows with a known native provider ID. Names can
       // be localized or shared by a native provider and an external driver.
-      const nativeHeadings = driversLoaded && typeof CSS !== 'undefined'
+      const nativeHeadings = driversSnapshot.registryKnown && typeof CSS !== 'undefined'
         ? nativeGroups.map(group =>
             `[data-menu-group]:has(> [role="menuitemradio"] [data-provider-id="${CSS.escape(group.id)}"][data-model-id]) > [data-menu-group-heading]::before`)
         : [];
@@ -1082,8 +1082,6 @@ window.__ModuleLoader__.load({
           className: 'dsh-ext-settings-card',
           'data-dsh-external-provider': driver.id,
           'data-drop': props.dropPosition,
-          onDragOver: event => props.onDragOver(event, driver.id),
-          onDrop: event => props.onDrop(event, driver.id),
           'data-disabled': enabled ? undefined : 'true',
         },
         h(
@@ -1094,7 +1092,7 @@ window.__ModuleLoader__.load({
             { className: 'dsh-ext-settings-identity', draggable: !props.reordering,
               onDragStart: event => props.onDragStart(event, driver.id), onDragEnd: props.onDragEnd },
             h('button', {
-              type: 'button', className: 'dsh-ext-settings-grip', disabled: props.reordering,
+              type: 'button', className: 'dsh-ext-settings-grip', 'aria-disabled': props.reordering,
               'aria-label': t('settings.reorder', { name: driver.displayName }), title: t('settings.reorder', { name: driver.displayName }),
               onKeyDown: event => {
                 if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return;
@@ -1363,7 +1361,9 @@ window.__ModuleLoader__.load({
       }, [driversStore]);
 
       const drivers = Array.isArray(driversSnapshot.drivers) ? driversSnapshot.drivers : [];
-      const dragging = React.useRef(null);
+      const listRef = React.useRef(null);
+      const dragCleanup = React.useRef(null);
+      React.useEffect(() => () => dragCleanup.current?.(), []);
       const [drop, setDrop] = React.useState(null);
       const [reordering, setReordering] = React.useState(false);
       const [reorderError, setReorderError] = React.useState('');
@@ -1381,12 +1381,51 @@ window.__ModuleLoader__.load({
           setReordering(false);
         }
       };
-      const dropPosition = event => {
-        const rect = event.currentTarget.getBoundingClientRect();
-        return event.clientY < rect.top + rect.height / 2 ? 'before' : 'after';
+      const startDrag = (event, sourceId) => {
+        const list = listRef.current;
+        const doc = list.ownerDocument;
+        event.dataTransfer.effectAllowed = 'move';
+        event.dataTransfer.setData('text/plain', sourceId);
+        event.dataTransfer.setDragImage(event.currentTarget.closest('li'), 20, 20);
+
+        // Resolve the same insertion boundary for both the indicator and drop,
+        // including the gaps, side margins, and space beyond the first/last card.
+        const destination = y => {
+          const cards = Array.from(list.children);
+          const before = cards.find(card => {
+            const rect = card.getBoundingClientRect();
+            return y < rect.top + rect.height / 2;
+          });
+          const card = before || cards.at(-1);
+          if (!card || card.dataset.dshExternalProvider === sourceId ||
+              (before && before.previousElementSibling?.dataset.dshExternalProvider === sourceId)) return null;
+          return { id: card.dataset.dshExternalProvider, position: before ? 'before' : 'after' };
+        };
+        const over = e => {
+          e.preventDefault();
+          e.dataTransfer.dropEffect = 'move';
+          const next = destination(e.clientY);
+          setDrop(prev => prev?.id === next?.id && prev?.position === next?.position ? prev : next);
+        };
+        const finish = e => {
+          e.preventDefault();
+          const next = destination(e.clientY);
+          endDrag();
+          if (next) void move(sourceId, next.id, next.position);
+        };
+        const leave = e => { if (!e.relatedTarget) setDrop(null); };
+        doc.addEventListener('dragover', over, true);
+        doc.addEventListener('drop', finish, true);
+        doc.addEventListener('dragleave', leave, true);
+        dragCleanup.current = () => {
+          doc.removeEventListener('dragover', over, true);
+          doc.removeEventListener('drop', finish, true);
+          doc.removeEventListener('dragleave', leave, true);
+        };
       };
       const endDrag = () => {
-        dragging.current = null;
+        dragCleanup.current?.();
+        dragCleanup.current = null;
         setDrop(null);
       };
       const anyRefreshing = Boolean(driversSnapshot.refreshing);
@@ -1449,7 +1488,7 @@ window.__ModuleLoader__.load({
             ? h('div', { className: 'dsh-ext-settings-empty' }, translate('settings.empty'))
             : h(
                 'ul',
-                { className: 'dsh-ext-settings-list' },
+                { className: 'dsh-ext-settings-list', ref: listRef },
                 drivers.map((driver, index) =>
                   h(ExternalAgentProviderCard, {
                     key: driver.id,
@@ -1460,25 +1499,8 @@ window.__ModuleLoader__.load({
                     onCloseSettings: close,
                     reordering,
                     dropPosition: drop?.id === driver.id ? drop.position : undefined,
-                    onDragStart: (event, id) => {
-                      dragging.current = id;
-                      event.dataTransfer.effectAllowed = 'move';
-                      event.dataTransfer.setData('text/plain', id);
-                      event.dataTransfer.setDragImage(event.currentTarget.closest('li'), 20, 20);
-                    },
+                    onDragStart: startDrag,
                     onDragEnd: endDrag,
-                    onDragOver: (event, id) => {
-                      if (!dragging.current || dragging.current === id) return;
-                      event.preventDefault();
-                      const position = dropPosition(event);
-                      if (drop?.id !== id || drop.position !== position) setDrop({ id, position });
-                    },
-                    onDrop: (event, id) => {
-                      if (!dragging.current) return;
-                      event.preventDefault();
-                      void move(dragging.current, id, dropPosition(event));
-                      endDrag();
-                    },
                     onStep: (id, step) => void move(id, drivers[index + step]?.id, step < 0 ? 'before' : 'after'),
                   }),
                 ),

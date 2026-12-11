@@ -100,16 +100,11 @@ function readPersistedConfig(filePath) {
   }
 }
 
-/**
- * Atomically write persisted provider overrides to disk.
- * @param {string | null} filePath
- * @param {Record<string, { enabled?: boolean; binaryPath?: string; exposeUnavailable?: boolean }>} providers
- */
-function writePersistedConfig(filePath, providers, driverOrder) {
+function writePersistedConfig(filePath, config) {
   if (!filePath) return;
   const dir = dirname(filePath);
   mkdirSync(dir, { recursive: true });
-  const payload = `${JSON.stringify({ version: CONFIG_SCHEMA_VERSION, providers, driverOrder }, null, 2)}\n`;
+  const payload = `${JSON.stringify({ version: CONFIG_SCHEMA_VERSION, ...config }, null, 2)}\n`;
   const tmpPath = `${filePath}.tmp-${process.pid}-${Date.now()}-${randomBytes(6).toString('hex')}`;
   try {
     writeFileSync(tmpPath, payload, 'utf8');
@@ -560,7 +555,14 @@ export class ExternalAgentsService extends Service {
     /** @type {Record<string, { enabled?: boolean; binaryPath?: string; exposeUnavailable?: boolean }>} */
     const config = readPersistedConfig(this.configFilePath);
     this.providerOverrides = config.providers;
-    this.driverOrder = config.driverOrder;
+    // Provider settings historically live under DSH home. Keep card moves in
+    // their own file so a drag never rewrites another runtime's provider settings.
+    const profileDir = ctx.get?.('profileContext')?.dir;
+    this.orderFilePath = profileDir && process.env.DSH_EXTERNAL_AGENTS_CONFIG_PATH === undefined
+      ? join(profileDir, 'state', 'external-agent-order.json')
+      : this.configFilePath && this.configFilePath + '.order.json';
+    this.driverOrder = this.orderFilePath && existsSync(this.orderFilePath)
+      ? readPersistedConfig(this.orderFilePath).driverOrder : config.driverOrder;
     // Topology events fire during registration, before the driver receives its handle.
     // Coalesce them so native routes added later also stay ahead of external routes.
     let queued = false;
@@ -819,7 +821,9 @@ export class ExternalAgentsService extends Service {
     }
     const prevBinaryPath = record.configuredBinaryPath();
     const prevEnabled = record.isEnabled();
-    let current = patch.reset === true ? {} : { ...(this.providerOverrides[driverId] || {}) };
+    const stored = this.configFilePath ? readPersistedConfig(this.configFilePath)
+      : { providers: this.providerOverrides, driverOrder: this.driverOrder };
+    const current = patch.reset === true ? {} : { ...stored.providers[driverId] };
 
     if (patch.reset !== true) {
       if (typeof patch.enabled === 'boolean') {
@@ -840,14 +844,14 @@ export class ExternalAgentsService extends Service {
       }
     }
 
-    const nextOverrides = { ...this.providerOverrides };
+    const nextOverrides = { ...stored.providers };
     if (Object.keys(current).length > 0) {
       nextOverrides[driverId] = current;
     } else {
       delete nextOverrides[driverId];
     }
 
-    writePersistedConfig(this.configFilePath, nextOverrides, this.driverOrder);
+    writePersistedConfig(this.configFilePath, { ...stored, providers: nextOverrides });
     this.providerOverrides = nextOverrides;
     record.applyOverride(current);
 
@@ -1246,7 +1250,7 @@ export class ExternalAgentsService extends Service {
     ids.delete(driverId);
     const next = [...ids];
     next.splice(next.indexOf(targetId) + (position === 'after' ? 1 : 0), 0, driverId);
-    writePersistedConfig(this.configFilePath, this.providerOverrides, next);
+    writePersistedConfig(this.orderFilePath, { driverOrder: next });
     this.driverOrder = next;
     this.syncCatalogOrder();
     this.hostCtx.emit('external-agent/driver-changed', { action: 'reordered', driverId,
