@@ -42,6 +42,7 @@ window.__ModuleLoader__.load({
     const DICTIONARIES = {
       zh: {
         'engine.native': 'Harness',
+        'turn.agentModel': '本轮对话由 {agent} 使用 {model} 完成。',
         'tooltip.current': '当前执行引擎：{engine}（点击切换）',
         'tooltip.currentSingle': '当前执行引擎：{engine}',
         'menu.title': '执行引擎',
@@ -89,6 +90,7 @@ window.__ModuleLoader__.load({
       },
       en: {
         'engine.native': 'Harness',
+        'turn.agentModel': 'This turn was completed by {agent} using {model}.',
         'tooltip.current': 'Active runtime engine: {engine} (click to switch)',
         'tooltip.currentSingle': 'Active runtime engine: {engine}',
         'menu.title': 'Runtime Engine',
@@ -163,6 +165,9 @@ window.__ModuleLoader__.load({
       '.dsh-ext-engine-trigger:disabled{color:var(--dsw-alias-label-dimmed);opacity:.5;cursor:default}',
       '.dsh-ext-engine-icon{display:inline-flex;align-items:center;justify-content:center;flex:none;width:16px;height:16px}',
       '.dsh-ext-engine-icon svg{max-width:16px;max-height:16px;display:block}',
+      '.dsh-ext-turn-agent{order:1;display:inline-flex;align-items:center;justify-content:center;flex:none;width:24px;height:24px;padding:4px;box-sizing:border-box;border:0;border-radius:4px;background:transparent;color:var(--dsw-alias-label-tertiary);cursor:default}',
+      '.dsh-ext-turn-agent:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary,#4d6bfe);outline-offset:2px}',
+      '.dsh-ext-turn-agent svg,.dsh-ext-turn-agent img{width:16px;height:16px}',
       '.dsh-ext-engine-icon-native{color:var(--dsw-alias-label-primary,currentColor)}',
       '.dsh-ext-engine-trigger .dsh-ext-engine-icon{width:15px;height:15px}',
       '.dsh-ext-engine-trigger .dsh-ext-engine-icon svg{max-width:15px;max-height:15px}',
@@ -531,6 +536,151 @@ window.__ModuleLoader__.load({
       return h(GenericTerminalIcon);
     }
 
+    // Compatibility adapter for DSH's running-status DOM. Keep React-owned
+    // children intact and fail open to the original whale on unknown layouts.
+    function installRunningIconOverride(trigger) {
+      const root = trigger?.closest('[data-conversation-content][data-conversation-session]');
+      const source = trigger?.querySelector('.dsh-ext-engine-icon');
+      if (!root || !source || trigger.dataset.dshEngine === 'native') return () => {};
+      const doc = root.ownerDocument;
+      const Observer = doc.defaultView.MutationObserver;
+      const overlays = new Map();
+      const style = doc.createElement('style');
+      style.textContent = `
+        [data-dsh-running-icon] > :not(.dsh-ext-running-glyph) { visibility: hidden !important; }
+        [data-dsh-running-icon] > .dsh-ext-running-glyph {
+          position: absolute; inset: 0; display: flex; align-items: center;
+          justify-content: center; pointer-events: none; visibility: visible;
+        }
+        [data-dsh-running-icon] > .dsh-ext-running-glyph > :is(svg,img) {
+          width: 100% !important; height: 100% !important;
+        }
+      `;
+      doc.head.appendChild(style);
+      const restore = (icon, overlay) => {
+        overlay.remove();
+        icon.removeAttribute('data-dsh-running-icon');
+        overlays.delete(icon);
+      };
+      const sync = () => {
+        observer.disconnect();
+        for (const [icon, overlay] of overlays) {
+          if (!root.contains(icon) || !icon.closest('[data-chat-running]') || overlay.parentNode !== icon) {
+            restore(icon, overlay);
+          }
+        }
+        for (const row of root.querySelectorAll('[data-chat-running]')) {
+          // A nested conversation owns its own indicator and engine selection.
+          if (row.closest('[data-conversation-content]') !== root) continue;
+          const content = row.lastElementChild;
+          const icon = content?.firstElementChild;
+          if (!icon || icon.tagName !== 'SPAN' || icon.getAttribute('aria-hidden') !== 'true'
+            || !icon.querySelector(':scope > svg[viewBox="0 0 16 16"]')
+            || !icon.querySelector(':scope > span:not(.dsh-ext-running-glyph)')
+            || overlays.has(icon)) continue;
+          const overlay = source.cloneNode(true);
+          overlay.className = 'dsh-ext-running-glyph';
+          overlay.setAttribute('aria-hidden', 'true');
+          // Brand SVG gradients use IDs; each copy needs its own references.
+          const suffix = `_running_${++iconInstanceCounter}`;
+          for (const element of overlay.querySelectorAll('[id]')) {
+            const oldId = element.id;
+            element.id += suffix;
+            for (const target of overlay.querySelectorAll('*')) {
+              for (const attr of [...target.attributes]) {
+                if (attr.value.includes(`url(#${oldId})`)) {
+                  target.setAttribute(attr.name, attr.value.replaceAll(`url(#${oldId})`, `url(#${element.id})`));
+                }
+              }
+            }
+          }
+          icon.appendChild(overlay);
+          icon.setAttribute('data-dsh-running-icon', '');
+          overlays.set(icon, overlay);
+        }
+        // Clock text updates do not need work; observe only node insertion/removal.
+        observer.observe(root, { childList: true, subtree: true });
+      };
+      const observer = new Observer(sync);
+      sync();
+      return () => {
+        observer.disconnect();
+        for (const [icon, overlay] of overlays) restore(icon, overlay);
+        style.remove();
+      };
+    }
+
+    // Message identity comes from the durable assistant event, never the live
+    // model picker. Share one index per event window across all footer badges.
+    function createMessageRouteReader(eventSource) {
+      let previous;
+      let routes = new Map();
+      return (messageId) => {
+        const window = eventSource?.getSnapshot();
+        if (window && window !== previous) {
+          const change = window.change;
+          const consecutive = previous && window.revision === previous.revision + 1;
+          const changed = change?.kind === 'settle-assistant' ? [change.entry] : change?.entries;
+          const relevant = changed?.some(entry => entry?.event?.type === 'assistant/message');
+          if (!consecutive || change?.kind === 'replace' || relevant) {
+            routes = new Map();
+            for (const entry of window.entries || []) {
+              const event = entry.event;
+              if (event?.type !== 'assistant/message') continue;
+              const message = event.data?.message;
+              const source = message?.source;
+              if (message?.id && typeof source?.provider === 'string' && typeof source?.model === 'string') {
+                routes.set(message.id, source);
+              }
+            }
+          }
+          previous = window;
+        }
+        return routes.get(messageId) || null;
+      };
+    }
+
+    function messageAgentIdentity(route, drivers, groups) {
+      const builtins = {
+        'local-codex': { id: 'codex', displayName: 'Codex' },
+        'local-claude': { id: 'claude', displayName: 'Claude Code' },
+        'local-antigravity': { id: 'antigravity', displayName: 'Antigravity' },
+      };
+      const driver = drivers.find(item => item.providerId === route.provider) || builtins[route.provider];
+      const engineKey = driver?.id || (route.provider.startsWith('local-') ? 'unknown' : 'native');
+      const agent = driver?.displayName || driver?.shortLabel || (engineKey === 'native' ? 'Harness' : route.provider);
+      const model = groups.find(group => group.id === route.provider)?.models?.find(item => item.id === route.model);
+      return { driver, engineKey, agent, model: model?.name || route.model };
+    }
+
+    function MessageAgentBadge({ messageId, eventSource, readRoute, driversStore, directory, t }) {
+      const route = React.useSyncExternalStore(
+        (listener) => eventSource ? eventSource.subscribe(listener) : () => {},
+        () => readRoute(messageId),
+      );
+      const drivers = React.useSyncExternalStore(
+        (listener) => driversStore.subscribe(listener),
+        () => driversStore.getSnapshot(),
+      );
+      const models = React.useSyncExternalStore(
+        (listener) => directory ? directory.subscribe(listener) : () => {},
+        () => directory ? directory.getSnapshot() : EMPTY_DIRECTORY_SNAPSHOT,
+      );
+      const uid = React.useRef(null);
+      if (uid.current === null) uid.current = `message_${++iconInstanceCounter}`;
+      React.useEffect(() => { ensureStyles(); }, []);
+      if (!route) return null;
+      const identity = messageAgentIdentity(route, drivers.drivers, models.groups || []);
+      const translate = typeof t === 'function' ? t : fallbackTranslate;
+      const label = translate('turn.agentModel', { agent: identity.agent, model: identity.model });
+      const badge = h('button', {
+        type: 'button', className: 'dsh-ext-turn-agent',
+        'aria-label': label, 'data-dsh-message-agent': identity.engineKey,
+        title: Tooltip ? undefined : label,
+      }, h(EngineGlyph, { engineKey: identity.engineKey, driver: identity.driver, uid: uid.current }));
+      return Tooltip ? h(Tooltip, { label, side: 'top', portal: true }, badge) : badge;
+    }
+
     function FallbackChevronIcon() {
       return h(
         'svg',
@@ -578,6 +728,7 @@ window.__ModuleLoader__.load({
         uidRef.current = String(iconInstanceCounter);
       }
       const lastSelectionByEngineRef = React.useRef({});
+      const triggerRef = React.useRef(null);
 
       React.useEffect(() => {
         ensureStyles();
@@ -596,6 +747,11 @@ window.__ModuleLoader__.load({
       const currentProvider = state?.current?.provider || null;
       const currentDriver = currentProvider ? driverByProvider.get(currentProvider) || null : null;
       const currentEngine = currentProvider ? (currentDriver ? currentDriver.id : 'native') : null;
+
+      React.useEffect(() => {
+        if (!available || !driversLoaded || !currentEngine || currentEngine === 'native') return;
+        return installRunningIconOverride(triggerRef.current);
+      }, [available, driversLoaded, currentEngine, currentDriver]);
 
       React.useEffect(() => {
         if (!driversLoaded) return;
@@ -729,6 +885,7 @@ window.__ModuleLoader__.load({
         {
           type: 'button',
           className: 'dsh-ext-engine-trigger',
+          ref: triggerRef,
           'data-dsh-engine': currentEngine,
           'data-single': canSwitch ? undefined : 'true',
           'aria-label': translate('aria.trigger', { engine: engineLabel }),
@@ -1515,6 +1672,22 @@ window.__ModuleLoader__.load({
       apply(ctx) {
         const driversStore = createDriversStore();
         driversStore.refresh();
+        const routeReaders = new WeakMap();
+        ctx.slots.inject('conversation.chat.assistant-actions', () => ctx.slots.register({
+          name: 'conversation.chat.assistant-actions',
+          id: 'dsh-external-agent-providers/message-agent',
+          order: 100,
+          locale: LOCALE_NS,
+          inject: (sessionId) => {
+            const eventSource = ctx.sessions.binding(sessionId)?.eventSource;
+            let readRoute = eventSource && routeReaders.get(eventSource);
+            if (!readRoute) {
+              readRoute = createMessageRouteReader(eventSource);
+              if (eventSource) routeReaders.set(eventSource, readRoute);
+            }
+            return { eventSource, readRoute, driversStore, directory: ctx.modelDirectories.directoryFor(sessionId).store };
+          },
+        }, MessageAgentBadge));
         if (typeof ctx.inject === 'function') {
           ctx.inject(['remote'], (remoteCtx) => {
             if (typeof remoteCtx.remote?.$on !== 'function') return;

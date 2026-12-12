@@ -2185,3 +2185,65 @@ test('workspace scan remembers excluded projects across interleaved sessions', a
     catalog.close();
   }
 });
+
+test('message Agent badge uses durable message routes and keeps historical attribution after model switches', () => {
+  const source = readFileSync(new URL('../packages/dsh-external-agent-providers/src/client.js', import.meta.url), 'utf8');
+  const slots = new Map();
+  const React = {
+    createElement: (type, props, ...children) => ({ type, props: props || {}, children }),
+    useSyncExternalStore: (_subscribe, getSnapshot) => getSnapshot(),
+    useRef: value => ({ current: value }),
+    useEffect() {},
+  };
+  let plugin;
+  const window = { __ModuleLoader__: { load({ factory }) {
+    plugin = factory(name => { if (name === 'react') return React; throw new Error(name); });
+  } } };
+  new Function('window', source)(window);
+  const message = (id, provider, model) => ({ type: 'event', event: {
+    type: 'assistant/message', data: { message: { id, source: { provider, model } } },
+  } });
+  const codex = message('reply-1', 'local-codex', 'gpt-5.4');
+  const claude = message('reply-2', 'local-claude', 'claude-opus-4-6');
+  let snapshot = { revision: 1, entries: [codex, claude], change: { kind: 'replace' } };
+  const eventSource = { subscribe: () => () => {}, getSnapshot: () => snapshot };
+  let modelSnapshot = { current: { provider: 'local-claude', model: 'claude-opus-4-6' }, groups: [
+    { id: 'local-codex', models: [{ id: 'gpt-5.4', name: 'GPT-5.4' }] },
+    { id: 'local-claude', models: [{ id: 'claude-opus-4-6', name: 'Claude Opus 4.6' }] },
+  ] };
+  const directory = { subscribe: () => () => {}, getSnapshot: () => modelSnapshot };
+  plugin.apply({
+    effect(fn) { fn(); },
+    locale: { register: () => () => {} },
+    slots: { inject(_name, fn) { fn(); }, register(options, Component) { slots.set(options.name, { options, Component }); } },
+    sessions: { binding: id => ({ eventSource: id === 'session-2'
+      ? { subscribe: () => () => {}, getSnapshot: () => ({ revision: 1, entries: [message('reply-1', 'local-claude', 'other-model')], change: { kind: 'replace' } }) }
+      : eventSource }) },
+    modelDirectories: { directoryFor: () => ({ store: directory }) },
+  });
+  const slot = slots.get('conversation.chat.assistant-actions');
+  const props = slot.options.inject('session-1');
+  const render = id => slot.Component({ ...props, messageId: id });
+  assert.equal(render('reply-1').props['data-dsh-message-agent'], 'codex');
+  assert.equal(render('reply-1').props['aria-label'], 'This turn was completed by Codex using GPT-5.4.');
+  assert.equal(render('reply-2').props['aria-label'], 'This turn was completed by Claude Code using Claude Opus 4.6.');
+  modelSnapshot = { ...modelSnapshot, current: { provider: 'native', model: 'another-model' } };
+  assert.equal(render('reply-1').props['aria-label'], 'This turn was completed by Codex using GPT-5.4.');
+  assert.equal(render('missing'), null);
+  const secondSession = slot.options.inject('session-2');
+  assert.equal(secondSession.readRoute('reply-1').provider, 'local-claude');
+  assert.equal(props.readRoute('reply-1').provider, 'local-codex', 'same message IDs in different sessions stay isolated');
+  const oldRoute = props.readRoute('reply-1');
+  snapshot = { revision: 2, entries: snapshot.entries, change: { kind: 'append', entries: [{ event: { type: 'assistant/live-chunk' } }] } };
+  assert.equal(props.readRoute('reply-1'), oldRoute, 'streaming does not churn historical route objects');
+  const native = message('reply-3', 'deepseek', 'deepseek-v3');
+  snapshot = { revision: 3, entries: [...snapshot.entries, native], change: { kind: 'settle-assistant', entry: native } };
+  assert.equal(render('reply-3').props['data-dsh-message-agent'], 'native');
+  assert.equal(render('reply-3').props['aria-label'], 'This turn was completed by Harness using deepseek-v3.');
+  const older = message('reply-old', 'local-antigravity', 'gemini-pro');
+  snapshot = { revision: 4, entries: [older, ...snapshot.entries], change: { kind: 'prepend', entries: [older] } };
+  assert.equal(render('reply-old').props['data-dsh-message-agent'], 'antigravity');
+  snapshot = { revision: 5, entries: [claude], change: { kind: 'replace' } };
+  assert.equal(render('reply-1'), null, 'history replacement removes stale identity');
+  assert.equal(render('reply-2').props['data-dsh-message-agent'], 'claude');
+});
