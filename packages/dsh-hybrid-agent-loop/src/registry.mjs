@@ -67,9 +67,9 @@ function normalizeProviderOverride(raw) {
 }
 
 const bundledDriverIds = ['codex', 'claude', 'antigravity'];
-const VALID_REPLY_BADGE_PLACEMENTS = new Set(['turn-tail', 'assistant-actions', 'hidden']);
+const VALID_REPLY_BADGE_PLACEMENTS = new Set(['turn-tail', 'turn-tail-top', 'assistant-actions', 'hidden']);
 export const DEFAULT_DISPLAY_SETTINGS = Object.freeze({
-  replyBadgePlacement: 'turn-tail',
+  replyBadgePlacement: 'turn-tail-top',
   showNativeReplyBadge: true,
 });
 
@@ -734,7 +734,7 @@ export class ExternalAgentsService extends Service {
                 !VALID_REPLY_BADGE_PLACEMENTS.has(rawDisplay.replyBadgePlacement))
             ) {
               return Response.json(
-                { error: 'display.replyBadgePlacement must be one of turn-tail, assistant-actions, hidden' },
+                { error: 'display.replyBadgePlacement must be one of turn-tail, turn-tail-top, assistant-actions, hidden' },
                 { status: 400 },
               );
             }

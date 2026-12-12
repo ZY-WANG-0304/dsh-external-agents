@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -1685,7 +1685,7 @@ test('settings.section & settings.section.icon render connected providers and po
     const showNativeSwitch = findNodes(sectionTree, (n) => n.props?.['data-dsh-reply-badge-show-native'] === 'true')[0];
     assert.ok(placementSelect, 'settings page should expose reply badge placement select');
     assert.ok(showNativeSwitch, 'settings page should expose native Harness reply badge switch');
-    assert.equal(placementSelect.props.value, 'turn-tail');
+    assert.equal(placementSelect.props.value, 'turn-tail-top');
     assert.equal(showNativeSwitch.props['aria-checked'], true);
 
     fetchCalls.length = 0;
@@ -2235,29 +2235,44 @@ test('message Agent badge uses durable message routes and keeps historical attri
   plugin.apply({
     effect(fn) { fn(); },
     locale: { register: () => () => {} },
-    slots: { inject(_name, fn) { fn(); }, register(options, Component) { slots.set(options.name, { options, Component }); } },
+    slots: {
+      inject(_name, fn) { fn(); },
+      register(options, Component) {
+        slots.set(options.name, { options, Component });
+        if (options.id) slots.set(`${options.name}:${options.id}`, { options, Component });
+      },
+    },
     sessions: { binding: id => ({ eventSource: id === 'session-2'
       ? { subscribe: () => () => {}, getSnapshot: () => ({ revision: 1, entries: [message(1, 10, 'reply-1', 'local-claude', 'other-model')], change: { kind: 'replace' } }) }
       : eventSource }) },
     modelDirectories: { directoryFor: () => ({ store: directory }) },
   });
-  const turnSlot = slots.get('conversation.chat.turnTail');
+  const turnSlot = slots.get('conversation.chat.turnTail:dsh-external-agent-providers/turn-agent');
+  const turnTopSlot = slots.get('conversation.chat.turnTail:dsh-external-agent-providers/turn-agent-top');
   const actionSlot = slots.get('conversation.chat.assistant-actions');
   assert.equal(turnSlot.options.order, 1000);
+  assert.equal(turnTopSlot.options.order, -1000);
   const props = turnSlot.options.inject('session-1');
+  const topProps = turnTopSlot.options.inject('session-1');
   const actionProps = actionSlot.options.inject('session-1');
   const render = (turn, seq) => {
     const row = turnSlot.Component({ ...props, turn: { turn }, seq });
     return row ? row.children[0] : null;
   };
+  const renderTop = (turn, seq) => {
+    const wrapper = turnTopSlot.Component({ ...topProps, turn: { turn }, seq });
+    const row = wrapper && typeof wrapper.type === 'function' ? wrapper.type(wrapper.props) : wrapper;
+    return row ? row.children[0] : null;
+  };
   const renderAction = (id) => actionSlot.Component({ ...actionProps, messageId: id });
-  assert.equal(render(1, 10).props['data-dsh-message-agent'], 'codex');
-  assert.equal(render(1, 10).props['aria-label'], 'This turn was completed by Codex using GPT-5.4.');
-  assert.equal(render(2, 20).props['aria-label'], 'This turn was completed by Claude Code using Claude Opus 4.6.');
-  assert.equal(renderAction('reply-1'), null, 'assistant-actions badge stays hidden while turn-tail is active');
+  assert.equal(renderTop(1, 10).props['data-dsh-message-agent'], 'codex');
+  assert.equal(renderTop(1, 10).props['aria-label'], 'This turn was completed by Codex using GPT-5.4.');
+  assert.equal(renderTop(2, 20).props['aria-label'], 'This turn was completed by Claude Code using Claude Opus 4.6.');
+  assert.equal(render(1, 10), null, 'turn-tail bottom stays hidden while turn-tail-top is active');
+  assert.equal(renderAction('reply-1'), null, 'assistant-actions badge stays hidden while turn-tail-top is active');
   modelSnapshot = { ...modelSnapshot, current: { provider: 'native', model: 'another-model' } };
-  assert.equal(render(1, 10).props['aria-label'], 'This turn was completed by Codex using GPT-5.4.');
-  assert.equal(render(99, 999), null);
+  assert.equal(renderTop(1, 10).props['aria-label'], 'This turn was completed by Codex using GPT-5.4.');
+  assert.equal(renderTop(99, 999), null);
   const secondSession = turnSlot.options.inject('session-2');
   assert.equal(secondSession.readRoute.byTurn(1, 10).provider, 'local-claude');
   assert.equal(props.readRoute.byTurn(1, 10).provider, 'local-codex', 'same turn numbers in different sessions stay isolated');
@@ -2266,31 +2281,220 @@ test('message Agent badge uses durable message routes and keeps historical attri
   assert.equal(props.readRoute.byTurn(1, 10), oldRoute, 'streaming does not churn historical route objects');
   const native = message(3, 30, 'reply-3', 'deepseek', 'deepseek-v3');
   snapshot = { revision: 3, entries: [...snapshot.entries, native], change: { kind: 'settle-assistant', entry: native } };
-  assert.equal(render(3, 30).props['data-dsh-message-agent'], 'native');
-  assert.equal(render(3, 30).props['aria-label'], 'This turn was completed by Harness using DeepSeek V3.');
+  assert.equal(renderTop(3, 30).props['data-dsh-message-agent'], 'native');
+  assert.equal(renderTop(3, 30).props['aria-label'], 'This turn was completed by Harness using DeepSeek V3.');
   const unknown = message(4, 40, 'reply-4', 'removed-provider', 'legacy-model');
   snapshot = { revision: 4, entries: [...snapshot.entries, unknown], change: { kind: 'settle-assistant', entry: unknown } };
-  assert.equal(render(4, 40).props['data-dsh-message-agent'], 'unknown');
-  assert.equal(render(4, 40).props['aria-label'], 'This turn used legacy-model; Agent identity was not recorded (provider: removed-provider).');
+  assert.equal(renderTop(4, 40).props['data-dsh-message-agent'], 'unknown');
+  assert.equal(renderTop(4, 40).props['aria-label'], 'This turn used legacy-model; Agent identity was not recorded (provider: removed-provider).');
 
-  props.driversStore.setDisplay({ replyBadgePlacement: 'turn-tail', showNativeReplyBadge: false });
-  assert.equal(render(3, 30), null, 'native Harness badge hides when showNativeReplyBadge is false');
+  props.driversStore.setDisplay({ replyBadgePlacement: 'turn-tail-top', showNativeReplyBadge: false });
+  assert.equal(renderTop(3, 30), null, 'native Harness badge hides when showNativeReplyBadge is false');
+  assert.equal(renderTop(1, 10).props['data-dsh-message-agent'], 'codex');
+  props.driversStore.setDisplay({ replyBadgePlacement: 'turn-tail', showNativeReplyBadge: true });
+  assert.equal(renderTop(1, 10), null, 'turnTail top hides when placement is turn-tail');
   assert.equal(render(1, 10).props['data-dsh-message-agent'], 'codex');
+  assert.equal(render(3, 30).props['data-dsh-message-agent'], 'native');
   props.driversStore.setDisplay({ replyBadgePlacement: 'assistant-actions', showNativeReplyBadge: true });
   assert.equal(render(1, 10), null, 'turnTail hides when placement is assistant-actions');
+  assert.equal(renderTop(1, 10), null, 'turnTail top hides when placement is assistant-actions');
   assert.equal(renderAction('reply-1').props['data-dsh-message-agent'], 'codex');
   assert.equal(renderAction('reply-3').props['data-dsh-message-agent'], 'native');
   props.driversStore.setDisplay({ replyBadgePlacement: 'hidden', showNativeReplyBadge: true });
   assert.equal(render(1, 10), null);
+  assert.equal(renderTop(1, 10), null);
   assert.equal(renderAction('reply-1'), null);
-  props.driversStore.setDisplay({ replyBadgePlacement: 'turn-tail', showNativeReplyBadge: true });
+  props.driversStore.setDisplay({ replyBadgePlacement: 'turn-tail-top', showNativeReplyBadge: true });
 
   const older = message(0, 5, 'reply-old', 'local-antigravity', 'gemini-pro');
   snapshot = { revision: 5, entries: [older, ...snapshot.entries], change: { kind: 'prepend', entries: [older] } };
-  assert.equal(render(0, 5).props['data-dsh-message-agent'], 'antigravity');
+  assert.equal(renderTop(0, 5).props['data-dsh-message-agent'], 'antigravity');
   snapshot = { revision: 6, entries: [claude], change: { kind: 'replace' } };
-  assert.equal(render(1, 10), null, 'history replacement removes stale identity');
-  assert.equal(render(2, 20).props['data-dsh-message-agent'], 'claude');
+  assert.equal(renderTop(1, 10), null, 'history replacement removes stale identity');
+  assert.equal(renderTop(2, 20).props['data-dsh-message-agent'], 'claude');
+});
+
+test('reply badge avoids misclassifying third-party or native routes before stores load and guards against stale refresh overwrites', async () => {
+  const source = readFileSync(new URL('../packages/dsh-external-agent-providers/src/client.js', import.meta.url), 'utf8');
+  const slots = new Map();
+  const prevWindow = globalThis.window;
+  let resolveFetch;
+  const React = {
+    createElement: (type, props, ...children) => ({ type, props: props || {}, children }),
+    useSyncExternalStore: (_sub, snap) => snap(),
+    useRef: value => ({ current: value }),
+    useEffect() {},
+  };
+  let plugin;
+  const mockWindow = {
+    fetch: () => new Promise((resolve) => { resolveFetch = resolve; }),
+    __ModuleLoader__: {
+      load({ factory }) {
+        plugin = factory(name => { if (name === 'react') return React; throw new Error(name); });
+      },
+    },
+  };
+  globalThis.window = mockWindow;
+  try {
+    new Function('window', source)(mockWindow);
+    const thirdParty = { type: 'event', event: {
+      type: 'assistant/message', seq: 10, data: { turn: 1, message: { id: 'm1', source: { provider: 'local-yi', model: 'yi-1' } } },
+    } };
+    const native = { type: 'event', event: {
+      type: 'assistant/message', seq: 20, data: { turn: 2, message: { id: 'm2', source: { provider: 'deepseek', model: 'deepseek-v3' } } },
+    } };
+    const snapshot = { revision: 1, entries: [thirdParty, native], change: { kind: 'replace' } };
+    const eventSource = { subscribe: () => () => {}, getSnapshot: () => snapshot };
+    let modelSnapshot = { groups: [
+      { id: 'local-yi', models: [{ id: 'yi-1', name: 'Yi 1' }] },
+    ] };
+    const directory = { subscribe: () => () => {}, getSnapshot: () => modelSnapshot };
+    plugin.apply({
+      effect(fn) { fn(); },
+      locale: { register: () => () => {} },
+      slots: { inject(_name, fn) { fn(); }, register(options, Component) { slots.set(options.name, { options, Component }); } },
+      sessions: { binding: () => ({ eventSource }) },
+      modelDirectories: { directoryFor: () => ({ store: directory }) },
+    });
+    const turnSlot = slots.get('conversation.chat.turnTail');
+    const props = turnSlot.options.inject('s1');
+    const render = (turn, seq) => {
+      const row = turnSlot.Component({ ...props, turn: { turn }, seq });
+      return row ? row.children[0] : null;
+    };
+
+    // 1. Before driversStore finishes loading, a third-party provider present in groups must not flash as Harness.
+    assert.equal(props.driversStore.getSnapshot().loaded, false);
+    assert.equal(render(1, 10), null);
+
+    // 2. While GET /drivers is still in flight, setDisplay() updates local display; stale response must not overwrite it.
+    props.driversStore.setDisplay({ replyBadgePlacement: 'turn-tail', showNativeReplyBadge: false });
+    resolveFetch({
+      ok: true,
+      json: async () => ({
+        drivers: [{ id: 'yi', providerId: 'local-yi', displayName: 'Yi Agent' }],
+        refreshing: false,
+        display: { replyBadgePlacement: 'assistant-actions', showNativeReplyBadge: true },
+      }),
+    });
+    await new Promise((r) => setTimeout(r, 0));
+    assert.deepEqual(props.driversStore.getSnapshot().display, {
+      replyBadgePlacement: 'turn-tail',
+      showNativeReplyBadge: false,
+    });
+    assert.equal(render(1, 10).props['data-dsh-message-agent'], 'yi');
+
+    // 3. Before model groups load (groups: []), native Harness reply must not misclassify as unknown or bypass showNativeReplyBadge: false.
+    modelSnapshot = { groups: [] };
+    assert.equal(render(2, 20), null);
+    modelSnapshot = { groups: [{ id: 'deepseek', models: [{ id: 'deepseek-v3', name: 'DeepSeek V3' }] }] };
+    assert.equal(render(2, 20), null, 'native Harness stays hidden when showNativeReplyBadge is false');
+    props.driversStore.setDisplay({ replyBadgePlacement: 'turn-tail', showNativeReplyBadge: true });
+    assert.equal(render(2, 20).props['data-dsh-message-agent'], 'native');
+  } finally {
+    if (prevWindow === undefined) delete globalThis.window;
+    else globalThis.window = prevWindow;
+  }
+});
+
+test('registry display persistence reloads across restarts and survives driver config and order updates', async () => {
+  const tempRoot = mkdtempSync(join(tmpdir(), 'dsh-ext-display-persist-'));
+  const configPath = join(tempRoot, 'external-agents.json');
+  const orderPath = `${configPath}.order.json`;
+  const prevConfigPath = process.env.DSH_EXTERNAL_AGENTS_CONFIG_PATH;
+  process.env.DSH_EXTERNAL_AGENTS_CONFIG_PATH = configPath;
+  try {
+    const registrySrc = readFileSync(
+      new URL('../packages/dsh-hybrid-agent-loop/src/registry.mjs', import.meta.url),
+      'utf8',
+    );
+    // Load registry.mjs with lightweight stubs for @deepseek-ai/cordis and @deepseek-ai/dsh-llm so persistence runs under plain node --test.
+    const stubbedSrc = registrySrc
+      .replace(
+        "import { Service } from '@deepseek-ai/cordis';",
+        'class Service { static init = Symbol("init"); constructor(ctx) { this.ctx = ctx; } }',
+      )
+      .replace(
+        "import { LlmAdapter, LlmError, ReasoningEffortId } from '@deepseek-ai/dsh-llm';",
+        'class LlmAdapter {} class LlmError extends Error {} const ReasoningEffortId = {};',
+      )
+      .replace(
+        "from './runtime-kit.mjs';",
+        `from ${JSON.stringify(new URL('../packages/dsh-hybrid-agent-loop/src/runtime-kit.mjs', import.meta.url).href)};`,
+      );
+    const modPath = join(tempRoot, 'registry-stubbed.mjs');
+    writeFileSync(modPath, stubbedSrc, 'utf8');
+    const { ExternalAgentsService } = await import(modPath);
+
+    const makeCtx = () => {
+      const emitted = [];
+      const ctx = {
+        emitted,
+        emit: (event, payload) => emitted.push({ event, payload }),
+        on: () => () => {},
+        get: () => null,
+        inject: () => {},
+        llm: {
+          registerAdapter: () => {
+            const dispose = () => {};
+            dispose.replace = () => {};
+            return dispose;
+          },
+          listProviders: () => [],
+        },
+        effect: (fn) => { const cleanup = fn(); return () => { try { cleanup?.(); } catch {} }; },
+      };
+      return ctx;
+    };
+    const makeDriver = (id, providerId) => ({
+      contractVersion: 1,
+      id,
+      provider: { id: providerId, displayName: id },
+      initialModels: [{ id: `${id}-1`, name: `${id} 1` }],
+      isAvailable: () => true,
+      getBinaryPath: () => `/usr/local/bin/${id}`,
+      setBinaryPath: () => {},
+      startTurn: () => { throw new Error('unused'); },
+    });
+
+    const ctx1 = makeCtx();
+    const svc1 = new ExternalAgentsService(ctx1);
+    svc1.registerDriver(makeDriver('codex', 'local-codex'), { discoverOnStart: false });
+    svc1.registerDriver(makeDriver('claude', 'local-claude'), { discoverOnStart: false });
+    assert.deepEqual(svc1.getDisplaySettings(), {
+      replyBadgePlacement: 'turn-tail-top',
+      showNativeReplyBadge: true,
+    });
+
+    const saved = svc1.updateDisplaySettings({
+      replyBadgePlacement: 'assistant-actions',
+      showNativeReplyBadge: false,
+    });
+    assert.deepEqual(saved, {
+      replyBadgePlacement: 'assistant-actions',
+      showNativeReplyBadge: false,
+    });
+    assert.ok(ctx1.emitted.some((e) => e.event === 'external-agent/driver-changed' && e.payload?.action === 'display-updated'));
+
+    // Subsequent provider config update and driver reorder must preserve persisted display settings
+    svc1.updateDriverConfig('codex', { enabled: false });
+    svc1.moveDriver('claude', 'codex', 'before');
+    assert.equal(existsSync(orderPath), true);
+
+    // Fresh service instance reloads both display settings and provider overrides from disk
+    const ctx2 = makeCtx();
+    const svc2 = new ExternalAgentsService(ctx2);
+    assert.deepEqual(svc2.getDisplaySettings(), {
+      replyBadgePlacement: 'assistant-actions',
+      showNativeReplyBadge: false,
+    });
+    assert.equal(svc2.getProviderOverrides().codex?.enabled, false);
+    assert.deepEqual(svc2.driverOrder.slice(0, 2), ['claude', 'codex']);
+  } finally {
+    if (prevConfigPath === undefined) delete process.env.DSH_EXTERNAL_AGENTS_CONFIG_PATH;
+    else process.env.DSH_EXTERNAL_AGENTS_CONFIG_PATH = prevConfigPath;
+    rmSync(tempRoot, { recursive: true, force: true });
+  }
 });
 
 

@@ -118,7 +118,7 @@ This is a DOM compatibility adapter, not a dedicated DSH status-icon API. It sco
 
 ## Reply Agent Badge
 
-Completed replies show their Agent identity badge at the bottom of the turn (`conversation.chat.turnTail`, ordered last above the action bar) by default, so older turns stay identifiable even when the action row is hidden. In **Settings → External Agents**, you can switch placement between the reply footer (`turn-tail`), the action bar after the timestamp (`assistant-actions`), or `hidden`, and choose whether native Harness replies also display a badge (enabled by default).
+Completed replies show their Agent identity badge directly below the reply (`conversation.chat.turnTail`, ordered first at `order: -1000` above other turn-tail cards) by default, so older turns stay identifiable even when the action row is hidden. In **Settings → External Agents**, you can switch placement between turn tail top (`turn-tail-top`), turn tail bottom (`turn-tail`, above the action bar), the action bar after the timestamp (`assistant-actions`), or `hidden`, and choose whether native Harness replies also display a badge (enabled by default).
 
 Attribution comes from that reply's persisted `assistant/message.source`, so switching the composer model does not relabel older replies. If a historical message has no provider/model source, no badge is shown. When a historical external Agent can no longer be identified, a generic icon and an explicit unavailable-identity hint retain the recorded provider/model instead of guessing Harness.
 

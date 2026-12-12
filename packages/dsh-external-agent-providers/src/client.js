@@ -29,9 +29,9 @@ window.__ModuleLoader__.load({
 
     const STYLE_TAG_ID = 'dsh-external-agent-providers/EngineIndicator.css';
     const EMPTY_DIRECTORY_SNAPSHOT = Object.freeze({ current: null, groups: [], status: 'idle' });
-    const VALID_REPLY_BADGE_PLACEMENTS = new Set(['turn-tail', 'assistant-actions', 'hidden']);
+    const VALID_REPLY_BADGE_PLACEMENTS = new Set(['turn-tail', 'turn-tail-top', 'assistant-actions', 'hidden']);
     const DEFAULT_DISPLAY_SETTINGS = Object.freeze({
-      replyBadgePlacement: 'turn-tail',
+      replyBadgePlacement: 'turn-tail-top',
       showNativeReplyBadge: true,
     });
     const EMPTY_DRIVERS_SNAPSHOT = Object.freeze({
@@ -112,7 +112,8 @@ window.__ModuleLoader__.load({
         'settings.modelsPreview': '已发现模型',
         'settings.replyBadge.title': '回复智能体标识',
         'settings.replyBadge.placement.label': '显示位置',
-        'settings.replyBadge.placement.turnTail': '回复底部（常驻）',
+        'settings.replyBadge.placement.turnTail': '回复底部（操作栏上方）',
+        'settings.replyBadge.placement.turnTailTop': '回复尾部顶部（紧贴正文）',
         'settings.replyBadge.placement.assistantActions': '操作栏末尾',
         'settings.replyBadge.placement.hidden': '不显示',
         'settings.replyBadge.showNative.label': '含原生 Harness',
@@ -169,7 +170,8 @@ window.__ModuleLoader__.load({
         'settings.modelsPreview': 'Discovered models',
         'settings.replyBadge.title': 'Reply Agent Badge',
         'settings.replyBadge.placement.label': 'Badge placement',
-        'settings.replyBadge.placement.turnTail': 'Reply footer (pinned)',
+        'settings.replyBadge.placement.turnTail': 'Turn tail bottom (above actions)',
+        'settings.replyBadge.placement.turnTailTop': 'Turn tail top (below reply)',
         'settings.replyBadge.placement.assistantActions': 'Action bar',
         'settings.replyBadge.placement.hidden': 'Hidden',
         'settings.replyBadge.showNative.label': 'Include Harness',
@@ -205,7 +207,7 @@ window.__ModuleLoader__.load({
       '.dsh-ext-engine-trigger:disabled{color:var(--dsw-alias-label-dimmed);opacity:.5;cursor:default}',
       '.dsh-ext-engine-icon{display:inline-flex;align-items:center;justify-content:center;flex:none;width:20px;height:20px}',
       '.dsh-ext-engine-icon :is(svg,img){display:block;width:20px;height:20px}',
-      '.dsh-ext-turn-agent-row{display:flex;align-items:center;margin:0 0 -10px}',
+      '.dsh-ext-turn-agent-row{display:flex;align-items:center;margin:0}',
       '.dsh-ext-turn-agent{display:inline-flex;align-items:center;gap:6px;max-width:100%;padding:2px 8px 2px 6px;border:1px solid var(--dsw-alias-border-l2,rgba(128,128,128,0.18));border-radius:999px;background:var(--dsw-alias-surface-subtle,rgba(128,128,128,0.06));color:var(--dsw-alias-label-tertiary);font-size:12px;line-height:18px;cursor:default;user-select:none}',
       '.dsh-ext-turn-agent:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary,#4d6bfe);outline-offset:2px}',
       '.dsh-ext-turn-agent-icon{display:inline-flex;align-items:center;justify-content:center;flex:none;width:14px;height:14px}',
@@ -293,6 +295,7 @@ window.__ModuleLoader__.load({
       '.dsh-ext-settings-preview-caption{font-size:11px;line-height:14px;color:var(--dsw-alias-label-caption,var(--dsw-alias-label-tertiary))}',
       '.dsh-ext-settings-preview-lines{display:flex;flex-direction:column;gap:4px}',
       '.dsh-ext-settings-preview-line{height:6px;border-radius:999px;background:var(--dsw-alias-bg-tertiary,rgba(128,128,128,0.14))}',
+      '.dsh-ext-settings-preview-subcard{height:16px;border:0.5px dashed var(--dsw-alias-border-l2,rgba(128,128,128,0.22));border-radius:5px;background:var(--dsw-alias-surface-subtle,rgba(128,128,128,0.04))}',
       '.dsh-ext-settings-preview-actions{display:flex;align-items:center;gap:6px;color:var(--dsw-alias-label-tertiary);font-size:11px;line-height:16px;min-height:20px}',
       '.dsh-ext-settings-preview-dot{width:11px;height:11px;border-radius:3px;background:var(--dsw-alias-bg-tertiary,rgba(128,128,128,0.18));flex:none}',
       '.dsh-ext-settings-preview-clock{margin-left:2px;font-size:11px;color:var(--dsw-alias-label-caption,var(--dsw-alias-label-tertiary))}',
@@ -398,6 +401,7 @@ window.__ModuleLoader__.load({
       };
       let inFlight = null;
       let pendingRefresh = false;
+      let displayVersion = 0;
       const listeners = new Set();
 
       const notify = () => {
@@ -423,6 +427,7 @@ window.__ModuleLoader__.load({
           pendingRefresh = true;
           return inFlight;
         }
+        const startedDisplayVersion = displayVersion;
         inFlight = window
           .fetch(resolveApiUrl(DRIVERS_API_PATH), { method: 'GET', credentials: 'same-origin' })
           .then((res) => (res && res.ok ? res.json() : null))
@@ -432,9 +437,10 @@ window.__ModuleLoader__.load({
                 typeof payload.refreshing === 'boolean'
                   ? payload.refreshing
                   : payload.drivers.some((d) => Boolean(d?.refreshing));
-              const display = payload.display
-                ? normalizeDisplaySettings(payload.display)
-                : snapshot.display || { ...DEFAULT_DISPLAY_SETTINGS };
+              const display =
+                startedDisplayVersion === displayVersion && payload.display
+                  ? normalizeDisplaySettings(payload.display)
+                  : snapshot.display || { ...DEFAULT_DISPLAY_SETTINGS };
               snapshot = { drivers: payload.drivers, loaded: true, registryKnown: true, refreshing, display };
               notify();
             } else if (!snapshot.loaded) {
@@ -477,6 +483,7 @@ window.__ModuleLoader__.load({
           return () => listeners.delete(cb);
         },
         setDisplay: (display) => {
+          displayVersion += 1;
           snapshot = {
             ...snapshot,
             display: normalizeDisplaySettings(display),
@@ -803,7 +810,12 @@ window.__ModuleLoader__.load({
     function resolveReplyBadgeModel(route, driversSnapshot, groups, t) {
       if (!route) return null;
       const display = normalizeDisplaySettings(driversSnapshot?.display);
-      const identity = messageAgentIdentity(route, driversSnapshot?.drivers || [], groups || []);
+      const resolvedGroups = Array.isArray(groups) ? groups : [];
+      const identity = messageAgentIdentity(route, driversSnapshot?.drivers || [], resolvedGroups);
+      if (!identity.driver) {
+        if (!driversSnapshot?.loaded) return null;
+        if (!identity.isNative && resolvedGroups.length === 0) return null;
+      }
       if (identity.isNative && !display.showNativeReplyBadge) return null;
       const translate = typeof t === 'function' ? t : fallbackTranslate;
       const agentName = identity.isNative ? translate('engine.native') : identity.agent;
@@ -816,7 +828,7 @@ window.__ModuleLoader__.load({
       return { identity, agentName, label };
     }
 
-    function TurnAgentBadge({ turn, seq, eventSource, readRoute, driversStore, directory, t }) {
+    function TurnAgentBadge({ turn, seq, eventSource, readRoute, driversStore, directory, t, expectedPlacement = 'turn-tail' }) {
       const turnNumber = typeof turn === 'number' ? turn : turn?.turn;
       const route = React.useSyncExternalStore(
         (listener) => eventSource ? eventSource.subscribe(listener) : () => {},
@@ -834,7 +846,7 @@ window.__ModuleLoader__.load({
       if (uid.current === null) uid.current = `turn_${++iconInstanceCounter}`;
       React.useEffect(() => { ensureStyles(); }, []);
       const display = normalizeDisplaySettings(driversSnapshot?.display);
-      if (display.replyBadgePlacement !== 'turn-tail') return null;
+      if (display.replyBadgePlacement !== expectedPlacement) return null;
       const resolved = resolveReplyBadgeModel(route, driversSnapshot, models.groups || [], t);
       if (!resolved) return null;
       const { identity, agentName, label } = resolved;
@@ -855,6 +867,10 @@ window.__ModuleLoader__.load({
       );
       const content = Tooltip ? h(Tooltip, { label, side: 'top', portal: true }, badge) : badge;
       return h('div', { className: 'dsh-ext-turn-agent-row' }, content);
+    }
+
+    function TurnAgentTopBadge(props) {
+      return h(TurnAgentBadge, { ...props, expectedPlacement: 'turn-tail-top' });
     }
 
     function MessageAgentActionBadge({ messageId, eventSource, readRoute, driversStore, directory, t }) {
@@ -1888,6 +1904,7 @@ window.__ModuleLoader__.load({
                   disabled: savingDisplay,
                   onChange: (event) => void saveDisplayPatch({ replyBadgePlacement: event.target.value }),
                 },
+                h('option', { value: 'turn-tail-top' }, translate('settings.replyBadge.placement.turnTailTop')),
                 h('option', { value: 'turn-tail' }, translate('settings.replyBadge.placement.turnTail')),
                 h('option', { value: 'assistant-actions' }, translate('settings.replyBadge.placement.assistantActions')),
                 h('option', { value: 'hidden' }, translate('settings.replyBadge.placement.hidden')),
@@ -1949,6 +1966,23 @@ window.__ModuleLoader__.load({
                   h('span', { className: 'dsh-ext-settings-preview-line', style: { width: '92%' } }),
                   h('span', { className: 'dsh-ext-settings-preview-line', style: { width: '68%' } }),
                 ),
+                sample.visible && displaySettings.replyBadgePlacement === 'turn-tail-top'
+                  ? h(
+                      'span',
+                      { className: 'dsh-ext-turn-agent', style: { alignSelf: 'flex-start' } },
+                      h(
+                        'span',
+                        { className: 'dsh-ext-turn-agent-icon', 'aria-hidden': 'true' },
+                        h(EngineGlyph, { engineKey: sample.engineKey, uid: `${uidRef.current}_pvt_${sample.key}` }),
+                      ),
+                      h('span', { className: 'dsh-ext-turn-agent-name' }, sample.agent),
+                      h('span', { className: 'dsh-ext-turn-agent-sep', 'aria-hidden': 'true' }, '·'),
+                      h('span', { className: 'dsh-ext-turn-agent-model' }, sample.model),
+                    )
+                  : null,
+                displaySettings.replyBadgePlacement === 'turn-tail' || displaySettings.replyBadgePlacement === 'turn-tail-top'
+                  ? h('div', { className: 'dsh-ext-settings-preview-subcard', 'aria-hidden': 'true' })
+                  : null,
                 sample.visible && displaySettings.replyBadgePlacement === 'turn-tail'
                   ? h(
                       'span',
@@ -1956,7 +1990,7 @@ window.__ModuleLoader__.load({
                       h(
                         'span',
                         { className: 'dsh-ext-turn-agent-icon', 'aria-hidden': 'true' },
-                        h(EngineGlyph, { engineKey: sample.engineKey, uid: `${uidRef.current}_pv_${sample.key}` }),
+                        h(EngineGlyph, { engineKey: sample.engineKey, uid: `${uidRef.current}_pvb_${sample.key}` }),
                       ),
                       h('span', { className: 'dsh-ext-turn-agent-name' }, sample.agent),
                       h('span', { className: 'dsh-ext-turn-agent-sep', 'aria-hidden': 'true' }, '·'),
@@ -2028,6 +2062,13 @@ window.__ModuleLoader__.load({
           }
           return { eventSource, readRoute, driversStore, directory: ctx.modelDirectories.directoryFor(sessionId).store };
         };
+        ctx.slots.inject('conversation.chat.turnTail', () => ctx.slots.register({
+          name: 'conversation.chat.turnTail',
+          id: 'dsh-external-agent-providers/turn-agent-top',
+          order: -1000,
+          locale: LOCALE_NS,
+          inject: injectRouteProps,
+        }, TurnAgentTopBadge));
         ctx.slots.inject('conversation.chat.turnTail', () => ctx.slots.register({
           name: 'conversation.chat.turnTail',
           id: 'dsh-external-agent-providers/turn-agent',

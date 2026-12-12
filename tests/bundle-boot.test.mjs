@@ -399,6 +399,27 @@ test('ExternalAgentsService persists provider config overrides and hot-toggles L
       exposeUnavailable: true,
     });
 
+    // Update display settings and verify subsequent driver/order mutations do not clobber them
+    assert.deepEqual(ext1.getDisplaySettings(), {
+      replyBadgePlacement: 'turn-tail-top',
+      showNativeReplyBadge: true,
+    });
+    const updatedDisplay = ext1.updateDisplaySettings({
+      replyBadgePlacement: 'assistant-actions',
+      showNativeReplyBadge: false,
+    });
+    assert.deepEqual(updatedDisplay, {
+      replyBadgePlacement: 'assistant-actions',
+      showNativeReplyBadge: false,
+    });
+    ext1.updateDriverConfig('mock-cli', { exposeUnavailable: true });
+    ext1.moveDriver('mock-cli', 'other', 'before');
+    ext1.moveDriver('other', 'mock-cli', 'before');
+    assert.deepEqual(ext1.getDisplaySettings(), {
+      replyBadgePlacement: 'assistant-actions',
+      showNativeReplyBadge: false,
+    });
+
     await ctx1.fiber.dispose();
 
     // Second service instance reloads persisted overrides on boot
@@ -414,6 +435,10 @@ test('ExternalAgentsService persists provider config overrides and hot-toggles L
     assert.equal(reloaded.configuredBinaryPath, '/opt/custom/mock-cli');
     assert.equal(reloaded.binaryPath, '/opt/custom/mock-cli');
     assert.equal(reloaded.exposeUnavailable, true);
+    assert.deepEqual(ext2.getDisplaySettings(), {
+      replyBadgePlacement: 'assistant-actions',
+      showNativeReplyBadge: false,
+    });
     await ctx2.fiber.dispose();
   } finally {
     if (prevConfigPath === undefined) delete process.env.DSH_EXTERNAL_AGENTS_CONFIG_PATH;
