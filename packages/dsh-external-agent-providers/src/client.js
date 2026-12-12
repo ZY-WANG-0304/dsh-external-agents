@@ -29,7 +29,16 @@ window.__ModuleLoader__.load({
 
     const STYLE_TAG_ID = 'dsh-external-agent-providers/EngineIndicator.css';
     const EMPTY_DIRECTORY_SNAPSHOT = Object.freeze({ current: null, groups: [], status: 'idle' });
-    const EMPTY_DRIVERS_SNAPSHOT = Object.freeze({ drivers: [], loaded: true });
+    const VALID_REPLY_BADGE_PLACEMENTS = new Set(['turn-tail', 'turn-tail-top', 'assistant-actions', 'hidden']);
+    const DEFAULT_DISPLAY_SETTINGS = Object.freeze({
+      replyBadgePlacement: 'turn-tail-top',
+      showNativeReplyBadge: true,
+    });
+    const EMPTY_DRIVERS_SNAPSHOT = Object.freeze({
+      drivers: [],
+      loaded: true,
+      display: DEFAULT_DISPLAY_SETTINGS,
+    });
     const LOCALE_NS = 'dsh-external-agent-providers';
     const DRIVERS_API_PATH = '/api/dsh-external-agents/drivers';
     const DRIVERS_REFRESH_MODELS_API_PATH = '/api/dsh-external-agents/refresh-models';
@@ -38,6 +47,19 @@ window.__ModuleLoader__.load({
     const BUILD_DRIVER_DOC_URL =
       'https://github.com/ZY-WANG-0304/dsh-external-agents/blob/main/docs/build-a-driver.md';
     const OPEN_SESSION_IMPORT_EVENT = 'dsh-external-agents:open-session-import';
+
+    function normalizeDisplaySettings(raw) {
+      return {
+        replyBadgePlacement:
+          typeof raw?.replyBadgePlacement === 'string' && VALID_REPLY_BADGE_PLACEMENTS.has(raw.replyBadgePlacement)
+            ? raw.replyBadgePlacement
+            : DEFAULT_DISPLAY_SETTINGS.replyBadgePlacement,
+        showNativeReplyBadge:
+          typeof raw?.showNativeReplyBadge === 'boolean'
+            ? raw.showNativeReplyBadge
+            : DEFAULT_DISPLAY_SETTINGS.showNativeReplyBadge,
+      };
+    }
 
     const DICTIONARIES = {
       zh: {
@@ -88,6 +110,15 @@ window.__ModuleLoader__.load({
         'settings.saved': '已保存并即时生效',
         'settings.saveFailed': '保存失败：{reason}',
         'settings.modelsPreview': '已发现模型',
+        'settings.replyBadge.title': '回复智能体标识',
+        'settings.replyBadge.placement.label': '显示位置',
+        'settings.replyBadge.placement.turnTail': '回复底部（操作栏上方）',
+        'settings.replyBadge.placement.turnTailTop': '回复尾部顶部（紧贴正文）',
+        'settings.replyBadge.placement.assistantActions': '操作栏末尾',
+        'settings.replyBadge.placement.hidden': '不显示',
+        'settings.replyBadge.showNative.label': '含原生 Harness',
+        'settings.replyBadge.preview.external': '外部智能体回复',
+        'settings.replyBadge.preview.native': '原生 Harness 回复',
       },
       en: {
         'engine.native': 'Harness',
@@ -137,6 +168,15 @@ window.__ModuleLoader__.load({
         'settings.saved': 'Saved and applied live',
         'settings.saveFailed': 'Save failed: {reason}',
         'settings.modelsPreview': 'Discovered models',
+        'settings.replyBadge.title': 'Reply Agent Badge',
+        'settings.replyBadge.placement.label': 'Badge placement',
+        'settings.replyBadge.placement.turnTail': 'Turn tail bottom (above actions)',
+        'settings.replyBadge.placement.turnTailTop': 'Turn tail top (below reply)',
+        'settings.replyBadge.placement.assistantActions': 'Action bar',
+        'settings.replyBadge.placement.hidden': 'Hidden',
+        'settings.replyBadge.showNative.label': 'Include Harness',
+        'settings.replyBadge.preview.external': 'External agent reply',
+        'settings.replyBadge.preview.native': 'Native Harness reply',
       },
     };
 
@@ -167,9 +207,17 @@ window.__ModuleLoader__.load({
       '.dsh-ext-engine-trigger:disabled{color:var(--dsw-alias-label-dimmed);opacity:.5;cursor:default}',
       '.dsh-ext-engine-icon{display:inline-flex;align-items:center;justify-content:center;flex:none;width:20px;height:20px}',
       '.dsh-ext-engine-icon :is(svg,img){display:block;width:20px;height:20px}',
-      '.dsh-ext-turn-agent{order:1;display:inline-flex;align-items:center;justify-content:center;flex:none;width:24px;height:24px;padding:4px;box-sizing:border-box;border:0;border-radius:4px;background:transparent;color:var(--dsw-alias-label-tertiary);cursor:default}',
+      '.dsh-ext-turn-agent-row{display:flex;align-items:center;margin:0}',
+      '.dsh-ext-turn-agent{display:inline-flex;align-items:center;gap:6px;max-width:100%;padding:2px 8px 2px 6px;border:1px solid var(--dsw-alias-border-l2,rgba(128,128,128,0.18));border-radius:999px;background:var(--dsw-alias-surface-subtle,rgba(128,128,128,0.06));color:var(--dsw-alias-label-tertiary);font-size:12px;line-height:18px;cursor:default;user-select:none}',
       '.dsh-ext-turn-agent:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary,#4d6bfe);outline-offset:2px}',
-      '.dsh-ext-turn-agent svg,.dsh-ext-turn-agent img{width:16px;height:16px}',
+      '.dsh-ext-turn-agent-icon{display:inline-flex;align-items:center;justify-content:center;flex:none;width:14px;height:14px}',
+      '.dsh-ext-turn-agent-icon :is(svg,img){display:block;width:14px;height:14px}',
+      '.dsh-ext-turn-agent-name{font-weight:500;color:var(--dsw-alias-label-secondary,currentColor);white-space:nowrap}',
+      '.dsh-ext-turn-agent-sep{opacity:.5;flex:none}',
+      '.dsh-ext-turn-agent-model{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;opacity:.85}',
+      '.dsh-ext-action-agent{order:1;display:inline-flex;align-items:center;justify-content:center;flex:none;width:24px;height:24px;padding:4px;box-sizing:border-box;border:0;border-radius:4px;background:transparent;color:var(--dsw-alias-label-tertiary);cursor:default}',
+      '.dsh-ext-action-agent:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary,#4d6bfe);outline-offset:2px}',
+      '.dsh-ext-action-agent svg,.dsh-ext-action-agent img{width:16px;height:16px}',
       '.dsh-ext-engine-icon-native{color:var(--dsw-alias-label-primary,currentColor)}',
       '.dsh-ext-engine-chevron{display:inline-flex;align-items:center;flex:none;color:var(--dsw-alias-label-caption);transition:transform 120ms ease}',
       '.dsh-ext-engine-chevron svg{width:12px;height:12px;display:block}',
@@ -233,6 +281,26 @@ window.__ModuleLoader__.load({
       '.dsh-ext-settings-feedback[data-kind="ok"]{color:var(--dsw-alias-state-success-primary,#22c55e)}',
       '.dsh-ext-settings-feedback[data-kind="err"]{color:var(--dsw-alias-state-error-primary,#ef4444)}',
       '.dsh-ext-settings-empty{padding:24px 16px;text-align:center;font-size:13px;color:var(--dsw-alias-label-tertiary);border:0.5px dashed var(--dsw-alias-border-l2,rgba(128,128,128,0.2));border-radius:var(--dsw-radius-xl,12px)}',
+      '.dsh-ext-settings-select{height:30px;padding:0 10px;border:0.5px solid var(--dsw-alias-border-l3,rgba(128,128,128,0.28));border-radius:var(--dsw-radius-sm,8px);background:var(--dsw-alias-bg-primary,transparent);color:var(--dsw-alias-label-primary);font-size:12px;line-height:16px;outline:none;cursor:pointer;flex:none}',
+      '.dsh-ext-settings-select:focus{border-color:var(--dsw-alias-state-business-primary,#4d6bfe)}',
+      '.dsh-ext-settings-select:disabled{opacity:0.5;cursor:default}',
+      '.dsh-ext-settings-prefs{border:0.5px solid var(--dsw-alias-settings-card-stroke,var(--dsw-alias-border-l2));background:var(--dsw-alias-settings-card-fill,var(--dsw-alias-bg-secondary));border-radius:var(--dsw-radius-xl,12px);padding:10px 14px 12px;display:flex;flex-direction:column;gap:10px}',
+      '.dsh-ext-settings-prefs-bar{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}',
+      '.dsh-ext-settings-prefs-title{margin:0;font-size:13px;line-height:20px;font-weight:500;color:var(--dsw-alias-label-primary);white-space:nowrap}',
+      '.dsh-ext-settings-prefs-controls{display:flex;align-items:center;gap:14px;flex-wrap:wrap}',
+      '.dsh-ext-settings-inline-toggle{display:inline-flex;align-items:center;gap:8px;font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary);white-space:nowrap}',
+      '.dsh-ext-settings-inline-toggle[data-disabled="true"]{opacity:0.5}',
+      '.dsh-ext-settings-preview-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;padding-top:10px;border-top:0.5px solid var(--dsw-alias-border-l2,rgba(128,128,128,0.16))}',
+      '.dsh-ext-settings-preview-card{border:0.5px solid var(--dsw-alias-border-l2,rgba(128,128,128,0.16));border-radius:var(--dsw-radius-md,8px);background:var(--dsw-alias-bg-primary,#fff);padding:8px 10px;display:flex;flex-direction:column;gap:6px;min-width:0}',
+      '.dsh-ext-settings-preview-caption{font-size:11px;line-height:14px;color:var(--dsw-alias-label-caption,var(--dsw-alias-label-tertiary))}',
+      '.dsh-ext-settings-preview-lines{display:flex;flex-direction:column;gap:4px}',
+      '.dsh-ext-settings-preview-line{height:6px;border-radius:999px;background:var(--dsw-alias-bg-tertiary,rgba(128,128,128,0.14))}',
+      '.dsh-ext-settings-preview-subcard{height:16px;border:0.5px dashed var(--dsw-alias-border-l2,rgba(128,128,128,0.22));border-radius:5px;background:var(--dsw-alias-surface-subtle,rgba(128,128,128,0.04))}',
+      '.dsh-ext-settings-preview-actions{display:flex;align-items:center;gap:6px;color:var(--dsw-alias-label-tertiary);font-size:11px;line-height:16px;min-height:20px}',
+      '.dsh-ext-settings-preview-dot{width:11px;height:11px;border-radius:3px;background:var(--dsw-alias-bg-tertiary,rgba(128,128,128,0.18));flex:none}',
+      '.dsh-ext-settings-preview-clock{margin-left:2px;font-size:11px;color:var(--dsw-alias-label-caption,var(--dsw-alias-label-tertiary))}',
+      '.dsh-ext-settings-preview-inline-icon{display:inline-flex;align-items:center;justify-content:center;width:16px;height:16px;color:var(--dsw-alias-label-tertiary)}',
+      '.dsh-ext-settings-preview-inline-icon :is(svg,img){display:block;width:14px;height:14px}',
     ].join('');
 
     function ensureStyles() {
@@ -304,10 +372,36 @@ window.__ModuleLoader__.load({
         });
     }
 
+    function updateDisplaySettingsRequest(displayPatch) {
+      if (typeof window === 'undefined' || typeof window.fetch !== 'function') {
+        return Promise.reject(new Error('fetch unavailable'));
+      }
+      return window
+        .fetch(resolveApiUrl(DRIVERS_CONFIG_API_PATH), {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ display: displayPatch }),
+        })
+        .then(async (res) => {
+          const payload = await res.json().catch(() => null);
+          if (!res.ok) {
+            throw new Error(payload?.error || `HTTP ${res.status}`);
+          }
+          return payload;
+        });
+    }
+
     function createDriversStore() {
-      let snapshot = { drivers: [], loaded: false, refreshing: false };
+      let snapshot = {
+        drivers: [],
+        loaded: false,
+        refreshing: false,
+        display: { ...DEFAULT_DISPLAY_SETTINGS },
+      };
       let inFlight = null;
       let pendingRefresh = false;
+      let displayVersion = 0;
       const listeners = new Set();
 
       const notify = () => {
@@ -319,7 +413,12 @@ window.__ModuleLoader__.load({
       const refresh = () => {
         if (typeof window === 'undefined' || typeof window.fetch !== 'function') {
           if (!snapshot.loaded) {
-            snapshot = { drivers: snapshot.drivers, loaded: true, refreshing: false };
+            snapshot = {
+              drivers: snapshot.drivers,
+              loaded: true,
+              refreshing: false,
+              display: snapshot.display || { ...DEFAULT_DISPLAY_SETTINGS },
+            };
             notify();
           }
           return Promise.resolve(snapshot);
@@ -328,6 +427,7 @@ window.__ModuleLoader__.load({
           pendingRefresh = true;
           return inFlight;
         }
+        const startedDisplayVersion = displayVersion;
         inFlight = window
           .fetch(resolveApiUrl(DRIVERS_API_PATH), { method: 'GET', credentials: 'same-origin' })
           .then((res) => (res && res.ok ? res.json() : null))
@@ -337,17 +437,31 @@ window.__ModuleLoader__.load({
                 typeof payload.refreshing === 'boolean'
                   ? payload.refreshing
                   : payload.drivers.some((d) => Boolean(d?.refreshing));
-              snapshot = { drivers: payload.drivers, loaded: true, registryKnown: true, refreshing };
+              const display =
+                startedDisplayVersion === displayVersion && payload.display
+                  ? normalizeDisplaySettings(payload.display)
+                  : snapshot.display || { ...DEFAULT_DISPLAY_SETTINGS };
+              snapshot = { drivers: payload.drivers, loaded: true, registryKnown: true, refreshing, display };
               notify();
             } else if (!snapshot.loaded) {
-              snapshot = { drivers: snapshot.drivers, loaded: true, refreshing: false };
+              snapshot = {
+                drivers: snapshot.drivers,
+                loaded: true,
+                refreshing: false,
+                display: snapshot.display || { ...DEFAULT_DISPLAY_SETTINGS },
+              };
               notify();
             }
             return snapshot;
           })
           .catch(() => {
             if (!snapshot.loaded) {
-              snapshot = { drivers: snapshot.drivers, loaded: true, refreshing: false };
+              snapshot = {
+                drivers: snapshot.drivers,
+                loaded: true,
+                refreshing: false,
+                display: snapshot.display || { ...DEFAULT_DISPLAY_SETTINGS },
+              };
               notify();
             }
             return snapshot;
@@ -367,6 +481,14 @@ window.__ModuleLoader__.load({
         subscribe: (cb) => {
           listeners.add(cb);
           return () => listeners.delete(cb);
+        },
+        setDisplay: (display) => {
+          displayVersion += 1;
+          snapshot = {
+            ...snapshot,
+            display: normalizeDisplaySettings(display),
+          };
+          notify();
         },
         refresh,
       };
@@ -610,12 +732,14 @@ window.__ModuleLoader__.load({
       };
     }
 
-    // Message identity comes from the durable assistant event, never the live
-    // model picker. Share one index per event window across all footer badges.
-    function createMessageRouteReader(eventSource) {
+    // Reply identity comes from durable assistant events, never the live
+    // model picker. Share one index per event window across both badge slots.
+    function createReplyRouteReader(eventSource) {
       let previous;
-      let routes = new Map();
-      return (messageId) => {
+      let routesByMessage = new Map();
+      let routesByTurn = new Map();
+      let routesBySeq = new Map();
+      const ensureFresh = () => {
         const window = eventSource?.getSnapshot();
         if (window && window !== previous) {
           const change = window.change;
@@ -623,20 +747,45 @@ window.__ModuleLoader__.load({
           const changed = change?.kind === 'settle-assistant' ? [change.entry] : change?.entries;
           const relevant = changed?.some(entry => entry?.event?.type === 'assistant/message');
           if (!consecutive || change?.kind === 'replace' || relevant) {
-            routes = new Map();
+            routesByMessage = new Map();
+            routesByTurn = new Map();
+            routesBySeq = new Map();
             for (const entry of window.entries || []) {
               const event = entry.event;
               if (event?.type !== 'assistant/message') continue;
               const message = event.data?.message;
               const source = message?.source;
-              if (message?.id && typeof source?.provider === 'string' && typeof source?.model === 'string') {
-                routes.set(message.id, source);
+              if (typeof source?.provider !== 'string' || typeof source?.model !== 'string') continue;
+              if (message?.id) {
+                routesByMessage.set(message.id, source);
+              }
+              const turnKey = event.data?.turn;
+              if (typeof turnKey === 'number') {
+                routesByTurn.set(turnKey, source);
+              }
+              if (typeof event.seq === 'number') {
+                routesBySeq.set(event.seq, source);
               }
             }
           }
           previous = window;
         }
-        return routes.get(messageId) || null;
+      };
+      return {
+        byMessage(messageId) {
+          ensureFresh();
+          return routesByMessage.get(messageId) || null;
+        },
+        byTurn(turnNumber, seq) {
+          ensureFresh();
+          if (typeof seq === 'number' && routesBySeq.has(seq)) {
+            return routesBySeq.get(seq);
+          }
+          if (typeof turnNumber === 'number' && routesByTurn.has(turnNumber)) {
+            return routesByTurn.get(turnNumber);
+          }
+          return null;
+        },
       };
     }
 
@@ -647,18 +796,89 @@ window.__ModuleLoader__.load({
         'local-antigravity': { id: 'antigravity', displayName: 'Antigravity' },
       };
       const driver = drivers.find(item => item.providerId === route.provider) || builtins[route.provider];
+      const group = groups.find(item => item.id === route.provider);
+      const model = group?.models?.find(item => item.id === route.model);
+      const isNative = !driver && Boolean(group);
+      if (isNative) {
+        return { driver: null, isNative: true, engineKey: 'native', agent: 'Harness', model: model?.name || route.model };
+      }
       const engineKey = driver?.id || 'unknown';
       const agent = driver?.displayName || driver?.shortLabel || driver?.id;
-      const model = groups.find(group => group.id === route.provider)?.models?.find(item => item.id === route.model);
-      return { driver, engineKey, agent, model: model?.name || route.model };
+      return { driver, isNative: false, engineKey, agent, model: model?.name || route.model };
     }
 
-    function MessageAgentBadge({ messageId, eventSource, readRoute, driversStore, directory, t }) {
+    function resolveReplyBadgeModel(route, driversSnapshot, groups, t) {
+      if (!route) return null;
+      const display = normalizeDisplaySettings(driversSnapshot?.display);
+      const resolvedGroups = Array.isArray(groups) ? groups : [];
+      const identity = messageAgentIdentity(route, driversSnapshot?.drivers || [], resolvedGroups);
+      if (!identity.driver) {
+        if (!driversSnapshot?.loaded) return null;
+        if (!identity.isNative && resolvedGroups.length === 0) return null;
+      }
+      if (identity.isNative && !display.showNativeReplyBadge) return null;
+      const translate = typeof t === 'function' ? t : fallbackTranslate;
+      const agentName = identity.isNative ? translate('engine.native') : identity.agent;
+      const hasKnownAgent = Boolean(identity.driver || identity.isNative);
+      const label = translate(hasKnownAgent ? 'turn.agentModel' : 'turn.unknownAgent', {
+        agent: agentName,
+        model: identity.model,
+        provider: route.provider,
+      });
+      return { identity, agentName, label };
+    }
+
+    function TurnAgentBadge({ turn, seq, eventSource, readRoute, driversStore, directory, t, expectedPlacement = 'turn-tail' }) {
+      const turnNumber = typeof turn === 'number' ? turn : turn?.turn;
       const route = React.useSyncExternalStore(
         (listener) => eventSource ? eventSource.subscribe(listener) : () => {},
-        () => readRoute(messageId),
+        () => readRoute.byTurn(turnNumber, seq),
       );
-      const drivers = React.useSyncExternalStore(
+      const driversSnapshot = React.useSyncExternalStore(
+        (listener) => driversStore.subscribe(listener),
+        () => driversStore.getSnapshot(),
+      );
+      const models = React.useSyncExternalStore(
+        (listener) => directory ? directory.subscribe(listener) : () => {},
+        () => directory ? directory.getSnapshot() : EMPTY_DIRECTORY_SNAPSHOT,
+      );
+      const uid = React.useRef(null);
+      if (uid.current === null) uid.current = `turn_${++iconInstanceCounter}`;
+      React.useEffect(() => { ensureStyles(); }, []);
+      const display = normalizeDisplaySettings(driversSnapshot?.display);
+      if (display.replyBadgePlacement !== expectedPlacement) return null;
+      const resolved = resolveReplyBadgeModel(route, driversSnapshot, models.groups || [], t);
+      if (!resolved) return null;
+      const { identity, agentName, label } = resolved;
+      const badge = h(
+        'span',
+        {
+          tabIndex: 0,
+          className: 'dsh-ext-turn-agent',
+          'aria-label': label,
+          'data-dsh-message-agent': identity.engineKey,
+          title: Tooltip ? undefined : label,
+        },
+        h('span', { className: 'dsh-ext-turn-agent-icon', 'aria-hidden': 'true' },
+          h(EngineGlyph, { engineKey: identity.engineKey, driver: identity.driver, uid: uid.current })),
+        agentName ? h('span', { className: 'dsh-ext-turn-agent-name' }, agentName) : null,
+        agentName && identity.model ? h('span', { className: 'dsh-ext-turn-agent-sep', 'aria-hidden': 'true' }, '·') : null,
+        identity.model ? h('span', { className: 'dsh-ext-turn-agent-model' }, identity.model) : null,
+      );
+      const content = Tooltip ? h(Tooltip, { label, side: 'top', portal: true }, badge) : badge;
+      return h('div', { className: 'dsh-ext-turn-agent-row' }, content);
+    }
+
+    function TurnAgentTopBadge(props) {
+      return h(TurnAgentBadge, { ...props, expectedPlacement: 'turn-tail-top' });
+    }
+
+    function MessageAgentActionBadge({ messageId, eventSource, readRoute, driversStore, directory, t }) {
+      const route = React.useSyncExternalStore(
+        (listener) => eventSource ? eventSource.subscribe(listener) : () => {},
+        () => readRoute.byMessage(messageId),
+      );
+      const driversSnapshot = React.useSyncExternalStore(
         (listener) => driversStore.subscribe(listener),
         () => driversStore.getSnapshot(),
       );
@@ -669,15 +889,16 @@ window.__ModuleLoader__.load({
       const uid = React.useRef(null);
       if (uid.current === null) uid.current = `message_${++iconInstanceCounter}`;
       React.useEffect(() => { ensureStyles(); }, []);
-      if (!route) return null;
-      const identity = messageAgentIdentity(route, drivers.drivers, models.groups || []);
-      const translate = typeof t === 'function' ? t : fallbackTranslate;
-      const label = translate(identity.driver ? 'turn.agentModel' : 'turn.unknownAgent', {
-        agent: identity.agent, model: identity.model, provider: route.provider,
-      });
+      const display = normalizeDisplaySettings(driversSnapshot?.display);
+      if (display.replyBadgePlacement !== 'assistant-actions') return null;
+      const resolved = resolveReplyBadgeModel(route, driversSnapshot, models.groups || [], t);
+      if (!resolved) return null;
+      const { identity, label } = resolved;
       const badge = h('button', {
-        type: 'button', className: 'dsh-ext-turn-agent',
-        'aria-label': label, 'data-dsh-message-agent': identity.engineKey,
+        type: 'button',
+        className: 'dsh-ext-action-agent',
+        'aria-label': label,
+        'data-dsh-message-agent': identity.engineKey,
         title: Tooltip ? undefined : label,
       }, h(EngineGlyph, { engineKey: identity.engineKey, driver: identity.driver, uid: uid.current }));
       return Tooltip ? h(Tooltip, { label, side: 'top', portal: true }, badge) : badge;
@@ -1526,6 +1747,27 @@ window.__ModuleLoader__.load({
       const [drop, setDrop] = React.useState(null);
       const [reordering, setReordering] = React.useState(false);
       const [reorderError, setReorderError] = React.useState('');
+      const [savingDisplay, setSavingDisplay] = React.useState(false);
+      const [displayError, setDisplayError] = React.useState('');
+      const displaySettings = normalizeDisplaySettings(driversSnapshot.display);
+
+      const saveDisplayPatch = async (patch) => {
+        if (savingDisplay) return;
+        setSavingDisplay(true);
+        setDisplayError('');
+        try {
+          const payload = await updateDisplaySettingsRequest(patch);
+          if (payload?.display && typeof driversStore?.setDisplay === 'function') {
+            driversStore.setDisplay(payload.display);
+          } else if (driversStore) {
+            await driversStore.refresh();
+          }
+        } catch (error) {
+          setDisplayError(translate('settings.saveFailed', { reason: error.message }));
+        } finally {
+          setSavingDisplay(false);
+        }
+      };
 
       const move = async (id, targetId, position) => {
         if (reordering || !targetId || id === targetId) return;
@@ -1641,6 +1883,142 @@ window.__ModuleLoader__.load({
           ),
         ),
         reorderError ? h('p', { role: 'alert' }, reorderError) : null,
+        h(
+          'div',
+          { className: 'dsh-ext-settings-prefs', 'data-dsh-external-agents-reply-badge-settings': 'true' },
+          h(
+            'div',
+            { className: 'dsh-ext-settings-prefs-bar' },
+            h('h3', { className: 'dsh-ext-settings-prefs-title' }, translate('settings.replyBadge.title')),
+            h(
+              'div',
+              { className: 'dsh-ext-settings-prefs-controls' },
+              h(
+                'select',
+                {
+                  id: `${uidRef.current}_placement`,
+                  className: 'dsh-ext-settings-select',
+                  'aria-label': translate('settings.replyBadge.placement.label'),
+                  'data-dsh-reply-badge-placement': 'true',
+                  value: displaySettings.replyBadgePlacement,
+                  disabled: savingDisplay,
+                  onChange: (event) => void saveDisplayPatch({ replyBadgePlacement: event.target.value }),
+                },
+                h('option', { value: 'turn-tail-top' }, translate('settings.replyBadge.placement.turnTailTop')),
+                h('option', { value: 'turn-tail' }, translate('settings.replyBadge.placement.turnTail')),
+                h('option', { value: 'assistant-actions' }, translate('settings.replyBadge.placement.assistantActions')),
+                h('option', { value: 'hidden' }, translate('settings.replyBadge.placement.hidden')),
+              ),
+              h(
+                'span',
+                {
+                  className: 'dsh-ext-settings-inline-toggle',
+                  'data-disabled': displaySettings.replyBadgePlacement === 'hidden' ? 'true' : undefined,
+                },
+                h('span', null, translate('settings.replyBadge.showNative.label')),
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    role: 'switch',
+                    className: 'dsh-ext-settings-switch',
+                    'data-dsh-reply-badge-show-native': 'true',
+                    'aria-checked': displaySettings.showNativeReplyBadge,
+                    'aria-label': translate('settings.replyBadge.showNative.label'),
+                    disabled: savingDisplay || displaySettings.replyBadgePlacement === 'hidden',
+                    onClick: () => void saveDisplayPatch({ showNativeReplyBadge: !displaySettings.showNativeReplyBadge }),
+                  },
+                  h('span', { className: 'dsh-ext-settings-switch-thumb', 'aria-hidden': 'true' }),
+                ),
+              ),
+            ),
+          ),
+          h(
+            'div',
+            { className: 'dsh-ext-settings-preview-grid', 'data-dsh-reply-badge-preview': displaySettings.replyBadgePlacement },
+            [
+              {
+                key: 'external',
+                caption: translate('settings.replyBadge.preview.external'),
+                engineKey: 'codex',
+                agent: 'Codex',
+                model: 'GPT-5.4',
+                time: '11:02',
+                visible: displaySettings.replyBadgePlacement !== 'hidden',
+              },
+              {
+                key: 'native',
+                caption: translate('settings.replyBadge.preview.native'),
+                engineKey: 'native',
+                agent: translate('engine.native'),
+                model: 'DeepSeek V3',
+                time: '11:05',
+                visible: displaySettings.replyBadgePlacement !== 'hidden' && displaySettings.showNativeReplyBadge,
+              },
+            ].map((sample) =>
+              h(
+                'div',
+                { key: sample.key, className: 'dsh-ext-settings-preview-card', 'data-preview-kind': sample.key },
+                h('span', { className: 'dsh-ext-settings-preview-caption' }, sample.caption),
+                h(
+                  'div',
+                  { className: 'dsh-ext-settings-preview-lines', 'aria-hidden': 'true' },
+                  h('span', { className: 'dsh-ext-settings-preview-line', style: { width: '92%' } }),
+                  h('span', { className: 'dsh-ext-settings-preview-line', style: { width: '68%' } }),
+                ),
+                sample.visible && displaySettings.replyBadgePlacement === 'turn-tail-top'
+                  ? h(
+                      'span',
+                      { className: 'dsh-ext-turn-agent', style: { alignSelf: 'flex-start' } },
+                      h(
+                        'span',
+                        { className: 'dsh-ext-turn-agent-icon', 'aria-hidden': 'true' },
+                        h(EngineGlyph, { engineKey: sample.engineKey, uid: `${uidRef.current}_pvt_${sample.key}` }),
+                      ),
+                      h('span', { className: 'dsh-ext-turn-agent-name' }, sample.agent),
+                      h('span', { className: 'dsh-ext-turn-agent-sep', 'aria-hidden': 'true' }, '·'),
+                      h('span', { className: 'dsh-ext-turn-agent-model' }, sample.model),
+                    )
+                  : null,
+                displaySettings.replyBadgePlacement === 'turn-tail' || displaySettings.replyBadgePlacement === 'turn-tail-top'
+                  ? h('div', { className: 'dsh-ext-settings-preview-subcard', 'aria-hidden': 'true' })
+                  : null,
+                sample.visible && displaySettings.replyBadgePlacement === 'turn-tail'
+                  ? h(
+                      'span',
+                      { className: 'dsh-ext-turn-agent', style: { alignSelf: 'flex-start' } },
+                      h(
+                        'span',
+                        { className: 'dsh-ext-turn-agent-icon', 'aria-hidden': 'true' },
+                        h(EngineGlyph, { engineKey: sample.engineKey, uid: `${uidRef.current}_pvb_${sample.key}` }),
+                      ),
+                      h('span', { className: 'dsh-ext-turn-agent-name' }, sample.agent),
+                      h('span', { className: 'dsh-ext-turn-agent-sep', 'aria-hidden': 'true' }, '·'),
+                      h('span', { className: 'dsh-ext-turn-agent-model' }, sample.model),
+                    )
+                  : null,
+                h(
+                  'div',
+                  { className: 'dsh-ext-settings-preview-actions', 'aria-hidden': 'true' },
+                  h('span', { className: 'dsh-ext-settings-preview-dot' }),
+                  h('span', { className: 'dsh-ext-settings-preview-dot' }),
+                  h('span', { className: 'dsh-ext-settings-preview-dot' }),
+                  h('span', { className: 'dsh-ext-settings-preview-clock' }, sample.time),
+                  sample.visible && displaySettings.replyBadgePlacement === 'assistant-actions'
+                    ? h(
+                        'span',
+                        { className: 'dsh-ext-settings-preview-inline-icon' },
+                        h(EngineGlyph, { engineKey: sample.engineKey, uid: `${uidRef.current}_pvi_${sample.key}` }),
+                      )
+                    : null,
+                ),
+              ),
+            ),
+          ),
+          displayError
+            ? h('div', { className: 'dsh-ext-settings-feedback', 'data-kind': 'err', role: 'alert' }, displayError)
+            : null,
+        ),
         !driversSnapshot.loaded
           ? h('div', { className: 'dsh-ext-settings-empty' }, translate('settings.loading'))
           : drivers.length === 0
@@ -1675,21 +2053,36 @@ window.__ModuleLoader__.load({
         const driversStore = createDriversStore();
         driversStore.refresh();
         const routeReaders = new WeakMap();
+        const injectRouteProps = (sessionId) => {
+          const eventSource = ctx.sessions.binding(sessionId)?.eventSource;
+          let readRoute = eventSource && routeReaders.get(eventSource);
+          if (!readRoute) {
+            readRoute = createReplyRouteReader(eventSource);
+            if (eventSource) routeReaders.set(eventSource, readRoute);
+          }
+          return { eventSource, readRoute, driversStore, directory: ctx.modelDirectories.directoryFor(sessionId).store };
+        };
+        ctx.slots.inject('conversation.chat.turnTail', () => ctx.slots.register({
+          name: 'conversation.chat.turnTail',
+          id: 'dsh-external-agent-providers/turn-agent-top',
+          order: -1000,
+          locale: LOCALE_NS,
+          inject: injectRouteProps,
+        }, TurnAgentTopBadge));
+        ctx.slots.inject('conversation.chat.turnTail', () => ctx.slots.register({
+          name: 'conversation.chat.turnTail',
+          id: 'dsh-external-agent-providers/turn-agent',
+          order: 1000,
+          locale: LOCALE_NS,
+          inject: injectRouteProps,
+        }, TurnAgentBadge));
         ctx.slots.inject('conversation.chat.assistant-actions', () => ctx.slots.register({
           name: 'conversation.chat.assistant-actions',
           id: 'dsh-external-agent-providers/message-agent',
           order: 100,
           locale: LOCALE_NS,
-          inject: (sessionId) => {
-            const eventSource = ctx.sessions.binding(sessionId)?.eventSource;
-            let readRoute = eventSource && routeReaders.get(eventSource);
-            if (!readRoute) {
-              readRoute = createMessageRouteReader(eventSource);
-              if (eventSource) routeReaders.set(eventSource, readRoute);
-            }
-            return { eventSource, readRoute, driversStore, directory: ctx.modelDirectories.directoryFor(sessionId).store };
-          },
-        }, MessageAgentBadge));
+          inject: injectRouteProps,
+        }, MessageAgentActionBadge));
         if (typeof ctx.inject === 'function') {
           ctx.inject(['remote'], (remoteCtx) => {
             if (typeof remoteCtx.remote?.$on !== 'function') return;
