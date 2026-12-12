@@ -1681,6 +1681,25 @@ test('settings.section & settings.section.icon render connected providers and po
       ['codex', 'antigravity'],
     );
 
+    const placementSelect = findNodes(sectionTree, (n) => n.props?.['data-dsh-reply-badge-placement'] === 'true')[0];
+    const showNativeSwitch = findNodes(sectionTree, (n) => n.props?.['data-dsh-reply-badge-show-native'] === 'true')[0];
+    assert.ok(placementSelect, 'settings page should expose reply badge placement select');
+    assert.ok(showNativeSwitch, 'settings page should expose native Harness reply badge switch');
+    assert.equal(placementSelect.props.value, 'turn-tail');
+    assert.equal(showNativeSwitch.props['aria-checked'], true);
+
+    fetchCalls.length = 0;
+    await placementSelect.props.onChange({ target: { value: 'assistant-actions' } });
+    const placementCall = fetchCalls.find((c) => c.url === '/api/dsh-external-agents/config');
+    assert.ok(placementCall);
+    assert.deepEqual(JSON.parse(placementCall.init.body), { display: { replyBadgePlacement: 'assistant-actions' } });
+
+    fetchCalls.length = 0;
+    await showNativeSwitch.props.onClick();
+    const nativeCall = fetchCalls.find((c) => c.url === '/api/dsh-external-agents/config');
+    assert.ok(nativeCall);
+    assert.deepEqual(JSON.parse(nativeCall.init.body), { display: { showNativeReplyBadge: false } });
+
     // Click toggle switch on codex card -> POST /api/dsh-external-agents/config { driverId: 'codex', enabled: false }
     const switches = findNodes(providerCards[0], (n) => n.props?.role === 'switch');
     assert.equal(switches.length, 1);
@@ -2200,16 +2219,17 @@ test('message Agent badge uses durable message routes and keeps historical attri
     plugin = factory(name => { if (name === 'react') return React; throw new Error(name); });
   } } };
   new Function('window', source)(window);
-  const message = (id, provider, model) => ({ type: 'event', event: {
-    type: 'assistant/message', data: { message: { id, source: { provider, model } } },
+  const message = (turn, seq, id, provider, model) => ({ type: 'event', event: {
+    type: 'assistant/message', seq, data: { turn, message: { id, source: { provider, model } } },
   } });
-  const codex = message('reply-1', 'local-codex', 'gpt-5.4');
-  const claude = message('reply-2', 'local-claude', 'claude-opus-4-6');
+  const codex = message(1, 10, 'reply-1', 'local-codex', 'gpt-5.4');
+  const claude = message(2, 20, 'reply-2', 'local-claude', 'claude-opus-4-6');
   let snapshot = { revision: 1, entries: [codex, claude], change: { kind: 'replace' } };
   const eventSource = { subscribe: () => () => {}, getSnapshot: () => snapshot };
   let modelSnapshot = { current: { provider: 'local-claude', model: 'claude-opus-4-6' }, groups: [
     { id: 'local-codex', models: [{ id: 'gpt-5.4', name: 'GPT-5.4' }] },
     { id: 'local-claude', models: [{ id: 'claude-opus-4-6', name: 'Claude Opus 4.6' }] },
+    { id: 'deepseek', models: [{ id: 'deepseek-v3', name: 'DeepSeek V3' }] },
   ] };
   const directory = { subscribe: () => () => {}, getSnapshot: () => modelSnapshot };
   plugin.apply({
@@ -2217,35 +2237,60 @@ test('message Agent badge uses durable message routes and keeps historical attri
     locale: { register: () => () => {} },
     slots: { inject(_name, fn) { fn(); }, register(options, Component) { slots.set(options.name, { options, Component }); } },
     sessions: { binding: id => ({ eventSource: id === 'session-2'
-      ? { subscribe: () => () => {}, getSnapshot: () => ({ revision: 1, entries: [message('reply-1', 'local-claude', 'other-model')], change: { kind: 'replace' } }) }
+      ? { subscribe: () => () => {}, getSnapshot: () => ({ revision: 1, entries: [message(1, 10, 'reply-1', 'local-claude', 'other-model')], change: { kind: 'replace' } }) }
       : eventSource }) },
     modelDirectories: { directoryFor: () => ({ store: directory }) },
   });
-  const slot = slots.get('conversation.chat.assistant-actions');
-  const props = slot.options.inject('session-1');
-  const render = id => slot.Component({ ...props, messageId: id });
-  assert.equal(render('reply-1').props['data-dsh-message-agent'], 'codex');
-  assert.equal(render('reply-1').props['aria-label'], 'This turn was completed by Codex using GPT-5.4.');
-  assert.equal(render('reply-2').props['aria-label'], 'This turn was completed by Claude Code using Claude Opus 4.6.');
+  const turnSlot = slots.get('conversation.chat.turnTail');
+  const actionSlot = slots.get('conversation.chat.assistant-actions');
+  assert.equal(turnSlot.options.order, 1000);
+  const props = turnSlot.options.inject('session-1');
+  const actionProps = actionSlot.options.inject('session-1');
+  const render = (turn, seq) => {
+    const row = turnSlot.Component({ ...props, turn: { turn }, seq });
+    return row ? row.children[0] : null;
+  };
+  const renderAction = (id) => actionSlot.Component({ ...actionProps, messageId: id });
+  assert.equal(render(1, 10).props['data-dsh-message-agent'], 'codex');
+  assert.equal(render(1, 10).props['aria-label'], 'This turn was completed by Codex using GPT-5.4.');
+  assert.equal(render(2, 20).props['aria-label'], 'This turn was completed by Claude Code using Claude Opus 4.6.');
+  assert.equal(renderAction('reply-1'), null, 'assistant-actions badge stays hidden while turn-tail is active');
   modelSnapshot = { ...modelSnapshot, current: { provider: 'native', model: 'another-model' } };
-  assert.equal(render('reply-1').props['aria-label'], 'This turn was completed by Codex using GPT-5.4.');
-  assert.equal(render('missing'), null);
-  const secondSession = slot.options.inject('session-2');
-  assert.equal(secondSession.readRoute('reply-1').provider, 'local-claude');
-  assert.equal(props.readRoute('reply-1').provider, 'local-codex', 'same message IDs in different sessions stay isolated');
-  const oldRoute = props.readRoute('reply-1');
+  assert.equal(render(1, 10).props['aria-label'], 'This turn was completed by Codex using GPT-5.4.');
+  assert.equal(render(99, 999), null);
+  const secondSession = turnSlot.options.inject('session-2');
+  assert.equal(secondSession.readRoute.byTurn(1, 10).provider, 'local-claude');
+  assert.equal(props.readRoute.byTurn(1, 10).provider, 'local-codex', 'same turn numbers in different sessions stay isolated');
+  const oldRoute = props.readRoute.byTurn(1, 10);
   snapshot = { revision: 2, entries: snapshot.entries, change: { kind: 'append', entries: [{ event: { type: 'assistant/live-chunk' } }] } };
-  assert.equal(props.readRoute('reply-1'), oldRoute, 'streaming does not churn historical route objects');
-  const native = message('reply-3', 'deepseek', 'deepseek-v3');
+  assert.equal(props.readRoute.byTurn(1, 10), oldRoute, 'streaming does not churn historical route objects');
+  const native = message(3, 30, 'reply-3', 'deepseek', 'deepseek-v3');
   snapshot = { revision: 3, entries: [...snapshot.entries, native], change: { kind: 'settle-assistant', entry: native } };
-  assert.equal(render('reply-3').props['data-dsh-message-agent'], 'unknown');
-  assert.equal(render('reply-3').props['aria-label'], 'This turn used deepseek-v3; Agent identity was not recorded (provider: deepseek).');
-  const older = message('reply-old', 'local-antigravity', 'gemini-pro');
-  snapshot = { revision: 4, entries: [older, ...snapshot.entries], change: { kind: 'prepend', entries: [older] } };
-  assert.equal(render('reply-old').props['data-dsh-message-agent'], 'antigravity');
-  snapshot = { revision: 5, entries: [claude], change: { kind: 'replace' } };
-  assert.equal(render('reply-1'), null, 'history replacement removes stale identity');
-  assert.equal(render('reply-2').props['data-dsh-message-agent'], 'claude');
+  assert.equal(render(3, 30).props['data-dsh-message-agent'], 'native');
+  assert.equal(render(3, 30).props['aria-label'], 'This turn was completed by Harness using DeepSeek V3.');
+  const unknown = message(4, 40, 'reply-4', 'removed-provider', 'legacy-model');
+  snapshot = { revision: 4, entries: [...snapshot.entries, unknown], change: { kind: 'settle-assistant', entry: unknown } };
+  assert.equal(render(4, 40).props['data-dsh-message-agent'], 'unknown');
+  assert.equal(render(4, 40).props['aria-label'], 'This turn used legacy-model; Agent identity was not recorded (provider: removed-provider).');
+
+  props.driversStore.setDisplay({ replyBadgePlacement: 'turn-tail', showNativeReplyBadge: false });
+  assert.equal(render(3, 30), null, 'native Harness badge hides when showNativeReplyBadge is false');
+  assert.equal(render(1, 10).props['data-dsh-message-agent'], 'codex');
+  props.driversStore.setDisplay({ replyBadgePlacement: 'assistant-actions', showNativeReplyBadge: true });
+  assert.equal(render(1, 10), null, 'turnTail hides when placement is assistant-actions');
+  assert.equal(renderAction('reply-1').props['data-dsh-message-agent'], 'codex');
+  assert.equal(renderAction('reply-3').props['data-dsh-message-agent'], 'native');
+  props.driversStore.setDisplay({ replyBadgePlacement: 'hidden', showNativeReplyBadge: true });
+  assert.equal(render(1, 10), null);
+  assert.equal(renderAction('reply-1'), null);
+  props.driversStore.setDisplay({ replyBadgePlacement: 'turn-tail', showNativeReplyBadge: true });
+
+  const older = message(0, 5, 'reply-old', 'local-antigravity', 'gemini-pro');
+  snapshot = { revision: 5, entries: [older, ...snapshot.entries], change: { kind: 'prepend', entries: [older] } };
+  assert.equal(render(0, 5).props['data-dsh-message-agent'], 'antigravity');
+  snapshot = { revision: 6, entries: [claude], change: { kind: 'replace' } };
+  assert.equal(render(1, 10), null, 'history replacement removes stale identity');
+  assert.equal(render(2, 20).props['data-dsh-message-agent'], 'claude');
 });
 
 
@@ -2255,7 +2300,7 @@ test('unregistered historical Agent providers never silently become Harness', ()
   const window = { __ModuleLoader__: { load({ factory }) {
     factory(name => { if (name === 'react') return { createElement() {} }; throw new Error(name); });
   } }, expose: fn => { identity = fn; } };
-  new Function('window', source.replace('    function MessageAgentBadge(', '    window.expose(messageAgentIdentity);\n    function MessageAgentBadge('))(window);
+  new Function('window', source.replace('    function TurnAgentBadge(', '    window.expose(messageAgentIdentity);\n    function TurnAgentBadge('))(window);
   const route = { provider: 'acme-agent', model: 'acme-model' };
   const driver = { id: 'acme', providerId: 'acme-agent', displayName: 'Acme Agent' };
   assert.equal(identity(route, [driver], []).agent, 'Acme Agent');

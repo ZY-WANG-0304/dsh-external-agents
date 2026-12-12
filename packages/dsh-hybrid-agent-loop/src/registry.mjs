@@ -67,9 +67,30 @@ function normalizeProviderOverride(raw) {
 }
 
 const bundledDriverIds = ['codex', 'claude', 'antigravity'];
+const VALID_REPLY_BADGE_PLACEMENTS = new Set(['turn-tail', 'assistant-actions', 'hidden']);
+export const DEFAULT_DISPLAY_SETTINGS = Object.freeze({
+  replyBadgePlacement: 'turn-tail',
+  showNativeReplyBadge: true,
+});
+
+function normalizeDisplaySettings(raw) {
+  const replyBadgePlacement =
+    typeof raw?.replyBadgePlacement === 'string' && VALID_REPLY_BADGE_PLACEMENTS.has(raw.replyBadgePlacement)
+      ? raw.replyBadgePlacement
+      : DEFAULT_DISPLAY_SETTINGS.replyBadgePlacement;
+  const showNativeReplyBadge =
+    typeof raw?.showNativeReplyBadge === 'boolean'
+      ? raw.showNativeReplyBadge
+      : DEFAULT_DISPLAY_SETTINGS.showNativeReplyBadge;
+  return { replyBadgePlacement, showNativeReplyBadge };
+}
 
 function readPersistedConfig(filePath) {
-  const defaults = { providers: {}, driverOrder: bundledDriverIds };
+  const defaults = {
+    providers: {},
+    driverOrder: bundledDriverIds,
+    display: { ...DEFAULT_DISPLAY_SETTINGS },
+  };
   if (!filePath || !existsSync(filePath)) return defaults;
   try {
     const parsed = JSON.parse(readFileSync(filePath, 'utf8'));
@@ -94,7 +115,8 @@ function readPersistedConfig(filePath) {
       driverOrder = [...new Set([...Object.keys(oldDefaults), ...Object.keys(rawProviders)])]
         .sort((a, b) => rank(a) - rank(b));
     }
-    return { providers, driverOrder };
+    const display = normalizeDisplaySettings(parsed?.display);
+    return { providers, driverOrder, display };
   } catch {
     return defaults;
   }
@@ -555,6 +577,7 @@ export class ExternalAgentsService extends Service {
     /** @type {Record<string, { enabled?: boolean; binaryPath?: string; exposeUnavailable?: boolean }>} */
     const config = readPersistedConfig(this.configFilePath);
     this.providerOverrides = config.providers;
+    this.displaySettings = config.display;
     // Provider settings historically live under DSH home. Keep card moves in
     // their own file so a drag never rewrites another runtime's provider settings.
     const profileDir = ctx.get?.('profileContext')?.dir;
@@ -639,7 +662,11 @@ export class ExternalAgentsService extends Service {
         fetch: async () => {
           const drivers = this.listDrivers();
           return Response.json(
-            { drivers, refreshing: drivers.some((d) => d.refreshing) },
+            {
+              drivers,
+              refreshing: drivers.some((d) => d.refreshing),
+              display: this.getDisplaySettings(),
+            },
             { headers: { 'cache-control': 'no-store' } },
           );
         },
@@ -682,6 +709,7 @@ export class ExternalAgentsService extends Service {
                 drivers,
                 refreshing: drivers.some((d) => d.refreshing),
                 overrides: this.getProviderOverrides(),
+                display: this.getDisplaySettings(),
               },
               { headers: { 'cache-control': 'no-store' } },
             );
@@ -694,6 +722,43 @@ export class ExternalAgentsService extends Service {
           }
           if (!body || typeof body !== 'object' || Array.isArray(body)) {
             return Response.json({ error: 'Request body must be a JSON object' }, { status: 400 });
+          }
+          if ('display' in body) {
+            const rawDisplay = body.display;
+            if (!rawDisplay || typeof rawDisplay !== 'object' || Array.isArray(rawDisplay)) {
+              return Response.json({ error: 'display must be an object' }, { status: 400 });
+            }
+            if (
+              'replyBadgePlacement' in rawDisplay &&
+              (typeof rawDisplay.replyBadgePlacement !== 'string' ||
+                !VALID_REPLY_BADGE_PLACEMENTS.has(rawDisplay.replyBadgePlacement))
+            ) {
+              return Response.json(
+                { error: 'display.replyBadgePlacement must be one of turn-tail, assistant-actions, hidden' },
+                { status: 400 },
+              );
+            }
+            if (
+              'showNativeReplyBadge' in rawDisplay &&
+              typeof rawDisplay.showNativeReplyBadge !== 'boolean'
+            ) {
+              return Response.json({ error: 'display.showNativeReplyBadge must be a boolean' }, { status: 400 });
+            }
+            try {
+              const display = this.updateDisplaySettings(rawDisplay);
+              return Response.json(
+                {
+                  display,
+                  drivers: this.listDrivers(),
+                },
+                { headers: { 'cache-control': 'no-store' } },
+              );
+            } catch (error) {
+              return Response.json(
+                { error: error instanceof Error ? error.message : String(error) },
+                { status: 500 },
+              );
+            }
           }
           const driverId = typeof body?.driverId === 'string' ? body.driverId.trim() : '';
           if (!driverId) {
@@ -806,6 +871,27 @@ export class ExternalAgentsService extends Service {
       return true;
     }
     return false;
+  }
+
+  getDisplaySettings() {
+    return { ...this.displaySettings };
+  }
+
+  updateDisplaySettings(patch = {}) {
+    const next = normalizeDisplaySettings({
+      ...this.displaySettings,
+      ...patch,
+    });
+    const stored = this.configFilePath
+      ? readPersistedConfig(this.configFilePath)
+      : { providers: this.providerOverrides, driverOrder: this.driverOrder, display: this.displaySettings };
+    writePersistedConfig(this.configFilePath, { ...stored, display: next });
+    this.displaySettings = next;
+    this.hostCtx.emit('external-agent/driver-changed', {
+      action: 'display-updated',
+      display: next,
+    });
+    return this.getDisplaySettings();
   }
 
   /**
