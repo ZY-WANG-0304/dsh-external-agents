@@ -2238,12 +2238,29 @@ test('message Agent badge uses durable message routes and keeps historical attri
   assert.equal(props.readRoute('reply-1'), oldRoute, 'streaming does not churn historical route objects');
   const native = message('reply-3', 'deepseek', 'deepseek-v3');
   snapshot = { revision: 3, entries: [...snapshot.entries, native], change: { kind: 'settle-assistant', entry: native } };
-  assert.equal(render('reply-3').props['data-dsh-message-agent'], 'native');
-  assert.equal(render('reply-3').props['aria-label'], 'This turn was completed by Harness using deepseek-v3.');
+  assert.equal(render('reply-3').props['data-dsh-message-agent'], 'unknown');
+  assert.equal(render('reply-3').props['aria-label'], 'This turn used deepseek-v3; Agent identity was not recorded (provider: deepseek).');
   const older = message('reply-old', 'local-antigravity', 'gemini-pro');
   snapshot = { revision: 4, entries: [older, ...snapshot.entries], change: { kind: 'prepend', entries: [older] } };
   assert.equal(render('reply-old').props['data-dsh-message-agent'], 'antigravity');
   snapshot = { revision: 5, entries: [claude], change: { kind: 'replace' } };
   assert.equal(render('reply-1'), null, 'history replacement removes stale identity');
   assert.equal(render('reply-2').props['data-dsh-message-agent'], 'claude');
+});
+
+
+test('unregistered historical Agent providers never silently become Harness', () => {
+  const source = readFileSync(new URL('../packages/dsh-external-agent-providers/src/client.js', import.meta.url), 'utf8');
+  let identity;
+  const window = { __ModuleLoader__: { load({ factory }) {
+    factory(name => { if (name === 'react') return { createElement() {} }; throw new Error(name); });
+  } }, expose: fn => { identity = fn; } };
+  new Function('window', source.replace('    function MessageAgentBadge(', '    window.expose(messageAgentIdentity);\n    function MessageAgentBadge('))(window);
+  const route = { provider: 'acme-agent', model: 'acme-model' };
+  const driver = { id: 'acme', providerId: 'acme-agent', displayName: 'Acme Agent' };
+  assert.equal(identity(route, [driver], []).agent, 'Acme Agent');
+  const removed = identity(route, [], []);
+  assert.equal(removed.engineKey, 'unknown');
+  assert.equal(removed.agent, undefined);
+  assert.equal(removed.model, 'acme-model');
 });

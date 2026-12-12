@@ -43,6 +43,7 @@ window.__ModuleLoader__.load({
       zh: {
         'engine.native': 'Harness',
         'turn.agentModel': '本轮对话由 {agent} 使用 {model} 完成。',
+        'turn.unknownAgent': '本轮对话使用 {model} 完成；智能体信息未记录（提供方：{provider}）。',
         'tooltip.current': '当前执行引擎：{engine}（点击切换）',
         'tooltip.currentSingle': '当前执行引擎：{engine}',
         'menu.title': '执行引擎',
@@ -91,6 +92,7 @@ window.__ModuleLoader__.load({
       en: {
         'engine.native': 'Harness',
         'turn.agentModel': 'This turn was completed by {agent} using {model}.',
+        'turn.unknownAgent': 'This turn used {model}; Agent identity was not recorded (provider: {provider}).',
         'tooltip.current': 'Active runtime engine: {engine} (click to switch)',
         'tooltip.currentSingle': 'Active runtime engine: {engine}',
         'menu.title': 'Runtime Engine',
@@ -647,8 +649,8 @@ window.__ModuleLoader__.load({
         'local-antigravity': { id: 'antigravity', displayName: 'Antigravity' },
       };
       const driver = drivers.find(item => item.providerId === route.provider) || builtins[route.provider];
-      const engineKey = driver?.id || (route.provider.startsWith('local-') ? 'unknown' : 'native');
-      const agent = driver?.displayName || driver?.shortLabel || (engineKey === 'native' ? 'Harness' : route.provider);
+      const engineKey = driver?.id || 'unknown';
+      const agent = driver?.displayName || driver?.shortLabel || driver?.id;
       const model = groups.find(group => group.id === route.provider)?.models?.find(item => item.id === route.model);
       return { driver, engineKey, agent, model: model?.name || route.model };
     }
@@ -672,7 +674,9 @@ window.__ModuleLoader__.load({
       if (!route) return null;
       const identity = messageAgentIdentity(route, drivers.drivers, models.groups || []);
       const translate = typeof t === 'function' ? t : fallbackTranslate;
-      const label = translate('turn.agentModel', { agent: identity.agent, model: identity.model });
+      const label = translate(identity.driver ? 'turn.agentModel' : 'turn.unknownAgent', {
+        agent: identity.agent, model: identity.model, provider: route.provider,
+      });
       const badge = h('button', {
         type: 'button', className: 'dsh-ext-turn-agent',
         'aria-label': label, 'data-dsh-message-agent': identity.engineKey,

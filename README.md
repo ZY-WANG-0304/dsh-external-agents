@@ -118,7 +118,7 @@ This is a DOM compatibility adapter, not a dedicated DSH status-icon API. It sco
 
 ## Reply Agent Badge
 
-Completed replies show their Agent icon after the timestamp. Hover or focus the icon to see the Agent and model name. Attribution comes from that reply's persisted `assistant/message.source`, so switching the composer model does not relabel older replies. If a historical message has no provider/model source, no badge is shown.
+Completed replies show their Agent icon after the timestamp. Hover or focus the icon to see the Agent and model name. Attribution comes from that reply's persisted `assistant/message.source`, so switching the composer model does not relabel older replies. If a historical message has no provider/model source, no badge is shown. When its Agent can no longer be identified, a generic icon and an explicit unavailable-identity hint retain the recorded provider/model instead of guessing Harness.
 
 The badge uses the `conversation.chat.assistant-actions` slot and CSS ordering to follow the clock, with the native DSH tooltip. It does not change the host or rewrite message content.
 
