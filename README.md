@@ -110,6 +110,18 @@ Restart your profile — the engine switcher appears in the composer toolbar and
 
 ---
 
+## Running Status Icon
+
+For external engines, the plugin mirrors the composer engine icon onto the chat's running-status icon. Native Harness keeps its whale. The status text and elapsed-time clock remain owned by DSH.
+
+This is a DOM compatibility adapter, not a dedicated DSH status-icon API. It scopes changes to the containing conversation, preserves the original nodes, and removes its overlay when the engine changes or the component unmounts. Unrecognized status layouts retain the original icon. Recheck this behavior when upgrading DSH.
+
+## Reply Agent Badge
+
+Completed replies show their Agent icon after the timestamp. Hover or focus the icon to see the Agent and model name. Attribution comes from that reply's persisted `assistant/message.source`, so switching the composer model does not relabel older replies. If a historical message has no provider/model source, no badge is shown. When its Agent can no longer be identified, a generic icon and an explicit unavailable-identity hint retain the recorded provider/model instead of guessing Harness.
+
+The badge uses the `conversation.chat.assistant-actions` slot and CSS ordering to follow the clock, with the native DSH tooltip. It does not change the host or rewrite message content.
+
 ## Permission & Mode Mapping
 
 DSH's permission controls and Plan Mode stay authoritative across every built-in engine:
