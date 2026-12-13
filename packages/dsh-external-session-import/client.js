@@ -114,22 +114,19 @@ window.__ModuleLoader__.load({
       '.dsh-import-destination{position:relative;margin-left:auto;max-width:61%;min-width:0;font-size:12px;color:var(--dsw-alias-label-secondary)}',
       '.dsh-import-destination>button{display:flex;align-items:center;gap:4px;max-width:100%;background:none;border:0;color:inherit;font:inherit;cursor:pointer;border-radius:5px;padding:2px 5px}',
       '.dsh-import-destination>button span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
-      '.dsh-import-menu{position:fixed;inset:auto;margin:0;box-sizing:border-box;width:min(308px,90vw);padding:4px;border:0;border-radius:var(--dsw-radius-lg,12px);background:var(--dsw-menu-surface-fill,var(--dsw-alias-bg-layer-1,Canvas));backdrop-filter:var(--dsw-menu-backdrop-filter,none);color:var(--dsw-alias-label-primary);--dsw-elevation-stroke-color:var(--dsw-alias-border-l1);box-shadow:var(--dsw-elevation-prominent,0 0 0 0.5px var(--dsw-alias-border-l2,var(--dsw-alias-border-l3,rgba(128,128,128,.25))),0 8px 28px rgba(0,0,0,.14));overflow-y:auto;overflow-x:hidden;font-family:var(--dsw-font-family,inherit);--dsh-scrollbar-thumb:var(--dsw-alias-scrollbar-bg-l2);--dsh-scrollbar-thumb-hover:var(--dsw-alias-scrollbar-hover-l2)}',
-      '.dsh-import-menu button{display:flex;align-items:center;gap:8px;width:100%;min-height:32px;padding:6px 8px;background:transparent;color:inherit;font:inherit;font-size:13px;line-height:18px;border:none;text-align:left;cursor:pointer;border-radius:var(--dsw-radius-md,8px);outline:none;transition:background-color .12s ease}',
-      '.dsh-import-menu button[aria-pressed=true]{background:var(--dsw-alias-interactive-bg-hover)}',
+      '.dsh-import-menu{position:fixed;inset:auto;margin:0;box-sizing:border-box;display:flex;flex-direction:column;gap:1px;width:min(308px,90vw);padding:5px;border:0;border-radius:var(--dsw-radius-lg,12px);background:var(--dsw-menu-surface-fill,var(--dsw-alias-bg-layer-1,Canvas));backdrop-filter:var(--dsw-menu-backdrop-filter,none);color:var(--dsw-alias-label-primary);--dsw-elevation-stroke-color:var(--dsw-alias-border-l1);box-shadow:var(--dsw-elevation-prominent,0 0 0 0.5px var(--dsw-alias-border-l2,var(--dsw-alias-border-l3,rgba(128,128,128,.25))),0 8px 28px rgba(0,0,0,.14));overflow-y:auto;overflow-x:hidden;font-family:var(--dsw-font-family,inherit);--dsh-scrollbar-thumb:var(--dsw-alias-scrollbar-bg-l2);--dsh-scrollbar-thumb-hover:var(--dsw-alias-scrollbar-hover-l2)}',
+      '.dsh-import-menu button{display:flex;align-items:center;gap:8px;width:100%;min-height:30px;padding:5px 8px;background:transparent;color:inherit;font:inherit;font-size:13px;line-height:18px;border:none;text-align:left;cursor:pointer;border-radius:var(--dsw-radius-md,8px);outline:none;transition:background-color .12s ease}',
       '.dsh-import-menu button:hover,.dsh-import-menu button:focus-visible,.dsh-import-destination>button:hover{background:var(--dsw-alias-interactive-bg-hover)}',
       '.dsh-import-menu button:focus-visible{outline:1.5px solid transparent;box-shadow:inset 0 0 0 1.5px var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary,#4d6bfe))}',
-      '.dsh-import-menu-sep{height:0;margin:4px 8px;border-top:0.5px solid var(--dsw-alias-border-l2,var(--dsw-alias-border-l3))}',
-      '.dsh-import-menu strong{display:block;padding:5px 8px 3px;font-size:11px;line-height:15px;font-weight:500;color:var(--dsw-alias-label-tertiary);user-select:none}',
+      '.dsh-import-menu-sep{height:0;margin:3px 6px;border-top:0.5px solid var(--dsw-alias-border-l2,var(--dsw-alias-border-l3))}',
+      '.dsh-import-menu strong{display:block;padding:4px 8px 2px;font-size:11px;line-height:15px;font-weight:500;color:var(--dsw-alias-label-tertiary);user-select:none}',
       '.dsh-import-menu-copy{flex:1 1 0;min-width:0;display:flex;flex-direction:column;gap:1px}',
       '.dsh-import-menu-title{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px;line-height:18px;font-weight:400;color:var(--dsw-alias-label-primary)}',
       '.dsh-import-menu button[aria-pressed=true] .dsh-import-menu-title{font-weight:500}',
-      '.dsh-import-menu-path{display:flex;min-width:0;max-width:100%;font-size:11px;line-height:15px;color:var(--dsw-alias-label-tertiary)}',
-      '.dsh-import-menu-path-head{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
-      '.dsh-import-menu-path-tail{flex:0 0 auto;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+      '.dsh-import-menu-path{display:block;min-width:0;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11px;line-height:15px;color:var(--dsw-alias-label-tertiary)}',
       '.dsh-import-menu-tail{display:inline-flex;align-items:center;gap:6px;flex:none;margin-left:auto}',
       '.dsh-import-menu-check{display:inline-flex;align-items:center;justify-content:center;width:14px;height:14px;flex:none;color:var(--dsw-alias-label-primary)}',
-      '.dsh-import-menu-badge{flex:none;padding:1px 6px;border-radius:999px;border:0.5px solid var(--dsw-alias-border-l2,var(--dsw-alias-border-l3));background:var(--dsw-alias-bg-layer-1,transparent);font-size:10.5px;line-height:15px;font-weight:500;color:var(--dsw-alias-label-secondary)}',
+      '.dsh-import-menu-badge{flex:none;padding:1px 6px;border-radius:999px;background:color-mix(in srgb,var(--dsw-alias-label-primary) 8%,transparent);font-size:10.5px;line-height:15px;font-weight:500;color:var(--dsw-alias-label-secondary)}',
       '@media(hover:hover){.dsh-import-project:not(:hover) .dsh-import-optional:not(:focus-within):not(:has(:popover-open)){opacity:0}}',
       '.dsh-import-project-list .dsh-import-project{position:relative;gap:6px;padding:5px 6px 5px 25px;box-sizing:border-box;height:56px;min-height:56px}',
       '.dsh-import-project-list .is-directory{padding-left:44px;height:50px;min-height:50px}',
@@ -241,6 +238,20 @@ window.__ModuleLoader__.load({
       return {element,page,onScroll,jump,failure};
     }
 
+    function compactPath(rawPath, maxChars = 40) {
+      const path = String(rawPath || '');
+      if (path.length <= maxChars) return path;
+      const slash = path.includes('\\') && !path.includes('/') ? '\\' : '/';
+      const trimmed = path.replace(/[\\/]+$/, '') || path;
+      const lastSep = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'));
+      if (lastSep <= 0) return path;
+      const tail = trimmed.slice(lastSep);
+      if (tail.length >= maxChars - 3) return '…' + tail.slice(-(maxChars - 1));
+      const headBudget = maxChars - tail.length - 1;
+      const head = trimmed.slice(0, headBudget).replace(/[\\/]+$/, '');
+      return (head || slash) + '…' + tail;
+    }
+
     function Destination({ group, workspaces, value, change, disabled, t }) {
       const menu = useRef(null);
       const id = useId();
@@ -269,16 +280,12 @@ window.__ModuleLoader__.load({
         const recommended = path === plan.target && path !== group.path;
         const selected = target === path;
         const isOwn = path === group.path;
-        const sep = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'));
-        const pathHead = sep > 0 ? path.slice(0, sep) : path;
-        const pathTail = sep > 0 ? path.slice(sep) : '';
+        const pathText = isOwn ? '' : compactPath(path, recommended || selected ? 30 : 40);
         return h('button', { key:path, type:'button', title:recommended ? hint : path,
           'aria-pressed':selected, onClick:() => { menu.current.hidePopover(); change(path); } },
           h('span', { className: 'dsh-import-menu-copy' },
             h('span', { className: 'dsh-import-menu-title' }, isOwn ? keep : name(path)),
-            !isOwn && h('span', { className: 'dsh-import-menu-path' },
-              h('span', { className: 'dsh-import-menu-path-head' }, pathHead),
-              pathTail && h('span', { className: 'dsh-import-menu-path-tail' }, pathTail))),
+            !isOwn && h('span', { className: 'dsh-import-menu-path' }, pathText)),
           (recommended || selected) && h('span', { className: 'dsh-import-menu-tail' },
             recommended && h('span', { className: 'dsh-import-menu-badge' }, t('Suggested', '推荐')),
             selected && h('span', { className: 'dsh-import-menu-check', 'aria-hidden': true },
