@@ -114,20 +114,29 @@ window.__ModuleLoader__.load({
       '.dsh-import-destination{position:relative;margin-left:auto;max-width:61%;min-width:0;font-size:12px;color:var(--dsw-alias-label-secondary)}',
       '.dsh-import-destination>button{display:flex;align-items:center;gap:4px;max-width:100%;background:none;border:0;color:inherit;font:inherit;cursor:pointer;border-radius:5px;padding:2px 5px}',
       '.dsh-import-destination span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
-      '.dsh-import-menu{position:fixed;inset:auto;margin:0;box-sizing:border-box;width:min(300px,90vw);padding:5px;border:1px solid var(--dsw-alias-border-l3);border-radius:10px;background:var(--dsw-alias-bg-layer-1,Canvas);color:var(--dsw-alias-label-primary);box-shadow:0 5px 24px #0002;overflow:auto}',
-      '.dsh-import-menu button{display:flex;align-items:center;gap:7px;width:100%;padding:6px 8px;background:none;color:inherit;font:inherit;border:none;text-align:left;cursor:pointer;border-radius:5px}',
+      '.dsh-import-menu{position:fixed;inset:auto;margin:0;box-sizing:border-box;width:min(308px,90vw);padding:4px;border:0;border-radius:var(--dsw-radius-lg,12px);background:var(--dsw-menu-surface-fill,var(--dsw-alias-bg-layer-1,Canvas));backdrop-filter:var(--dsw-menu-backdrop-filter,none);color:var(--dsw-alias-label-primary);--dsw-elevation-stroke-color:var(--dsw-alias-border-l1);box-shadow:var(--dsw-elevation-prominent,0 0 0 0.5px var(--dsw-alias-border-l2),0 8px 28px rgba(0,0,0,.14));overflow-y:auto;overflow-x:hidden;font-family:var(--dsw-font-family,inherit);--dsh-scrollbar-thumb:var(--dsw-alias-scrollbar-bg-l2);--dsh-scrollbar-thumb-hover:var(--dsw-alias-scrollbar-hover-l2)}',
+      '.dsh-import-menu button{display:flex;align-items:center;gap:8px;width:100%;min-height:32px;padding:6px 8px;background:transparent;color:inherit;font:inherit;font-size:13px;line-height:18px;border:none;text-align:left;cursor:pointer;border-radius:var(--dsw-radius-md,8px);outline:none;transition:background-color .12s ease}',
+      '.dsh-import-menu button[aria-pressed=true]{background:var(--dsw-alias-interactive-bg-hover)}',
       '.dsh-import-menu button:hover,.dsh-import-menu button:focus-visible,.dsh-import-destination>button:hover{background:var(--dsw-alias-interactive-bg-hover)}',
-      '.dsh-import-menu strong{display:block;padding:7px 8px 3px;font-size:11px;color:var(--dsw-alias-label-tertiary);font-weight:normal}',
-      '.dsh-import-menu small{display:block;overflow:hidden;text-overflow:ellipsis;direction:rtl;text-align:left}.dsh-import-menu i{width:12px;flex:none;font-style:normal}',
+      '.dsh-import-menu button:focus-visible{box-shadow:inset 0 0 0 1.5px var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary,#4d6bfe))}',
+      '.dsh-import-menu-sep{height:0.5px;margin:4px 8px;background:var(--dsw-alias-border-l2,var(--dsw-alias-border-l3))}',
+      '.dsh-import-menu strong{display:block;padding:5px 8px 3px;font-size:11px;line-height:15px;font-weight:500;color:var(--dsw-alias-label-tertiary);user-select:none}',
+      '.dsh-import-menu-copy{flex:1 1 0;min-width:0;display:flex;flex-direction:column;gap:1px}',
+      '.dsh-import-menu-title{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px;line-height:18px;font-weight:400;color:var(--dsw-alias-label-primary)}',
+      '.dsh-import-menu button[aria-pressed=true] .dsh-import-menu-title{font-weight:500}',
+      '.dsh-import-menu-path{display:block;min-width:0;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;direction:rtl;text-align:left;font-size:11px;line-height:15px;color:var(--dsw-alias-label-tertiary)}',
+      '.dsh-import-menu-tail{display:inline-flex;align-items:center;gap:6px;flex:none;margin-left:auto}',
+      '.dsh-import-menu-check{display:inline-flex;align-items:center;justify-content:center;width:14px;height:14px;flex:none;color:var(--dsw-alias-label-primary)}',
+      '.dsh-import-menu-badge{flex:none;padding:1px 6px;border-radius:999px;border:0.5px solid var(--dsw-alias-border-l2,var(--dsw-alias-border-l3));background:var(--dsw-alias-bg-layer-1,transparent);font-size:10.5px;line-height:15px;font-weight:500;color:var(--dsw-alias-label-secondary)}',
       '@media(hover:hover){.dsh-import-project:not(:hover) .dsh-import-optional:not(:focus-within):not(:has(:popover-open)){opacity:0}}',
       '.dsh-import-project-list .dsh-import-project{position:relative;gap:6px;padding:5px 6px 5px 25px;box-sizing:border-box;height:56px;min-height:56px}',
       '.dsh-import-project-list .is-directory{padding-left:44px;height:50px;min-height:50px}',
       '.dsh-import-project.is-directory:before{content:"";position:absolute;left:30px;top:-2px;bottom:0;border-left:1px solid var(--dsw-alias-border-l3)}',
       '.dsh-import-expand{position:absolute;left:2px;display:grid;place-items:center;width:22px;height:26px;border:0;background:none;cursor:pointer;color:var(--dsw-alias-label-secondary);padding:0}',
       '.dsh-import-expand[aria-expanded=true] svg{transform:rotate(90deg)}.dsh-import-project-title{max-width:100%}',
-      '.dsh-import-project-title small,.dsh-import-menu small{flex:none;font-weight:400;font-size:11px;color:var(--dsw-alias-label-tertiary)}',
+      '.dsh-import-project-title small{flex:none;font-weight:400;font-size:11px;color:var(--dsw-alias-label-tertiary)}',
       '.dsh-import-destination{flex:none}.dsh-import-destination>button{font-size:15px;font-weight:600;line-height:20px;letter-spacing:1px}',
-      '.dsh-import-menu small{max-width:100%}.dsh-import-project:has(.dsh-import-error){height:68px;min-height:68px}',
+      '.dsh-import-project:has(.dsh-import-error){height:68px;min-height:68px}',
       '@media(max-width:760px){.dsh-import-browser{grid-template-columns:minmax(0,46%) minmax(0,1fr)}.dsh-import-project-list .dsh-import-project{gap:4px;padding-right:1px;padding-left:18px}.dsh-import-project-list .is-directory{padding-left:27px}.dsh-import-project.is-directory:before{left:17px}.dsh-import-expand{left:0;width:17px}.dsh-import-project-title small{display:none}}',
     ].join('');
 
@@ -256,19 +265,27 @@ window.__ModuleLoader__.load({
       }
       function option(path) {
         const recommended = path === plan.target && path !== group.path;
+        const selected = target === path;
+        const isOwn = path === group.path;
         return h('button', { key:path, type:'button', title:recommended ? hint : path,
-          'aria-pressed':target === path, onClick:() => { menu.current.hidePopover(); change(path); } },
-          h('i',null,target === path ? '✓' : ''),
-          h('span',null,path === group.path ? keep : name(path),path !== group.path && h('small',null,h('bdi',null,path))),
-          recommended && h('small', {style:{marginLeft:'auto',flex:'none'}},t('Suggested','推荐')));
+          'aria-pressed':selected, onClick:() => { menu.current.hidePopover(); change(path); } },
+          h('span', { className: 'dsh-import-menu-copy' },
+            h('span', { className: 'dsh-import-menu-title' }, isOwn ? keep : name(path)),
+            !isOwn && h('span', { className: 'dsh-import-menu-path' }, h('bdi', { dir: 'ltr' }, path))),
+          (recommended || selected) && h('span', { className: 'dsh-import-menu-tail' },
+            recommended && h('span', { className: 'dsh-import-menu-badge' }, t('Suggested', '推荐')),
+            selected && h('span', { className: 'dsh-import-menu-check', 'aria-hidden': true },
+              h(IconCheckOutlineRegular, { size: 14 }))));
       }
       return h('div',{className:'dsh-import-destination' + (!plan.main && !plan.missing && !value ? ' dsh-import-optional' : '')},
         h('button',{type:'button',disabled,onClick:open,'aria-label':t('Group directory ', '调整目录归属 ')+group.title,popoverTarget:id,popoverTargetAction:'show','aria-controls':id,title:label + ' · ' + target + '\n' + hint},
           h('span',{'aria-hidden':true},'···')),
         h('div',{popover:'auto',ref:menu,id,className:'dsh-import-menu'},
           option(group.path),
+          (plan.candidates.length > 0 || others.length > 0) && h('div', { className: 'dsh-import-menu-sep', role: 'separator' }),
           plan.candidates.length > 0 && h('strong',null,t('Merge into','合并到')),
           plan.candidates.map(option),
+          plan.candidates.length > 0 && others.length > 0 && h('div', { className: 'dsh-import-menu-sep', role: 'separator' }),
           others.length > 0 && h('strong',null,t('Other workspaces','其他工作区')),
           others.map(option)));
     }
