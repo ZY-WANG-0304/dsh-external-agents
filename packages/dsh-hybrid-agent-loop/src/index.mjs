@@ -20,6 +20,7 @@ import {
 } from '@deepseek-ai/dsh-session';
 import { SessionPersistenceNotFoundError } from '@deepseek-ai/dsh-session-persistence';
 import { HybridLoopAgent } from './hybrid-agent.mjs';
+import { stageImportHistory } from './import-history.mjs';
 import { inboxProjectionDefinition } from './inbox.mjs';
 import { ExternalAgentsService } from './registry.mjs';
 
@@ -591,7 +592,12 @@ export class HybridAgentLoop extends Service {
     );
     const published = (async () => {
       try {
-        const stored =
+        const staged = options.importHistoryLength === undefined ? undefined
+          : await stageImportHistory(
+              this.runtime.ctx.get('sessionPersistence'), preparation.session,
+              options.importHistoryLength, AbortSignal.any([this.ownership.signal, ...(options.signal ? [options.signal] : [])]),
+            );
+        const stored = staged ?? (
           options.signal === undefined
             ? await this.createStoredSession(preparation.session)
             : await raceAbortCall(
@@ -601,7 +607,7 @@ export class HybridAgentLoop extends Service {
                 (abandoned) => {
                   void abandoned?.handle.close().catch(() => {});
                 },
-              );
+              ));
         return await this.initializeAgent(ownerCtx, {
           session: preparation.session,
           stored,

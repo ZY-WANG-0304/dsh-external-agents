@@ -16,7 +16,7 @@
 
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { realpathSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { realpathSync, readdirSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -656,6 +656,7 @@ test('DSH web-app bridges PTC tools and imports provider history through the bun
       const summary = { id: 'source-thread', cwd: workspaceDir, title: 'Imported planning session' };
       const emptySession = { ...summary, id: 'empty-session', title: 'Empty session' };
       const answer = 'The release format is CSV.';
+      const largeOutputs = Array.from({ length: 9 }, (_, i) => i + '史'.repeat(350000) + '-end');
       const reads = [];
       const disposeImporter = ctx.externalAgents.registerSessionImporter({
         contractVersion: 1,
@@ -670,6 +671,16 @@ test('DSH web-app bridges PTC tools and imports provider history through the bun
         },
         async readSession({ sessionId }) {
           reads.push(sessionId);
+          if (sessionId === 'large-history') return {
+            ...summary, id: sessionId,
+            messages: [
+              { role: 'user', text: 'start' },
+              { role: 'assistant', blocks: [
+                ...largeOutputs.map((output, i) => ({ type: 'tool_call', name: 'Read', arguments: { i }, output })),
+                { type: 'text', text: 'finished' },
+              ] },
+            ],
+          };
           if (sessionId === emptySession.id) return { ...emptySession, messages: [] };
           return {
             ...summary,
@@ -763,6 +774,59 @@ test('DSH web-app bridges PTC tools and imports provider history through the bun
       } finally {
         await stored.close();
       }
+      const largeBody = { source, sessionId: 'large-history' };
+      // Interrupt after the first durable batch. No partial session should be
+      // attached or accepted as an existing import on the next attempt.
+      const handleProto = Object.getPrototypeOf(stored);
+      const originalAppend = handleProto.append;
+      let writes = 0;
+      let partialId;
+      let visibleDuringWrite;
+      const importIds = async () => (await ctx.sessionPersistence.list())
+        .map(entry => entry.header.id).filter(id => id.startsWith('session-import-')).sort();
+      const beforeLarge = await importIds();
+      const staging = join(ctx.sessionPersistence.config.root, '.import-staging', 'pending');
+      try {
+        handleProto.append = async function (events, ...args) {
+          if (this.header.id.startsWith('session-import-')) {
+            partialId = this.header.id;
+            if (++writes === 2) {
+              visibleDuringWrite = await importIds();
+              throw new Error('interrupted import');
+            }
+          }
+          return originalAppend.call(this, events, ...args);
+        };
+        const interrupted = await importApi('import', null, { ...largeBody, workspaceId: named.id });
+        assert.equal(interrupted.status, 502);
+        assert.equal(writes, 2);
+        assert.ok(!named.sessionIds.includes(partialId));
+        assert.deepEqual(await importIds(), beforeLarge);
+        assert.deepEqual(visibleDuringWrite, beforeLarge);
+        assert.deepEqual(readdirSync(staging), []);
+        assert.equal(await ctx.sessionPersistence.stat(partialId), undefined);
+      } finally {
+        handleProto.append = originalAppend;
+      }
+      const large = await importApi('import', null, largeBody);
+      assert.equal(large.data.existing, false, large.data.error);
+      assert.equal(large.data.sessionId, partialId);
+      assert.deepEqual(await importIds(), [...beforeLarge, partialId].sort());
+      assert.equal(large.status, 200, large.data.error);
+      assert.deepEqual(readdirSync(staging), []);
+      await sessionController.selectModel({ sessionId: partialId, provider: 'local-mock-web-ptc-claude', model: 'default' });
+      await ctx.sessionPersistence.flush();
+      const largeHandle = await ctx.sessionPersistence.open(large.data.sessionId, 'read');
+      try {
+        const { events } = await largeHandle.read(0);
+        assert.ok(events.findLastIndex(e => e.type === 'model/selection') > events.findLastIndex(e => e.type === 'session/end-seed'));
+        assert.deepEqual(events.map(e => e.seq), events.map((_, i) => i));
+        assert.deepEqual(events.filter(e => e.type === 'tool/result').map(e => e.data.message.content[0].text), largeOutputs);
+        assert.equal(events.findLast(e => e.type === 'assistant/message').data.message.content[0].text, 'finished');
+      } finally {
+        await largeHandle.close();
+      }
+      assert.deepEqual((await importApi('import', null, largeBody)).data, { ...large.data, existing: true });
       await disposeImporter();
       const remainingNames = (await importApi('sources')).data.sources.map((entry) => entry.displayName);
       assert.equal(remainingNames.includes('Fixture source'), false);
@@ -1101,5 +1165,49 @@ test('DSH web-app bridges PTC tools and imports provider history through the bun
     if (prevHome === undefined) delete process.env.DSH_HOME;
     else process.env.DSH_HOME = prevHome;
     rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('two JSONL stores importing one session into different workspaces publish only one global ID even if staging cleanup fails', async (t) => {
+  const { Context } = await import('@deepseek-ai/cordis');
+  const { Session } = await import('@deepseek-ai/dsh-session');
+  const jsonl = await import('@deepseek-ai/dsh-session-persistence-jsonl');
+  const { stageImportHistory } = await import('../packages/dsh-hybrid-agent-loop/src/import-history.mjs');
+  const root = mkdtempSync(join(tmpdir(), 'dsh-import-race-'));
+  const stores = [new Context(), new Context()];
+  const id = SessionId('session-import-race');
+  const { default: fs } = await import('node:fs/promises');
+  const originalRm = fs.rm;
+  let cleanupFailures = 0;
+  t.mock.method(fs, 'rm', async (path, options) => {
+    if (String(path).startsWith(join(root, '.import-staging', 'pending', 'batch-'))) {
+      cleanupFailures++;
+      throw Object.assign(new Error('staging busy'), { code: 'EBUSY' });
+    }
+    return originalRm(path, options);
+  });
+  try {
+    for (const ctx of stores) await ctx.plugin(jsonl, { root }).await();
+    const results = await Promise.allSettled(stores.map((ctx, i) => {
+      const session = Session.create(id);
+      for (let n = 0; n < 260; n++) session.append('session/title', {
+        title: String(n), source: { kind:'user' }, messageSeqs: [],
+      });
+      return stageImportHistory(ctx.sessionPersistence, {
+        header: { ...session.header, cwd: join(root, 'workspace-' + i) },
+        inheritedEventCount: session.inheritedEventCount,
+        snapshotEvents: () => session.snapshotEvents(),
+      }, 259, new AbortController().signal);
+    }));
+    for (const ctx of stores) {
+      assert.deepEqual((await ctx.sessionPersistence.list()).map(entry => entry.header.id), [id]);
+      assert.equal((await ctx.sessionPersistence.stat(id)).header.id, id);
+    }
+    assert.equal(cleanupFailures, 2);
+    assert.equal(results.filter(r => r.status === 'fulfilled').length, 1);
+    assert.match(results.find(r => r.status === 'rejected').reason.message, /already exists/i);
+  } finally {
+    for (const ctx of stores) await ctx.fiber.dispose();
+    rmSync(root, { recursive:true, force:true });
   }
 });

@@ -20,7 +20,6 @@ export const inject = ['agents', 'externalAgents', 'sessionPersistence'];
 const API = '/api/dsh-external-agents/session-import';
 const SOURCE_RECORD = 'plugin:dsh-external-agents/session-import';
 const CLI_BINDING_RECORD = 'plugin:dsh-external-agents/cli-binding';
-const MAX_TEXT_BYTES = 8 * 1024 * 1024;
 const append = { surfaceOp: 'append' };
 
 class ImportError extends Error {
@@ -74,7 +73,7 @@ async function localDirectory(path) {
   return canonical && (await stat(canonical).catch(() => null))?.isDirectory() ? canonical : null;
 }
 
-function normalizeBlocks(message, trackBytes) {
+function normalizeBlocks(message) {
   if (Array.isArray(message?.blocks)) {
     const blocks = [];
     for (const raw of message.blocks) {
@@ -82,16 +81,12 @@ function normalizeBlocks(message, trackBytes) {
       if (raw.type === 'text' || raw.type === 'reasoning') {
         if (typeof raw.text !== 'string') throw new ImportError(502, 'The provider returned an invalid block.');
         if (!raw.text.trim()) continue;
-        trackBytes(raw.text);
         blocks.push({ type: raw.type, text: raw.text });
       } else if (raw.type === 'tool_call') {
         const name = typeof raw.name === 'string' && raw.name.trim() ? raw.name.trim() : 'external_tool';
         const callId = typeof raw.callId === 'string' && raw.callId.trim() ? raw.callId.trim() : '';
         const args = serializeArguments(raw.arguments);
-        trackBytes(name);
-        trackBytes(args);
         const output = typeof raw.output === 'string' ? raw.output : undefined;
-        if (output !== undefined) trackBytes(output);
         blocks.push({
           type: 'tool_call',
           ...(callId ? { callId } : {}),
@@ -103,7 +98,6 @@ function normalizeBlocks(message, trackBytes) {
       } else if (raw.type === 'tool_result') {
         const callId = typeof raw.callId === 'string' && raw.callId.trim() ? raw.callId.trim() : '';
         const text = typeof raw.text === 'string' ? raw.text : '';
-        trackBytes(text);
         blocks.push({
           type: 'tool_result',
           ...(callId ? { callId } : {}),
@@ -118,7 +112,6 @@ function normalizeBlocks(message, trackBytes) {
     throw new ImportError(502, 'The provider returned an invalid message.');
   }
   if (!message.text.trim()) return [];
-  trackBytes(message.text);
   return [{ type: 'text', text: message.text }];
 }
 
@@ -129,16 +122,11 @@ async function readSnapshot(source, sessionId, signal) {
   if (summary.id !== sessionId || !Array.isArray(raw.messages)) {
     throw new ImportError(502, 'The provider returned an invalid session snapshot.');
   }
-  let bytes = 0;
-  const trackBytes = (value) => {
-    bytes += Buffer.byteLength(value);
-    if (bytes > MAX_TEXT_BYTES) throw new ImportError(413, 'This session is too large to import.');
-  };
   const messages = raw.messages.map((item) => {
     if (!item || typeof item !== 'object' || !['user', 'assistant'].includes(item.role)) {
       throw new ImportError(502, 'The provider returned an invalid message.');
     }
-    const blocks = normalizeBlocks(item, trackBytes);
+    const blocks = normalizeBlocks(item);
     return { role: item.role, blocks };
   }).filter(({ blocks }) => blocks.length > 0);
   const snapshot = {
@@ -147,9 +135,19 @@ async function readSnapshot(source, sessionId, signal) {
     title: summary.title,
     cwd: summary.cwd,
     model: typeof raw.model === 'string' && raw.model ? raw.model : 'default',
-    messages,
   };
-  return { ...snapshot, revision: digest(snapshot) };
+  // Hash the same JSON incrementally, without allocating a session-sized string.
+  const hash = createHash('sha256').update(JSON.stringify(snapshot).slice(0, -1) + ',"messages":[');
+  for (const [i, { role, blocks }] of messages.entries()) {
+    if (i) hash.update(',');
+    hash.update('{"role":' + JSON.stringify(role) + ',"blocks":[');
+    for (const [j, block] of blocks.entries()) {
+      if (j) hash.update(',');
+      hash.update(JSON.stringify(block));
+    }
+    hash.update(']}');
+  }
+  return { ...snapshot, messages, revision: hash.update(']}').digest('hex') };
 }
 
 function buildAssistantStream(blocks) {
@@ -386,6 +384,7 @@ function makeSeed(sessionId, source, snapshot, titleEnabled, driver, initialMode
       messageSeqs: [],
     });
   }
+  const historyLength = session.snapshotEvents().length;
   appendPluginRecord(session, SOURCE_RECORD, {
     dshSessionId: sessionId,
     providerId: source.providerId,
@@ -396,9 +395,7 @@ function makeSeed(sessionId, source, snapshot, titleEnabled, driver, initialMode
     ...(executionPath && { executionPath }),
   });
   if (driver?.id && snapshot.externalSessionId && driver.capabilities?.resume !== false) {
-    const eventsBeforeBinding = session.snapshotEvents();
-    const lastEvent = eventsBeforeBinding[eventsBeforeBinding.length - 1];
-    const syncedUpToSeq = typeof lastEvent?.seq === 'number' ? lastEvent.seq : eventsBeforeBinding.length;
+    const syncedUpToSeq = historyLength;
     appendPluginRecord(session, CLI_BINDING_RECORD, {
       engine: driver.id,
       provider: source.providerId,
@@ -416,7 +413,7 @@ function makeSeed(sessionId, source, snapshot, titleEnabled, driver, initialMode
   if (initialModelSelection) {
     session.append('model/selection', initialModelSelection);
   }
-  return session.snapshotEvents();
+  return { seed: session.snapshotEvents(), historyLength };
 }
 
 async function resolveImportedModelSelection(ctx, providerId, preferredModel) {
@@ -433,7 +430,6 @@ async function resolveImportedModelSelection(ctx, providerId, preferredModel) {
 }
 
 async function existingImport(ctx, sessionId) {
-  if (!await ctx.sessionPersistence.stat(sessionId)) return false;
   const handle = await ctx.sessionPersistence.open(sessionId, 'read');
   try {
     const { events } = await handle.read(0);
@@ -640,18 +636,24 @@ export function apply(ctx) {
   }
 
   async function ensureSession(source, sessionId, workspacePath, signal, origin) {
-    const target = `session-import-${digest([source.providerId, source.sourceId, sessionId])}`;
+    const baseId = `session-import-${digest([source.providerId, source.sourceId, sessionId])}`;
     await index.sync(signal);
     const existingById = index.findSessionId(source.providerId, [sessionId]);
     if (existingById) return { sessionId: existingById, existing: true };
-    const previous = pending.get(target);
+    const previous = pending.get(baseId);
     if (previous) {
       const outcome = await previous;
       return { sessionId: outcome.sessionId, existing: true };
     }
 
     const operation = (async () => {
-      if (await existingImport(ctx, target)) return { sessionId: target, existing: true };
+      // DSH storage is append-only. Never overwrite or attach a failed partial log.
+      let target = baseId;
+      for (let attempt = 1; await ctx.sessionPersistence.stat(target); attempt++) {
+        signal.throwIfAborted();
+        if (await existingImport(ctx, target)) return { sessionId: target, existing: true };
+        target = `${baseId}-${attempt}`;
+      }
       const snapshot = await readSnapshot(source, sessionId, signal);
       await index.sync(signal);
       const existingByExternal = index.findSessionId(source.providerId, [snapshot.externalSessionId, snapshot.id]);
@@ -683,7 +685,7 @@ export function apply(ctx) {
       const executionPath = workspacePath && cwd !== workspacePath ? cwd : undefined;
       const directory = ctx.get('workingDirectory');
       if (executionPath && !directory?.set) throw new ImportError(503, 'Working directory service unavailable.');
-      const seed = makeSeed(
+      const { seed, historyLength } = makeSeed(
         target,
         source,
         snapshot,
@@ -696,6 +698,7 @@ export function apply(ctx) {
       await ctx.agents.create({
         sessionId: target,
         seed,
+        importHistoryLength: historyLength,
         meta: { cwd: workspacePath ?? cwd, ...(preset === undefined ? {} : { agentPreset: preset }) },
         agentOptions,
         signal,
@@ -708,11 +711,11 @@ export function apply(ctx) {
       for (const event of seed) index.recordEvent(target, event);
       return { sessionId: target, existing: false };
     })();
-    pending.set(target, operation);
+    pending.set(baseId, operation);
     try {
       return await operation;
     } finally {
-      pending.delete(target);
+      pending.delete(baseId);
     }
   }
 
