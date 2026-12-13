@@ -1,9 +1,29 @@
 {
   "name": "dsh-external-session-import",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
   "description": "External session import subplugin for the dsh-external-agents bundle",
   "license": "MIT",
+  "author": "ZY-WANG-0304 <ziyang01.wang@xg.auto>",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ZY-WANG-0304/dsh-external-agents.git",
+    "directory": "packages/dsh-external-session-import"
+  },
+  "homepage": "https://github.com/ZY-WANG-0304/dsh-external-agents#readme",
+  "bugs": {
+    "url": "https://github.com/ZY-WANG-0304/dsh-external-agents/issues"
+  },
+  "keywords": [
+    "dsh",
+    "deepseek-harness",
+    "cordis",
+    "session-import",
+    "codex",
+    "claude-code",
+    "antigravity"
+  ],
+  "main": "./index.mjs",
   "exports": {
     ".": "./index.mjs",
     "./client": "./client.js",
@@ -16,6 +36,9 @@
       "platform": "web",
       "inject": ["@deepseek-ai/dsh-client-ui-sidebar", "@deepseek-ai/dsh-client-ui-workspace"]
     }
+  },
+  "publishConfig": {
+    "access": "public"
   },
   "peerDependencies": {
     "@deepseek-ai/dsh-agent": ">=0.2.2-rc.3 <1.0.0",
