@@ -1,4 +1,4 @@
-import { link, mkdir, mkdtemp, open, rm } from 'node:fs/promises';
+import fs, { link, mkdir, mkdtemp, open } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 
@@ -114,7 +114,12 @@ export async function stageImportHistory(persistence, session, historyLength, si
       }
     }
   } finally {
-    await rm(temp, { recursive: true, force: true });
+    // Cleanup cannot undo publication or replace the original write error.
+    try {
+      await fs.rm(temp, { recursive: true, force: true, maxRetries: 2 });
+    } catch (error) {
+      console.warn('Could not remove the session import staging directory', temp, error.code);
+    }
   }
   const handle = await persistence.open(session.header.id, 'write', { signal });
   return { handle, storedCount: events.length };

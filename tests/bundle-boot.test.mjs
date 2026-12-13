@@ -1168,7 +1168,7 @@ test('DSH web-app bridges PTC tools and imports provider history through the bun
   }
 });
 
-test('two JSONL stores importing one session into different workspaces publish only one global ID', async () => {
+test('two JSONL stores importing one session into different workspaces publish only one global ID even if staging cleanup fails', async (t) => {
   const { Context } = await import('@deepseek-ai/cordis');
   const { Session } = await import('@deepseek-ai/dsh-session');
   const jsonl = await import('@deepseek-ai/dsh-session-persistence-jsonl');
@@ -1176,6 +1176,16 @@ test('two JSONL stores importing one session into different workspaces publish o
   const root = mkdtempSync(join(tmpdir(), 'dsh-import-race-'));
   const stores = [new Context(), new Context()];
   const id = SessionId('session-import-race');
+  const { default: fs } = await import('node:fs/promises');
+  const originalRm = fs.rm;
+  let cleanupFailures = 0;
+  t.mock.method(fs, 'rm', async (path, options) => {
+    if (String(path).startsWith(join(root, '.import-staging', 'pending', 'batch-'))) {
+      cleanupFailures++;
+      throw Object.assign(new Error('staging busy'), { code: 'EBUSY' });
+    }
+    return originalRm(path, options);
+  });
   try {
     for (const ctx of stores) await ctx.plugin(jsonl, { root }).await();
     const results = await Promise.allSettled(stores.map((ctx, i) => {
@@ -1193,6 +1203,7 @@ test('two JSONL stores importing one session into different workspaces publish o
       assert.deepEqual((await ctx.sessionPersistence.list()).map(entry => entry.header.id), [id]);
       assert.equal((await ctx.sessionPersistence.stat(id)).header.id, id);
     }
+    assert.equal(cleanupFailures, 2);
     assert.equal(results.filter(r => r.status === 'fulfilled').length, 1);
     assert.match(results.find(r => r.status === 'rejected').reason.message, /already exists/i);
   } finally {
