@@ -124,7 +124,9 @@ window.__ModuleLoader__.load({
       '.dsh-import-menu-copy{flex:1 1 0;min-width:0;display:flex;flex-direction:column;gap:1px}',
       '.dsh-import-menu-title{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px;line-height:18px;font-weight:400;color:var(--dsw-alias-label-primary)}',
       '.dsh-import-menu button[aria-pressed=true] .dsh-import-menu-title{font-weight:500}',
-      '.dsh-import-menu-path{display:block;min-width:0;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;direction:rtl;text-align:left;font-size:11px;line-height:15px;color:var(--dsw-alias-label-tertiary)}',
+      '.dsh-import-menu-path{display:flex;min-width:0;max-width:100%;font-size:11px;line-height:15px;color:var(--dsw-alias-label-tertiary)}',
+      '.dsh-import-menu-path-head{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+      '.dsh-import-menu-path-tail{flex:0 0 auto;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
       '.dsh-import-menu-tail{display:inline-flex;align-items:center;gap:6px;flex:none;margin-left:auto}',
       '.dsh-import-menu-check{display:inline-flex;align-items:center;justify-content:center;width:14px;height:14px;flex:none;color:var(--dsw-alias-label-primary)}',
       '.dsh-import-menu-badge{flex:none;padding:1px 6px;border-radius:999px;border:0.5px solid var(--dsw-alias-border-l2,var(--dsw-alias-border-l3));background:var(--dsw-alias-bg-layer-1,transparent);font-size:10.5px;line-height:15px;font-weight:500;color:var(--dsw-alias-label-secondary)}',
@@ -267,11 +269,16 @@ window.__ModuleLoader__.load({
         const recommended = path === plan.target && path !== group.path;
         const selected = target === path;
         const isOwn = path === group.path;
+        const sep = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'));
+        const pathHead = sep > 0 ? path.slice(0, sep) : path;
+        const pathTail = sep > 0 ? path.slice(sep) : '';
         return h('button', { key:path, type:'button', title:recommended ? hint : path,
           'aria-pressed':selected, onClick:() => { menu.current.hidePopover(); change(path); } },
           h('span', { className: 'dsh-import-menu-copy' },
             h('span', { className: 'dsh-import-menu-title' }, isOwn ? keep : name(path)),
-            !isOwn && h('span', { className: 'dsh-import-menu-path' }, h('bdi', { dir: 'ltr' }, path))),
+            !isOwn && h('span', { className: 'dsh-import-menu-path' },
+              h('span', { className: 'dsh-import-menu-path-head' }, pathHead),
+              pathTail && h('span', { className: 'dsh-import-menu-path-tail' }, pathTail))),
           (recommended || selected) && h('span', { className: 'dsh-import-menu-tail' },
             recommended && h('span', { className: 'dsh-import-menu-badge' }, t('Suggested', '推荐')),
             selected && h('span', { className: 'dsh-import-menu-check', 'aria-hidden': true },
