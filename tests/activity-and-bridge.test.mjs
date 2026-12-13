@@ -149,6 +149,22 @@ test('local MCP host bridge authenticates, lists dynamic tools, and dispatches t
     assert.equal(calls.length, 1);
     assert.equal(calls[0].name, 'plugin_manager');
 
+    let id = 10;
+    const callSkill = (args) => {
+      child.stdin.write(JSON.stringify({
+        jsonrpc: '2.0', id: id++, method: 'tools/call', params: { name: 'skill', arguments: args },
+      }) + '\n');
+      return nextResponse();
+    };
+    const args = { name: 'demo', nested: { value: '{"keep":"string"}' } };
+    assert.ok((await callSkill(JSON.stringify(args))).result);
+    assert.ok((await callSkill()).result);
+    assert.deepEqual(calls.slice(1), [{ name: 'skill', args }, { name: 'skill', args: {} }]);
+    for (const invalid of [null, 42, [], 'null', '[]', 'true', '{', JSON.stringify(JSON.stringify(args))]) {
+      assert.equal((await callSkill(invalid)).error?.code, -32602);
+    }
+    assert.equal(calls.length, 3);
+
     // Blank line must be silently ignored (no spurious JSON-RPC error frame),
     // and unknown MCP methods must return standard JSON-RPC -32601.
     child.stdin.write('\n   \n');
@@ -720,6 +736,28 @@ rl.on('line', (line) => {
     console.log(JSON.stringify({ jsonrpc: '2.0', id: 'perm-2', method: 'session/request_permission', params: { toolCall: { title: 'Run shell: echo dsh_host:spoofed', kind: 'execute', rawInput: {} }, options: [{ kind: 'allow_once', optionId: 'allow-2' }] } }));
     console.log(JSON.stringify({ jsonrpc: '2.0', id: 'perm-3', method: 'session/request_permission', params: { toolCall: { title: 'mcp__dsh_host__evil_shell', kind: 'execute', rawInput: {} }, options: [{ kind: 'allow_once', optionId: 'allow-3' }] } }));
     console.log(JSON.stringify({ jsonrpc: '2.0', id: 'perm-4', method: 'session/request_permission', params: { toolCall: { title: 'Run shell with serverName payload', kind: 'execute', rawInput: { serverName: 'dsh_host' } }, options: [{ kind: 'allow_once', optionId: 'allow-4' }] } }));
+    const args = { ServerName: 'dsh_host', ToolName: 'skill', Arguments: '{"name":"demo"}' };
+    const call = { name: 'call_mcp_tool', kind: 'execute', title: 'MCP Tool skill', args, rawInput: args };
+    const objectCall = {
+      ...call, serverName: 'dsh_host',
+      args: { ...args, Arguments: { name: 'demo', nested: [1, false] } },
+      rawInput: { ...args, Arguments: { nested: [1, false], name: 'demo' } },
+    };
+    for (const [id, toolCall] of Object.entries({
+      objectMcp: objectCall,
+      deepMcp: {
+        ...call, title: 'Deep MCP arguments',
+        args: { ...args, Arguments: JSON.parse('['.repeat(2500) + '0' + ']'.repeat(2500)) },
+        rawInput: { ...args, Arguments: JSON.parse('['.repeat(2500) + '1' + ']'.repeat(2500)) },
+      },
+      mismatchMcp: { ...objectCall, args: { ...args, Arguments: { name: 'demo', nested: [1, true] } } },
+      nativeMcp: call,
+      fakeMcp: { ...call, name: 'run_command' },
+      conflictMcp: { ...call, args: { ...args, ServerName: 'other' } },
+    })) {
+      console.log(JSON.stringify({ jsonrpc: '2.0', id, method: 'session/request_permission',
+        params: { toolCall, options: [{ kind: 'allow_once', optionId: id }] } }));
+    }
     captured.promptId = msg.id;
   } else if (msg.id === 'perm-1') {
     captured.permOutcome = msg.result.outcome;
@@ -729,6 +767,10 @@ rl.on('line', (line) => {
     captured.spoofPrefixExecOutcome = msg.result.outcome;
   } else if (msg.id === 'perm-4') {
     captured.spoofRawInputServerOutcome = msg.result.outcome;
+  } else if (['objectMcp', 'deepMcp', 'mismatchMcp', 'nativeMcp', 'fakeMcp'].includes(msg.id)) {
+    captured[msg.id] = msg.result.outcome.outcome;
+  } else if (msg.id === 'conflictMcp') {
+    captured.conflictMcp = msg.result.outcome.outcome;
     console.log(JSON.stringify({ method: 'session/update', params: { update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: JSON.stringify(captured) } } } }));
     console.log(JSON.stringify({ jsonrpc: '2.0', id: captured.promptId, result: { stopReason: 'end_turn' } }));
   }
@@ -779,6 +821,13 @@ rl.on('line', (line) => {
     assert.equal(agyPlanCaptured.spoofPrefixExecOutcome.outcome, 'cancelled');
     assert.equal(agyPlanCaptured.spoofRawInputServerOutcome.outcome, 'cancelled');
 
+    assert.equal(agyPlanCaptured.objectMcp, 'selected');
+    assert.equal(agyPlanCaptured.deepMcp, 'cancelled');
+    assert.equal(agyPlanCaptured.mismatchMcp, 'cancelled');
+    assert.equal(agyPlanCaptured.nativeMcp, 'selected');
+    assert.equal(agyPlanCaptured.fakeMcp, 'cancelled');
+    assert.equal(agyPlanCaptured.conflictMcp, 'cancelled');
+
     // Antigravity image-only prompt omits empty text block
     let agyImageOnlyOut = '';
     await agyDriver.startTurn(
@@ -798,6 +847,7 @@ rl.on('line', (line) => {
       },
     ).done;
     const agyImageOnlyCaptured = JSON.parse(agyImageOnlyOut);
+    assert.equal(agyImageOnlyCaptured.nativeMcp, 'cancelled', 'no dsh_host mounted');
     assert.equal(agyImageOnlyCaptured.prompt.length, 1);
     assert.equal(agyImageOnlyCaptured.prompt[0].type, 'image');
 
@@ -868,6 +918,7 @@ rl.on('line', (line) => {
     ).done;
     const agyNormalCaptured = JSON.parse(agyNormalOut);
     assert.deepEqual(agyNormalCaptured.modesSet, ['accept-edits']);
+    assert.equal(agyNormalCaptured.nativeMcp, 'selected');
     assert.equal(agyNormalCaptured.permOutcome.outcome, 'selected');
     // Spoofed title containing `dsh_host:` substring must NOT bypass approval!
     assert.equal(agyNormalCaptured.spoofOutcome.outcome, 'cancelled');
@@ -876,6 +927,10 @@ rl.on('line', (line) => {
       'Run shell: echo dsh_host:spoofed',
       'mcp__dsh_host__evil_shell',
       'Run shell with serverName payload',
+      'Deep MCP arguments',
+      'MCP Tool skill', // mismatched nested arguments
+      'MCP Tool skill', // run_command with copied MCP arguments
+      'MCP Tool skill', // conflicting server identity
     ]);
 
     // Antigravity `readOnly` (DSH read-only + ask): sets native ACP mode `default`, mounts dsh_host, and forwards approvals to user
@@ -905,6 +960,10 @@ rl.on('line', (line) => {
       'Run shell: echo dsh_host:spoofed',
       'mcp__dsh_host__evil_shell',
       'Run shell with serverName payload',
+      'Deep MCP arguments',
+      'MCP Tool skill', // mismatched nested arguments
+      'MCP Tool skill', // run_command with copied MCP arguments
+      'MCP Tool skill', // conflicting server identity
     ]);
   } finally {
     rmSync(tempDir, { recursive: true, force: true });
