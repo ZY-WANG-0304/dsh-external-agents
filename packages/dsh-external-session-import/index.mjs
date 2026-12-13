@@ -631,6 +631,8 @@ export function apply(ctx) {
       const existing = await registry.resolveByPath(project.path);
       workspace = existing ?? await registry.create(project.path, project.title);
       reusedWorkspace = Boolean(existing);
+      // Attachment can fail independently after the registry has changed.
+      if (!existing) project.created?.set(project.path, workspace.id);
     }
     const attached = !workspace.sessionIds.includes(outcome.sessionId);
     if (attached) await workspace.attachSession(outcome.sessionId);
@@ -758,6 +760,9 @@ export function apply(ctx) {
           pair.some(value => typeof value !== 'string'))) throw new ImportError(400, 'Invalid grouping choices.');
       return new Map(overrides);
     }
+    function inheritedPick(pick, path) {
+      return pick?.preserved.has(path) ? pick.preserved.get(path) : pick?.checked;
+    }
     function discard(key) {
       catalogs.get(key)?.catalog.close();
       catalogs.delete(key);
@@ -811,10 +816,13 @@ export function apply(ctx) {
             const choices = choicesFor(body.overrides);
             // An override can be known from another provider before this one
             // discovers the directory. Save that choice just like a child click.
-            entry.targetPicks.set(target, { checked:body.checked === true, excluded:new Set(choices.keys()) });
+            const previous = entry.targetPicks.get(target);
+            const preserved = new Map();
             for (const [path, destination] of choices) {
               if (destination === target) entry.catalog.select({ group:path, checked:body.checked });
+              else preserved.set(path, inheritedPick(previous, path));
             }
+            entry.targetPicks.set(target, { checked:body.checked === true, preserved });
             for (const [path, plan] of entry.plans) {
               if (!choices.has(path) && plan.target === target) entry.catalog.select({ group:path, checked:body.checked });
             }
@@ -883,7 +891,7 @@ export function apply(ctx) {
           if (workspace && plans.get(path)?.target !== workspace.path) return null;
           const pick = targetPicks.get(plans.get(path)?.target);
           return { ...p, path: path || p.path || p.id, invalid: !path, existing: registered.has(path),
-            initialPick: pick?.excluded.has(path) ? undefined : pick?.checked };
+            initialPick: inheritedPick(pick, path) };
         }, raw => {
           const row = normalizeSummary(raw);
           const ids = [row.externalSessionId, row.id];
@@ -905,7 +913,7 @@ export function apply(ctx) {
       if (params.get('status') === '1') {
         const status = entry.catalog.status();
         // A destination selection can precede the first project in this scan.
-        if (!status.done && !status.bulk) status.bulk = [...entry.targetPicks.values()].some(pick => pick.checked);
+        if (!status.done && !status.bulk) status.bulk = [...entry.targetPicks.values()].some(pick => pick.checked || [...pick.preserved.values()].includes(true));
         return params.get('revision') === status.revision ? {done: status.done, unchanged:true} : status;
       }
       return entry.catalog.read({
@@ -988,12 +996,9 @@ export function apply(ctx) {
           const result = await importSession(source, sessionId, workspace, signal, undefined, { path, missing:plan.missing });
           return { ...result, workspaceId: workspace.id, reusedWorkspace: true };
         }
-        const created = entry.created;
-        const result = await importSession(source, sessionId, undefined, signal, {
-          path: target, title: target === path ? project.title : basename(target),
+        return importSession(source, sessionId, undefined, signal, {
+          path: target, title: target === path ? project.title : basename(target), created:entry.created,
         }, { path });
-        if (!result.reusedWorkspace) created?.set(target, result.workspaceId);
-        return result;
       }
       const workspace = body.workspaceId === undefined ? undefined
         : ctx.get('workspaceRegistry')?.get(requiredString(body.workspaceId, 'workspace ID'));

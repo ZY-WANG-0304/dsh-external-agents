@@ -486,7 +486,7 @@ test('moving cards in a second profile preserves shared provider settings and th
   }
 });
 
-test('DSH web-app bridges PTC tools and imports provider history through the bundle', async () => {
+test('DSH web-app bridges PTC tools and imports provider history through the bundle', async (t) => {
   const tempRoot = mkdtempSync(join(tmpdir(), 'dsh-web-ptc-boot-'));
   const home = join(tempRoot, 'dsh-home');
   const workspaceDir = join(tempRoot, 'workspace');
@@ -1031,8 +1031,10 @@ test('DSH web-app bridges PTC tools and imports provider history through the bun
       mkdirSync(pkg);
       mkdirSync(child);
       const nested = await repository.create(pkg, 'Package');
+      const moved = join(batchTree, 'moved');
+      mkdirSync(moved);
       const gone = join(batchTree, 'gone');
-      treeProjects.splice(0, treeProjects.length, ...[batchTree,child,gone].map(path => ({ id:path, path, title:path.split('/').pop() })));
+      treeProjects.splice(0, treeProjects.length, ...[batchTree,child,gone,moved].map(path => ({ id:path, path, title:path.split('/').pop() })));
       const late = { source:treeSource, key:crypto.randomUUID() };
       let releaseProjects;
       waitForProjects = new Promise(resolve => { releaseProjects = resolve; });
@@ -1040,7 +1042,10 @@ test('DSH web-app bridges PTC tools and imports provider history through the bun
       const selectLate = change => importApi('scan/select', null, { key:late.key, ...change });
       await selectLate({ destination:batchMain, checked:true, overrides:[[batchTree,main]] });
       assert.equal((await importApi('scan', {...late, status:'1'})).data.bulk, true);
-      await selectLate({ destination:main, checked:true, overrides:[[batchTree,pkg],[child,main]] });
+      // Moving a selected directory preserves its check when its old parent is unchecked.
+      const overrides = [[batchTree,pkg],[child,main],[moved,pkg]];
+      await selectLate({ destination:batchMain, checked:false, overrides });
+      await selectLate({ destination:main, checked:true, overrides });
       // A re-enabled provider receives the history decision before listing the missing directory.
       await selectLate({ historyPath:gone, enabled:true });
       await selectLate({ group:gone, checked:true });
@@ -1054,7 +1059,8 @@ test('DSH web-app bridges PTC tools and imports provider history through the bun
       }
       await waitForScan(late);
       const picked = async () => (await importApi('scan/selected', null, {key:late.key})).data.rows.map(p => p.id);
-      assert.deepEqual(await picked(), [child, gone]);
+      assert.deepEqual(await picked(), [child, gone, moved]);
+      await selectLate({ group:moved, checked:false });
       await selectLate({ historyPath:gone, enabled:false });
       assert.deepEqual(await picked(), [child]);
       await selectLate({ group:batchTree, checked:true });
@@ -1066,14 +1072,23 @@ test('DSH web-app bridges PTC tools and imports provider history through the bun
       const importFrom = (scan, path, target) => importApi('import', null, {
         ...scan, projectId:path, sessionId:path, target,
       });
+      // The registry mutation survives a failure to attach the first session.
+      const prototype = Object.getPrototypeOf(nested);
+      const attachment = t.mock.method(prototype, 'attachSession', async () => {
+        throw new Error('fixture attachment failed');
+      });
       const first = await importFrom(late, batchTree, batchMain);
-      assert.equal(first.status, 200, JSON.stringify(first.data));
-      assert.equal(first.data.reusedWorkspace, false);
+      attachment.mock.restore();
+      assert.equal(first.status, 502, JSON.stringify(first.data));
+      assert.equal(first.data.error, 'fixture attachment failed');
       // The same new boundary must still invalidate another dialog's scan.
       assert.equal((await importFrom(other, child, pkg)).status, 409);
       const second = await importFrom(late, child, pkg);
       assert.equal(second.status, 200, JSON.stringify(second.data));
       assert.equal(second.data.workspaceId, nested.id);
+      const retry = await importFrom(late, batchTree, batchMain);
+      assert.equal(retry.status, 200, JSON.stringify(retry.data));
+      assert.equal(retry.data.reusedWorkspace, true);
       await importApi('scan/finishBatch', null, {key:late.key});
       assert.equal((await importFrom(late, child, pkg)).status, 409);
       await disposeTrees();
