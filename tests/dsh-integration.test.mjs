@@ -6,7 +6,6 @@
  * alongside the plugin suite:
  *   - `dsh-external-agent-providers`
  *   - `dsh-hybrid-agent-loop`
- *   - `dsh-turn-rollback`
  *   - `dsh-external-host-bridge`
  *
  * Verifies:
@@ -17,7 +16,7 @@
  *      with incremental handoff) -> `local-claude` (full handoff) works on the SAME DSH Session.
  *   5. Same-provider resume reuses durable `plugin:dsh-external-agents/cli-binding` without redundant handoff.
  *   6. Aborted external CLI turn closes pending tool calls cleanly (`ToolCallRecovery`) and survives V4 reload.
- *   7. Per-turn Git checkpointing records snapshots and safely rolls back workspace changes.
+ *   7. Forking at a native turn boundary starts a fresh external thread.
  */
 
 import assert from 'node:assert/strict';
@@ -47,7 +46,6 @@ import HybridAgentLoop, {
   CLI_BINDING_RECORD_TYPE,
   readCliBinding,
 } from '../packages/dsh-hybrid-agent-loop/src/index.mjs';
-import TurnRollbackService from '../../dsh-turn-rollback/src/index.mjs';
 
 class MockNativeLlmAdapter extends LlmAdapter {
   constructor() {
@@ -232,7 +230,6 @@ async function bootTestHarness(workspaceDir, sessionsDir, { loadBuiltinSubpathPl
     ctx.plugin(ExternalHostBridgeService, { enabled: true }),
     ctx.plugin(HybridAgentLoop, { agents: [] }),
     ctx.plugin(ExternalAgentUiPlugin),
-    ctx.plugin(TurnRollbackService, { enabled: true }),
   ];
   if (loadBuiltinSubpathPlugins) {
     fibers.push(
@@ -251,18 +248,14 @@ async function bootTestHarness(workspaceDir, sessionsDir, { loadBuiltinSubpathPl
   return { ctx, mockNative };
 }
 
-test('DSH full Cordis runtime: external CLI turn, approval, V4 JSONL reload, provider switch, and turn rollback', async () => {
+test('DSH full Cordis runtime: external CLI turn, approval, V4 JSONL reload, and provider switch', async () => {
   assert.equal(CLI_BINDING_RECORD_TYPE, 'plugin:dsh-external-agents/cli-binding');
   const root = mkdtempSync(join(tmpdir(), 'dsh-external-agents-it-'));
   const workspaceDir = join(root, 'repo');
   const sessionsDir = join(root, 'sessions');
   try {
-    execFileSync('git', ['init', '-b', 'main', workspaceDir]);
-    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: workspaceDir });
-    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: workspaceDir });
+    mkdirSync(workspaceDir);
     writeFileSync(join(workspaceDir, 'app.txt'), 'initial\n');
-    execFileSync('git', ['add', 'app.txt'], { cwd: workspaceDir });
-    execFileSync('git', ['commit', '-m', 'init'], { cwd: workspaceDir });
 
     const { ctx, mockNative } = await bootTestHarness(workspaceDir, sessionsDir);
 
@@ -412,14 +405,7 @@ test('DSH full Cordis runtime: external CLI turn, approval, V4 JSONL reload, pro
       assert.match(cliCalls[4].text, /<conversation-handoff>/);
       assert.match(cliCalls[4].text, /Done via codex/);
 
-      // Test restoring workspace back to end of Turn 1 (`modified-by-codex\n`) from Turn 6 (`modified-by-claude\n`)
-      const checkpoints = await ctx.turnRollback.listCheckpoints(sessionId);
-      assert.equal(checkpoints[0].turn, 1);
-      assert.equal(checkpoints[0].canRollback, true);
-      assert.equal(checkpoints[5].turn, 6);
-      assert.equal(checkpoints[5].canRollback, false);
-      await ctx.turnRollback.rollbackTurn(sessionId, 1);
-      assert.equal(readFileSync(join(workspaceDir, 'app.txt'), 'utf8'), 'modified-by-codex\n');
+      assert.equal(readFileSync(join(workspaceDir, 'app.txt'), 'utf8'), 'modified-by-claude\n');
 
       // Dispose live agent and RESUME from JSONL persistence — proves 100% V4 compliance
       await handle.dispose();
@@ -440,7 +426,7 @@ test('DSH full Cordis runtime: external CLI turn, approval, V4 JSONL reload, pro
   }
 });
 
-test('External CLI turn dispatches agent/pre-step waterfall: honors reject and syncs decoupled plugins before file edits', async () => {
+test('External CLI turn dispatches agent/pre-step waterfall: honors reject and awaits async hooks before file edits', async () => {
   const root = mkdtempSync(join(tmpdir(), 'dsh-external-agents-prestep-'));
   const workspaceDir = join(root, 'workspace');
   const sessionsDir = join(root, 'sessions');
@@ -450,6 +436,7 @@ test('External CLI turn dispatches agent/pre-step waterfall: honors reject and s
 
     const { ctx } = await bootTestHarness(workspaceDir, sessionsDir);
     try {
+      let beforeEdit;
       let rejectNext = true;
       const seenPreSteps = [];
       ctx.on('agent/pre-step', async (payload, next) => {
@@ -458,23 +445,15 @@ test('External CLI turn dispatches agent/pre-step waterfall: honors reject and s
           rejectNext = false;
           return { kind: 'reject' };
         }
+        await new Promise(resolve => setImmediate(resolve));
+        beforeEdit = readFileSync(join(workspaceDir, 'doc.txt'), 'utf8');
         return next();
       });
 
       let runnerCalls = 0;
-      let sawTurn1AfterCheckpointInRunner = false;
       registerMockBuiltinDrivers(ctx, async (run) => {
         runnerCalls += 1;
-        // Verify TurnRollbackService already flushed Turn 1's `after` checkpoint
-        // before Turn 2's CLI runner starts, purely via `agent/pre-step` without
-        // any direct coupling in external-driver.mjs.
-        const checkpoints = ctx.sessions.get(sessionId).snapshotEvents().some(
-          (ev) =>
-            ev.type === 'plugin:dsh-turn-rollback/checkpoint' &&
-            ev.data?.phase === 'after' &&
-            ev.data?.turn === 1,
-        );
-        sawTurn1AfterCheckpointInRunner = checkpoints;
+        assert.equal(beforeEdit, 'v0\n');
         writeFileSync(join(workspaceDir, 'doc.txt'), 'v1-external\n');
         run.bind('codex-prestep-1');
         run.output('assistant', 'Edited doc.txt to v1-external.');
@@ -495,23 +474,14 @@ test('External CLI turn dispatches agent/pre-step waterfall: honors reject and s
       const turn1End = agent.session.snapshotEvents().findLast((ev) => ev.type === 'turn/end' && ev.data?.turn === 1);
       assert.equal(turn1End?.data?.reason?.kind, 'blocked');
 
-      // Turn 2: allowed by agent/pre-step -> TurnRollbackService captured `v0\n` before CLI mutated doc.txt
+      // Turn 2 waits for the asynchronous pre-step hook before editing.
       agent.followup(userTextMessage('Allowed turn'));
       await agent.whenIdle();
       assert.equal(runnerCalls, 1);
-      assert.equal(sawTurn1AfterCheckpointInRunner, true);
       assert.equal(readFileSync(join(workspaceDir, 'doc.txt'), 'utf8'), 'v1-external\n');
       assert.equal(seenPreSteps.length, 2);
       assert.deepEqual(seenPreSteps[0], { turn: 1, step: 1, provider: 'local-codex' });
       assert.deepEqual(seenPreSteps[1], { turn: 2, step: 1, provider: 'local-codex' });
-
-      // Turn 1 (blocked, no file edit) recorded `before = v0\n` & `after = v0\n`; Turn 2 recorded `after = v1-external\n`.
-      // Restoring to after Turn 1 proves pre-step/checkpoint synchronization preserved `v0\n` cleanly.
-      const checkpoints = await ctx.turnRollback.listCheckpoints(sessionId);
-      assert.equal(checkpoints[0].canRollback, true);
-      assert.equal(checkpoints[1].canRollback, false);
-      await ctx.turnRollback.rollbackTurn(sessionId, 1);
-      assert.equal(readFileSync(join(workspaceDir, 'doc.txt'), 'utf8'), 'v0\n');
 
       await handle.dispose();
     } finally {
@@ -563,16 +533,10 @@ test('Forked/rewound session never reuses parent externalSessionId and starts a 
       assert.equal(cliCalls[0].session, undefined);
       assert.equal(cliCalls[1].session, 'codex-thread-1');
 
-      // Read Turn 1's restore boundary (`turn[1].after` seq, falling back to `turn/end` seq)
-      const checkpoints = await ctx.turnRollback.listCheckpoints(parentId);
-      assert.equal(checkpoints.length, 2);
-      assert.equal(checkpoints[0].canRewindConversation, true);
-      assert.equal(checkpoints[1].canRewindConversation, false);
-      const rewindAtSeq = checkpoints[0].rewindAtSeq;
-      assert.equal(typeof rewindAtSeq, 'number');
-
-      // Fork session to before Turn 2 (exactly as DSH SessionCommandController.fork does)
+      // Fork at the native end of Turn 1, excluding all of Turn 2.
       const parentEvents = parentHandle.agent.session.snapshotEvents();
+      const rewindAtSeq = parentEvents.find(ev => ev.type === 'turn/end' && ev.data?.turn === 1)?.seq;
+      assert.equal(typeof rewindAtSeq, 'number');
       const forkSeed = buildForkSeed(parentEvents, rewindAtSeq);
       const childId = SessionId('external-agents-fork-child');
       const childHandle = await ctx.agents.create({

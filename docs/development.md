@@ -22,7 +22,7 @@ node scripts/link-profile.mjs "$HOME/.dsh/profiles/external-agents-test" --enabl
 
 ### Run the tests
 
-The integration tests expect the [rollback plugin](https://github.com/ZY-WANG-0304/dsh-turn-rollback) in a sibling checkout named `dsh-turn-rollback`. The command below uses the DSH desktop runtime on macOS.
+The integration tests run from this repository alone using the DSH desktop runtime on macOS. They verify pre-step hooks and fork boundaries through native DSH events.
 
 ```bash
 # Pure Node unit tests
