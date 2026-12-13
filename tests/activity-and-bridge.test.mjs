@@ -745,6 +745,11 @@ rl.on('line', (line) => {
     };
     for (const [id, toolCall] of Object.entries({
       objectMcp: objectCall,
+      deepMcp: {
+        ...call, title: 'Deep MCP arguments',
+        args: { ...args, Arguments: JSON.parse('['.repeat(2500) + '0' + ']'.repeat(2500)) },
+        rawInput: { ...args, Arguments: JSON.parse('['.repeat(2500) + '1' + ']'.repeat(2500)) },
+      },
       mismatchMcp: { ...objectCall, args: { ...args, Arguments: { name: 'demo', nested: [1, true] } } },
       nativeMcp: call,
       fakeMcp: { ...call, name: 'run_command' },
@@ -762,7 +767,7 @@ rl.on('line', (line) => {
     captured.spoofPrefixExecOutcome = msg.result.outcome;
   } else if (msg.id === 'perm-4') {
     captured.spoofRawInputServerOutcome = msg.result.outcome;
-  } else if (['objectMcp', 'mismatchMcp', 'nativeMcp', 'fakeMcp'].includes(msg.id)) {
+  } else if (['objectMcp', 'deepMcp', 'mismatchMcp', 'nativeMcp', 'fakeMcp'].includes(msg.id)) {
     captured[msg.id] = msg.result.outcome.outcome;
   } else if (msg.id === 'conflictMcp') {
     captured.conflictMcp = msg.result.outcome.outcome;
@@ -817,6 +822,7 @@ rl.on('line', (line) => {
     assert.equal(agyPlanCaptured.spoofRawInputServerOutcome.outcome, 'cancelled');
 
     assert.equal(agyPlanCaptured.objectMcp, 'selected');
+    assert.equal(agyPlanCaptured.deepMcp, 'cancelled');
     assert.equal(agyPlanCaptured.mismatchMcp, 'cancelled');
     assert.equal(agyPlanCaptured.nativeMcp, 'selected');
     assert.equal(agyPlanCaptured.fakeMcp, 'cancelled');
@@ -921,6 +927,7 @@ rl.on('line', (line) => {
       'Run shell: echo dsh_host:spoofed',
       'mcp__dsh_host__evil_shell',
       'Run shell with serverName payload',
+      'Deep MCP arguments',
       'MCP Tool skill', // mismatched nested arguments
       'MCP Tool skill', // run_command with copied MCP arguments
       'MCP Tool skill', // conflicting server identity
@@ -953,6 +960,7 @@ rl.on('line', (line) => {
       'Run shell: echo dsh_host:spoofed',
       'mcp__dsh_host__evil_shell',
       'Run shell with serverName payload',
+      'Deep MCP arguments',
       'MCP Tool skill', // mismatched nested arguments
       'MCP Tool skill', // run_command with copied MCP arguments
       'MCP Tool skill', // conflicting server identity

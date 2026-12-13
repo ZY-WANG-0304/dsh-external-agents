@@ -89,6 +89,16 @@ function buildAcpPromptBlocks(promptText, attachments = [], supportsImage = true
 
 const ACP_NON_MCP_MUTATING_KINDS = new Set(['execute', 'edit', 'delete']);
 
+function sameMcpArguments(left, right) {
+  try {
+    return isDeepStrictEqual(left, right);
+  } catch (error) {
+    // A stack overflow cannot establish identity. Keep normal approval rules.
+    if (error instanceof RangeError) return false;
+    throw error;
+  }
+}
+
 function isDshHostAcpRequest(toolCall) {
   if (!toolCall || typeof toolCall !== 'object') return false;
   // agy 1.5.30 classifies MCP as execute. Only its structured MCP operation
@@ -100,7 +110,7 @@ function isDshHostAcpRequest(toolCall) {
       rawInput?.ServerName === HOST_MCP_SERVER_NAME &&
       typeof args.ToolName === 'string' && args.ToolName.length > 0 &&
       args.ToolName === rawInput.ToolName &&
-      isDeepStrictEqual(args.Arguments, rawInput.Arguments) &&
+      sameMcpArguments(args.Arguments, rawInput.Arguments) &&
       (toolCall.serverName === undefined || toolCall.serverName === HOST_MCP_SERVER_NAME);
   }
   const title = String(toolCall.title || '');
