@@ -32,6 +32,7 @@ window.__ModuleLoader__.load({
     const VALID_REPLY_BADGE_PLACEMENTS = new Set(['turn-tail', 'turn-tail-top', 'assistant-actions', 'hidden']);
     const DEFAULT_DISPLAY_SETTINGS = Object.freeze({
       replyBadgePlacement: 'turn-tail-top',
+      useEngineRunningIcon: true,
       showNativeReplyBadge: true,
     });
     const EMPTY_DRIVERS_SNAPSHOT = Object.freeze({
@@ -54,6 +55,7 @@ window.__ModuleLoader__.load({
           typeof raw?.replyBadgePlacement === 'string' && VALID_REPLY_BADGE_PLACEMENTS.has(raw.replyBadgePlacement)
             ? raw.replyBadgePlacement
             : DEFAULT_DISPLAY_SETTINGS.replyBadgePlacement,
+        useEngineRunningIcon: raw?.useEngineRunningIcon !== false,
         showNativeReplyBadge:
           typeof raw?.showNativeReplyBadge === 'boolean'
             ? raw.showNativeReplyBadge
@@ -110,6 +112,7 @@ window.__ModuleLoader__.load({
         'settings.saved': '已保存并即时生效',
         'settings.saveFailed': '保存失败：{reason}',
         'settings.modelsPreview': '已发现模型',
+        'settings.runningIcon': '运行时替换为引擎图标',
         'settings.replyBadge.title': '回复智能体标识',
         'settings.replyBadge.placement.label': '显示位置',
         'settings.replyBadge.placement.turnTail': '回复底部（操作栏上方）',
@@ -168,6 +171,7 @@ window.__ModuleLoader__.load({
         'settings.saved': 'Saved and applied live',
         'settings.saveFailed': 'Save failed: {reason}',
         'settings.modelsPreview': 'Discovered models',
+        'settings.runningIcon': 'Replace the running indicator with the engine icon',
         'settings.replyBadge.title': 'Reply Agent Badge',
         'settings.replyBadge.placement.label': 'Badge placement',
         'settings.replyBadge.placement.turnTail': 'Turn tail bottom (above actions)',
@@ -971,10 +975,11 @@ window.__ModuleLoader__.load({
       const currentDriver = currentProvider ? driverByProvider.get(currentProvider) || null : null;
       const currentEngine = currentProvider ? (currentDriver ? currentDriver.id : 'native') : null;
 
+      const useEngineRunningIcon = driversSnapshot.display?.useEngineRunningIcon !== false;
       React.useEffect(() => {
-        if (!available || !driversLoaded || !currentEngine || currentEngine === 'native') return;
+        if (!useEngineRunningIcon || !available || !driversLoaded || !currentEngine || currentEngine === 'native') return;
         return installRunningIconOverride(triggerRef.current);
-      }, [available, driversLoaded, currentEngine, currentDriver]);
+      }, [useEngineRunningIcon, available, driversLoaded, currentEngine, currentDriver]);
 
       React.useEffect(() => {
         if (!driversLoaded) return;
@@ -1883,6 +1888,29 @@ window.__ModuleLoader__.load({
           ),
         ),
         reorderError ? h('p', { role: 'alert' }, reorderError) : null,
+        h(
+          'div',
+          { className: 'dsh-ext-settings-prefs' },
+          h(
+            'div',
+            { className: 'dsh-ext-settings-prefs-bar' },
+            h('h3', { className: 'dsh-ext-settings-prefs-title' }, translate('settings.runningIcon')),
+            h(
+              'button',
+              {
+                type: 'button',
+                role: 'switch',
+                className: 'dsh-ext-settings-switch',
+                'data-dsh-running-icon-toggle': 'true',
+                'aria-checked': displaySettings.useEngineRunningIcon,
+                'aria-label': translate('settings.runningIcon'),
+                disabled: savingDisplay,
+                onClick: () => void saveDisplayPatch({ useEngineRunningIcon: !displaySettings.useEngineRunningIcon }),
+              },
+              h('span', { className: 'dsh-ext-settings-switch-thumb', 'aria-hidden': 'true' }),
+            ),
+          ),
+        ),
         h(
           'div',
           { className: 'dsh-ext-settings-prefs', 'data-dsh-external-agents-reply-badge-settings': 'true' },
