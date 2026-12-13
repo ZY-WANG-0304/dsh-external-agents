@@ -780,6 +780,17 @@ export function apply(ctx) {
       discard(key);
       return {};
     });
+    // One confirmation can span several providers. Ignore only workspaces
+    // created by this confirmation when rechecking the original Git boundaries.
+    register('/scan/batch', 'POST', async request => {
+      const { keys } = await requestBody(request);
+      if (!Array.isArray(keys) || !keys.length || keys.length > 64) throw new ImportError(400, 'Invalid batch');
+      const entries = keys.map(key => catalogs.get(key));
+      if (entries.some(e => !e || e.source.signal.aborted)) throw new ImportError(410, 'Scan expired');
+      const created = new Map();
+      for (const entry of entries) entry.created = created;
+      return {};
+    });
     for (const operation of ['select','selected','finishProject','finishBatch']) {
       register('/scan/' + operation, 'POST', async request => {
         const body = await requestBody(request);
@@ -793,13 +804,19 @@ export function apply(ctx) {
         }
         if (operation === 'select') {
           if (body.historyPath !== undefined) {
-            if (entry.plans.get(body.historyPath)?.missing) entry.catalog.allowHistory(body.historyPath, body.enabled === true);
+            const plan = entry.plans.get(body.historyPath);
+            if ((!plan || plan.missing) && typeof body.historyPath === 'string' && isAbsolute(body.historyPath)) entry.catalog.allowHistory(body.historyPath, body.enabled === true);
           } else if (body.destination !== undefined) {
             const target = requiredString(body.destination, 'destination');
             const choices = choicesFor(body.overrides);
-            entry.targetPicks.set(target, body.checked === true);
+            // An override can be known from another provider before this one
+            // discovers the directory. Save that choice just like a child click.
+            entry.targetPicks.set(target, { checked:body.checked === true, excluded:new Set(choices.keys()) });
+            for (const [path, destination] of choices) {
+              if (destination === target) entry.catalog.select({ group:path, checked:body.checked });
+            }
             for (const [path, plan] of entry.plans) {
-              if ((choices.get(path) ?? plan.target) === target) entry.catalog.select({ group:path, checked:body.checked });
+              if (!choices.has(path) && plan.target === target) entry.catalog.select({ group:path, checked:body.checked });
             }
           } else {
             if (body.group == null && body.session == null && body.project == null) entry.targetPicks.clear();
@@ -807,7 +824,10 @@ export function apply(ctx) {
           }
         }
         if (operation === 'finishProject') entry.catalog.finishProject(body.project);
-        if (operation === 'finishBatch') entry.catalog.finishBatch();
+        if (operation === 'finishBatch') {
+          delete entry.created;
+          entry.catalog.finishBatch();
+        }
         return {};
       });
     }
@@ -861,8 +881,9 @@ export function apply(ctx) {
           if (!path && typeof p.path === 'string' && isAbsolute(p.path)) plans.set(p.path, { missing:true, target:p.path, candidates:[] });
           if (path && !plans.has(path)) plans.set(path, await groupingFor(path, boundaries, source.signal));
           if (workspace && plans.get(path)?.target !== workspace.path) return null;
+          const pick = targetPicks.get(plans.get(path)?.target);
           return { ...p, path: path || p.path || p.id, invalid: !path, existing: registered.has(path),
-            initialPick: targetPicks.get(plans.get(path)?.target) };
+            initialPick: pick?.excluded.has(path) ? undefined : pick?.checked };
         }, raw => {
           const row = normalizeSummary(raw);
           const ids = [row.externalSessionId, row.id];
@@ -883,6 +904,8 @@ export function apply(ctx) {
       };
       if (params.get('status') === '1') {
         const status = entry.catalog.status();
+        // A destination selection can precede the first project in this scan.
+        if (!status.done && !status.bulk) status.bulk = [...entry.targetPicks.values()].some(pick => pick.checked);
         return params.get('revision') === status.revision ? {done: status.done, unchanged:true} : status;
       }
       return entry.catalog.read({
@@ -954,7 +977,8 @@ export function apply(ctx) {
         const workspace = await registry.resolveByPath(target);
         if (body.workspaceId && workspace?.id !== body.workspaceId) throw changed();
         if (target !== path && !plan.missing) {
-          const fresh = await groupingFor(path, registry.list().map(w => w.path), signal);
+          const boundaries = registry.list().filter(w => entry.created?.get(w.path) !== w.id);
+          const fresh = await groupingFor(path, boundaries.map(w => w.path), signal);
           if (fresh.root !== plan.root || fresh.main !== plan.main) throw changed();
           if (!body.manual && (target !== plan.target || fresh.target !== target)) throw changed();
           if (body.manual && !workspace && !fresh.candidates.includes(target)) throw changed();
@@ -964,9 +988,12 @@ export function apply(ctx) {
           const result = await importSession(source, sessionId, workspace, signal, undefined, { path, missing:plan.missing });
           return { ...result, workspaceId: workspace.id, reusedWorkspace: true };
         }
-        return importSession(source, sessionId, undefined, signal, {
+        const created = entry.created;
+        const result = await importSession(source, sessionId, undefined, signal, {
           path: target, title: target === path ? project.title : basename(target),
         }, { path });
+        if (!result.reusedWorkspace) created?.set(target, result.workspaceId);
+        return result;
       }
       const workspace = body.workspaceId === undefined ? undefined
         : ctx.get('workspaceRegistry')?.get(requiredString(body.workspaceId, 'workspace ID'));

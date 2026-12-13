@@ -33,6 +33,7 @@ export function createCatalog(source, describe, summarize, parentSignal) {
   let selectFuture = false;
   let done = false, error = '', current = '', writes = 0;
 
+  const historyPaths = new Set();
   const skippedProjects = new Set();
   async function emit(project, raw) {
     signal.throwIfAborted();
@@ -48,7 +49,8 @@ export function createCatalog(source, describe, summarize, parentSignal) {
         return;
       }
       const choice = db.prepare('SELECT inherit FROM group_choice WHERE path=?').get(p.path ?? '');
-      addProject.run(p.id, p.title, p.path ?? '', Number(p.invalid), Number(p.existing), Number(!p.invalid && (choice?.inherit ?? p.initialPick ?? selectFuture)));
+      const invalid = !!p.invalid && !historyPaths.has(p.path);
+      addProject.run(p.id, p.title, p.path ?? '', Number(invalid), Number(p.existing), Number(!invalid && (choice?.inherit ?? p.initialPick ?? selectFuture)));
       record = getProject.get(current);
     }
     if (raw) {
@@ -127,7 +129,11 @@ export function createCatalog(source, describe, summarize, parentSignal) {
         FROM session WHERE project=? ${hideImported ? 'AND imported=0' : ''} ${boundary} ORDER BY sort_time ${order},id ${order}`).iterate(...args);
     },
     allowHistory(path, enabled) {
-      if (!enabled) this.select({ group: path, checked: false });
+      if (enabled) historyPaths.add(path);
+      else {
+        historyPaths.delete(path);
+        this.select({ group: path, checked: false });
+      }
       db.prepare('UPDATE project SET invalid=? WHERE path=?').run(Number(!enabled), path);
       writes++;
     },
@@ -215,11 +221,14 @@ function* projectGroups(entries, showInvalid, cursor, backwards) {
   for (const p of mergeOrdered(streams, (a,b) => sign * compareText(a.path,b.path) || compareText(a.source,b.source))) {
     if (group?.path !== p.path) {
       if (group) yield group;
-      group = { path:p.path, title:p.title, invalid:!!p.invalid, members:[], available:0,
+      group = { path:p.path, title:p.title, invalid:true, members:[], available:0, pending:0,
         count:0, chosen:0, selected:false, full:true };
     }
-    group.members.push({ source:p.source, project:p.id, error:p.error });
+    group.members.push({ source:p.source, project:p.id, error:p.error, invalid:!!p.invalid });
     group.count += p.count;
+    group.pending += p.available;
+    if (p.invalid) continue;
+    group.invalid = false;
     group.available += p.available;
     group.chosen += p.chosen;
     group.selected ||= p.chosen > 0;
@@ -308,9 +317,9 @@ export function projectTree(entries, choices, showInvalid) {
       const { path, count, children } = ordered[i];
       const title = children[0].path === path ? children[0].title : path.split(/[\\/]/).pop() || path;
       const members = children.flatMap(child => child.members.map(member => ({
-        ...member, path:child.path, invalid:child.invalid,
+        ...member, path:child.path,
       })));
-      const visible = hideImported ? children.reduce((n, child) => n + child.available, 0) : count;
+      const visible = hideImported ? children.reduce((n, child) => n + child.pending, 0) : count;
       if (hideImported && !visible && !members.some(m => m.error)) continue;
       yield { path, title, count:visible, members };
     }

@@ -2546,3 +2546,27 @@ test('worktree grouping respects independent and nested workspace boundaries', a
     rmSync(root, { recursive:true, force:true });
   }
 });
+
+test('history-only availability belongs to each provider even when directory paths match', async () => {
+  const { createCatalog, cursorWindow, projectTree } = await import('../packages/dsh-external-session-import/catalog.mjs');
+  const signal = new AbortController().signal;
+  const entries = ['a','b'].map(id => {
+    const source = { id, signal, importer:{ async scan({emit}) {
+      await emit({ id, path:'/gone', title:'gone', invalid:true }, {id, title:id, updatedAt:1});
+    } } };
+    return { source, catalog:createCatalog(source, p=>p, s=>s, signal) };
+  });
+  try {
+    await Promise.all(entries.map(e => e.catalog.start(async () => {})));
+    for (const enabled of entries) {
+      for (const e of entries) e.catalog.allowHistory('/gone', e === enabled);
+      const tree = projectTree(entries, new Map([['/gone','/main']]), true);
+      const {rows} = cursorWindow(entries, {pane:'sessions', tree});
+      assert.equal(tree.summary.available, 1);
+      assert.deepEqual(rows.slice(1).filter(r => !r.invalid).map(r => r.source), [enabled.source.id]);
+      assert.equal(tree.window(new Set())().rows[1].invalid, false);
+    }
+  } finally {
+    for (const e of entries) e.catalog.close();
+  }
+});

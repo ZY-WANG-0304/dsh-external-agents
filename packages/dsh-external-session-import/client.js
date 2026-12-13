@@ -275,6 +275,7 @@ window.__ModuleLoader__.load({
       const [sources, setSources] = useState([]);
       const [focusedPath, setFocusedPath] = useState('');
       const [workspaces, setWorkspaces] = useState([]);
+      const historyPaths = useRef(new Set());
       const [overrides, setOverrides] = useState(new Map());
       const [summary, setSummary] = useState({});
       const commands = useRef(Promise.resolve());
@@ -361,6 +362,7 @@ window.__ModuleLoader__.load({
         scans.current.set(id, { key });
         updateSource(id, item => ({ ...item, enabled: true, scanning: true, projectsError: '', revision: null }));
         scans.current.get(id).ready = refresh(id);
+        for (const historyPath of historyPaths.current) choose(id, { historyPath, enabled:true });
       }
 
       useEffect(() => {
@@ -473,7 +475,10 @@ window.__ModuleLoader__.load({
       function confirm() {
         void run('import', async signal => {
           await commands.current;
-          for (const item of sources.filter(item => item.chosenProjects)) {
+          const selectedSources = sources.filter(item => item.enabled && item.chosenProjects);
+          const keys = selectedSources.map(item => scans.current.get(item.id).key);
+          await request('scan/batch', { body:{keys}, signal });
+          for (const item of selectedSources) {
             const key = scans.current.get(item.id)?.key;
             const call = (op, body) => request('scan/' + op, { body: { key, ...body }, signal });
             async function* selected(project) {
@@ -565,7 +570,12 @@ window.__ModuleLoader__.load({
           next.delete(path);
           return next;
         });
-        if (group.plan.missing) chooseAcross({ historyPath:group.path, enabled:path !== group.path });
+        if (group.plan.missing) {
+          const enabled = path !== group.path;
+          if (enabled) historyPaths.current.add(group.path);
+          else historyPaths.current.delete(group.path);
+          chooseAcross({ historyPath:group.path, enabled });
+        }
         projectList.jump({path});
         jump(group.path, path);
       }
@@ -607,7 +617,7 @@ window.__ModuleLoader__.load({
             h('span',{className:'dsh-import-project-path'},h('bdi',{dir:'ltr'},group.path)),
             group.plan?.missing && h('small',{className:'dsh-import-error'},group.invalid ?
               t('Unavailable', '目录不可用') : t('History only','仅导入历史'))),
-          !workspace && group.plan && h(Destination, {group, workspaces, t, disabled:saving || !group.available,
+          !workspace && group.plan && h(Destination, {group, workspaces, t, disabled:saving || !group.pending,
             value:overrides.get(group.path), change:path => regroup(group,path) }));
       }
 

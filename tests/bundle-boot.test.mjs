@@ -908,9 +908,10 @@ test('DSH web-app bridges PTC tools and imports provider history through the bun
       const thread = path => ({ id: path, cwd: path, externalSessionId: 'native-' + path,
         updatedAt: path === tree ? 2000 : 1000,
         title: path === tree ? 'Fix login redirect' : 'Review project structure' });
+      let waitForProjects;
       const disposeTrees = ctx.externalAgents.registerSessionImporter({
         contractVersion: 1, providerId: 'local-mock-web-ptc-claude', sourceId: 'trees', displayName: 'Atlas Agent',
-        async listProjects() { return treeProjects; },
+        async listProjects() { await waitForProjects; return treeProjects; },
         async listSessions({ projectId }) { return { sessions: [thread(projectId)] }; },
         async readSession({ sessionId }) {
           return { ...thread(sessionId), messages: [{ role:'user', text:'Review' }, { role:'assistant', text:'Done' }] };
@@ -1020,6 +1021,61 @@ test('DSH web-app bridges PTC tools and imports provider history through the bun
       const historical = ctx.agents.get(history.data.sessionId);
       assert.equal(ctx.workingDirectory.get(historical.session), missing);
       await assert.rejects(ctx.workingDirectory.ensure(historical), /Imported working directory unavailable/);
+      // Hold discovery until the other provider's directory choices have arrived.
+      const batchMain = join(realpathSync(tempRoot), 'batch-main');
+      const batchTree = join(realpathSync(tempRoot), 'batch-tree');
+      git('init', '-q', batchMain);
+      git('-C', batchMain, '-c', 'user.name=Test', '-c', 'user.email=test@example.org', 'commit', '--allow-empty', '-m', 'initial');
+      git('-C', batchMain, 'worktree', 'add', '-q', '--detach', batchTree);
+      const pkg = join(batchMain, 'pkg'), child = join(batchTree, 'pkg');
+      mkdirSync(pkg);
+      mkdirSync(child);
+      const nested = await repository.create(pkg, 'Package');
+      const gone = join(batchTree, 'gone');
+      treeProjects.splice(0, treeProjects.length, ...[batchTree,child,gone].map(path => ({ id:path, path, title:path.split('/').pop() })));
+      const late = { source:treeSource, key:crypto.randomUUID() };
+      let releaseProjects;
+      waitForProjects = new Promise(resolve => { releaseProjects = resolve; });
+      await importApi('scan', late);
+      const selectLate = change => importApi('scan/select', null, { key:late.key, ...change });
+      await selectLate({ destination:batchMain, checked:true, overrides:[[batchTree,main]] });
+      assert.equal((await importApi('scan', {...late, status:'1'})).data.bulk, true);
+      await selectLate({ destination:main, checked:true, overrides:[[batchTree,pkg],[child,main]] });
+      // A re-enabled provider receives the history decision before listing the missing directory.
+      await selectLate({ historyPath:gone, enabled:true });
+      await selectLate({ group:gone, checked:true });
+      releaseProjects();
+      async function waitForScan(query) {
+        for (let i = 0; i < 200; i++) {
+          if ((await importApi('scan', query)).data.done) return;
+          await new Promise(resolve => setTimeout(resolve, 10));
+        }
+        assert.fail('scan did not complete');
+      }
+      await waitForScan(late);
+      const picked = async () => (await importApi('scan/selected', null, {key:late.key})).data.rows.map(p => p.id);
+      assert.deepEqual(await picked(), [child, gone]);
+      await selectLate({ historyPath:gone, enabled:false });
+      assert.deepEqual(await picked(), [child]);
+      await selectLate({ group:batchTree, checked:true });
+      const other = { source:treeSource, key:crypto.randomUUID() };
+      await waitForScan(other);
+      await importApi('scan/select', null, {key:other.key, group:child, checked:true});
+      const batch = await importApi('scan/batch', null, {keys:[late.key]});
+      assert.equal(batch.status, 200);
+      const importFrom = (scan, path, target) => importApi('import', null, {
+        ...scan, projectId:path, sessionId:path, target,
+      });
+      const first = await importFrom(late, batchTree, batchMain);
+      assert.equal(first.status, 200, JSON.stringify(first.data));
+      assert.equal(first.data.reusedWorkspace, false);
+      // The same new boundary must still invalidate another dialog's scan.
+      assert.equal((await importFrom(other, child, pkg)).status, 409);
+      const second = await importFrom(late, child, pkg);
+      assert.equal(second.status, 200, JSON.stringify(second.data));
+      assert.equal(second.data.workspaceId, nested.id);
+      await importApi('scan/finishBatch', null, {key:late.key});
+      assert.equal((await importFrom(late, child, pkg)).status, 409);
       await disposeTrees();
 
       disposeMockDriver();
