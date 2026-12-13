@@ -83,7 +83,7 @@ export function resolveCliExecutionPolicy(ctx, session) {
     approval?.overrideOf?.(session) ??
     approval?.config?.policy ??
     'ask';
-  const cwd = resolved?.workspaceRoot ?? session.header?.cwd ?? process.cwd();
+  const cwd = ctx.get?.('workingDirectory')?.get?.(session) ?? resolved?.workspaceRoot ?? session.header?.cwd ?? process.cwd();
 
   let currentPreset;
   try {

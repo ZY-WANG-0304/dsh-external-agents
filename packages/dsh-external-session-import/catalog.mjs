@@ -12,7 +12,7 @@ export function createCatalog(source, describe, summarize, parentSignal) {
   const db = new DatabaseSync(''); // SQLite-managed temporary file
   db.exec(`PRAGMA cache_size=-1024; PRAGMA max_page_count=32768;
     CREATE TABLE project (id TEXT PRIMARY KEY, title TEXT, path TEXT, invalid INTEGER, existing INTEGER, error TEXT, inherit INTEGER DEFAULT 0);
-    CREATE TABLE session (project TEXT, id TEXT, title TEXT, updatedAt, sort_time INTEGER, pick INTEGER DEFAULT 0, imported INTEGER DEFAULT 0, UNIQUE(project,id));
+    CREATE TABLE session (project TEXT, id TEXT, title TEXT, updatedAt, sort_time INTEGER, pick INTEGER DEFAULT 0, imported INTEGER DEFAULT 0, importedId TEXT, UNIQUE(project,id));
     CREATE TABLE project_count(project TEXT PRIMARY KEY, n INTEGER DEFAULT 0, chosen INTEGER DEFAULT 0, imported INTEGER DEFAULT 0);
     CREATE TRIGGER project_count_init AFTER INSERT ON project BEGIN
       INSERT INTO project_count(project) VALUES(new.id); END;
@@ -26,7 +26,7 @@ export function createCatalog(source, describe, summarize, parentSignal) {
     CREATE INDEX visible_project_path ON project(path,id) WHERE invalid=0;`);
   const getProject = db.prepare('SELECT * FROM project WHERE id=?');
   const addProject = db.prepare('INSERT INTO project VALUES(?,?,?,?,?,NULL,?)');
-  const addSession = db.prepare('INSERT OR IGNORE INTO session VALUES(?,?,?,?,?,?,0)');
+  const addSession = db.prepare('INSERT OR IGNORE INTO session VALUES(?,?,?,?,?,?,?,?)');
   const listSessions = db.prepare('SELECT id,title,updatedAt,pick,imported FROM session WHERE project=? ORDER BY rowid LIMIT ? OFFSET ?');
   let totalsRevision = -1;
   let totals;
@@ -48,14 +48,15 @@ export function createCatalog(source, describe, summarize, parentSignal) {
         return;
       }
       const choice = db.prepare('SELECT inherit FROM group_choice WHERE path=?').get(p.path ?? '');
-      addProject.run(p.id, p.title, p.path ?? '', Number(p.invalid), Number(p.existing), Number(!p.invalid && (choice?.inherit ?? selectFuture)));
+      addProject.run(p.id, p.title, p.path ?? '', Number(p.invalid), Number(p.existing), Number(!p.invalid && (choice?.inherit ?? p.initialPick ?? selectFuture)));
       record = getProject.get(current);
     }
     if (raw) {
       const session = summarize(raw);
       if (session) {
         const time = typeof session.updatedAt === 'number' ? session.updatedAt : Date.parse(session.updatedAt);
-        addSession.run(current, session.id, session.title.slice(0, 512), session.updatedAt, Number.isFinite(time) ? -time : 0, record.inherit);
+        addSession.run(current, session.id, session.title.slice(0, 512), session.updatedAt, Number.isFinite(time) ? -time : 0,
+          session.importedId ? 0 : record.inherit, Number(!!session.importedId), session.importedId ?? null);
       }
     }
     if (++writes % 40 === 0) await yieldTurn();
@@ -67,7 +68,7 @@ export function createCatalog(source, describe, summarize, parentSignal) {
     for (const project of await importer.listProjects({ signal })) {
       await emit(project);
       const record = getProject.get(project.id);
-      if (!record || record.invalid) continue;
+      if (!record) continue;
       try {
         let cursor;
         do {
@@ -110,7 +111,7 @@ export function createCatalog(source, describe, summarize, parentSignal) {
         ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
         ORDER BY p.path ${order},p.id ASC`).iterate(source, ...(cursor ? [cursor.path] : []));
     },
-    sessionsForView(source, project, cursor, backwards) {
+    sessionsForView(source, project, cursor, backwards, hideImported) {
       const args = [source, project];
       let boundary = '';
       if (cursor) {
@@ -122,8 +123,13 @@ export function createCatalog(source, describe, summarize, parentSignal) {
         args.push(-cursor.time, cursor.id);
       }
       const order = backwards ? 'DESC' : 'ASC';
-      return db.prepare(`SELECT id,title,updatedAt,pick,imported,-sort_time AS time,? AS source,project
-        FROM session WHERE project=? ${boundary} ORDER BY sort_time ${order},id ${order}`).iterate(...args);
+      return db.prepare(`SELECT id,title,updatedAt,pick,imported,importedId,-sort_time AS time,? AS source,project
+        FROM session WHERE project=? ${hideImported ? 'AND imported=0' : ''} ${boundary} ORDER BY sort_time ${order},id ${order}`).iterate(...args);
+    },
+    allowHistory(path, enabled) {
+      if (!enabled) this.select({ group: path, checked: false });
+      db.prepare('UPDATE project SET invalid=? WHERE path=?').run(Number(!enabled), path);
+      writes++;
     },
     select({ project, group, session, checked, imported }) {
       const pick = Number(checked === true);
@@ -222,16 +228,98 @@ function* projectGroups(entries, showInvalid, cursor, backwards) {
   if (group) yield group;
 }
 
-// Aggregate only when the catalog revision changes, independently of scroll requests.
-export function selectionSummary(entries) {
-  let eligible = 0, chosen = 0, full = 0, available = 0;
-  for (const g of projectGroups(entries, false, null, false)) {
-    eligible += Number(g.available > 0);
-    chosen += Number(g.selected);
-    full += Number(g.selected && g.full);
-    available += g.available;
+// Build the directory index once per scan/selection revision. A destination can
+// own sources on different cursor pages and need not have sessions of its own.
+export function projectTree(entries, choices, showInvalid) {
+  const plans = new Map(entries.map(entry => [entry.source.id, entry.plans]));
+  const roots = new Map();
+  for (const group of projectGroups(entries, showInvalid, null, false)) {
+    const plan = plans.get(group.members[0].source)?.get(group.path);
+    const path = choices.get(group.path) ?? plan?.target ?? group.path;
+    let root = roots.get(path);
+    if (!root) {
+      root = { path, children: [], available:0, chosen:0, count:0 };
+      roots.set(path, root);
+    }
+    root.children.push({ ...group, plan });
+    if (!group.invalid) {
+      root.available += group.available;
+      root.chosen += group.chosen;
+    }
+    root.count += group.count;
   }
-  return {eligible, chosen, full, available};
+  const summary = { eligible:0, chosen:0, full:0, available:0 };
+  const ordered = [...roots.values()].sort((a,b) => compareText(a.path,b.path));
+  for (const root of ordered) {
+    root.selected = root.chosen > 0;
+    root.full = root.selected && root.chosen === root.available;
+    summary.eligible += Number(root.available > 0);
+    summary.chosen += Number(root.selected);
+    summary.full += Number(root.full);
+    summary.available += root.available;
+    const own = root.children.findIndex(child => child.path === root.path);
+    if (own > 0) root.children.unshift(...root.children.splice(own, 1));
+  }
+
+  function window(collapsed) {
+    const rows = [];
+    const positions = new Map();
+    for (const root of ordered) {
+      const { children, ...parent } = root;
+      const first = children[0];
+      const branch = children.length > 1 || first.path !== root.path;
+      positions.set(root.path, rows.length);
+      const cursor = { path:root.path };
+      if (!branch) {
+        rows.push({ ...first, cursor });
+        continue;
+      }
+      rows.push({ ...parent, cursor, directories:children.length });
+      if (!collapsed.has(root.path)) {
+        for (const child of children) {
+          rows.push({ ...child, parent:root.path, cursor:{path:root.path, directory:child.path} });
+        }
+      }
+    }
+    return cursor => {
+      let start = positions.get(cursor?.path) ?? 0;
+      if (cursor?.directory && !collapsed.has(cursor.path)) {
+        const index = roots.get(cursor.path)?.children.findIndex(child => child.path === cursor.directory);
+        if (index >= 0) start += index + 1;
+      }
+      const from = Math.max(0, start - PROJECT_PAGE / 2);
+      const end = start + PROJECT_PAGE;
+      return { rows:rows.slice(from,end), before:from > 0, after:end < rows.length };
+    };
+  }
+  // Seek in the same destination order as the project pane. Collapsing a
+  // branch only changes its directory rows, never the session feed.
+  function* sessionGroups(cursor, backwards, hideImported) {
+    let low = 0, high = ordered.length;
+    if (cursor) {
+      while (low < high) {
+        const mid = Math.floor((low + high) / 2);
+        if (compareText(ordered[mid].path, cursor.path) < 0) low = mid + 1;
+        else high = mid;
+      }
+      if (backwards && ordered[low]?.path !== cursor.path) low--;
+    }
+    for (let i = low; i >= 0 && i < ordered.length; i += backwards ? -1 : 1) {
+      const { path, count, children } = ordered[i];
+      const title = children[0].path === path ? children[0].title : path.split(/[\\/]/).pop() || path;
+      const members = children.flatMap(child => child.members.map(member => ({
+        ...member, path:child.path, invalid:child.invalid,
+      })));
+      const visible = hideImported ? children.reduce((n, child) => n + child.available, 0) : count;
+      if (hideImported && !visible && !members.some(m => m.error)) continue;
+      yield { path, title, count:visible, members };
+    }
+  }
+  return { summary, window, sessionGroups };
+}
+
+export function selectionSummary(entries) {
+  return projectTree(entries, new Map(), false).summary;
 }
 
 function compareSession(a,b) {
@@ -239,9 +327,10 @@ function compareSession(a,b) {
     compareText(a.source,b.source) || compareText(a.project,b.project);
 }
 
-function* seekRows(entries, pane, showInvalid, cursor, backwards) {
+function* seekRows(entries, pane, showInvalid, cursor, backwards, tree, hideImported) {
   const catalogs = new Map(entries.map(e => [e.source.id,e.catalog]));
-  for (const group of projectGroups(entries, showInvalid, cursor, backwards)) {
+  const groups = tree ? tree.sessionGroups(cursor, backwards, hideImported) : projectGroups(entries, showInvalid, cursor, backwards);
+  for (const group of groups) {
     const atCursor = group.path === cursor?.path;
     const header = {path:group.path};
     if (pane === 'projects') {
@@ -251,11 +340,14 @@ function* seekRows(entries, pane, showInvalid, cursor, backwards) {
     const atSession = atCursor && cursor.id !== undefined;
     if (backwards && atCursor && !atSession) continue;
     if (!backwards && !atSession) yield {header:true, group, cursor:header};
-    const streams = group.members.map(m => catalogs.get(m.source).sessionsForView(
-      m.source, m.project, atSession ? cursor : null, backwards));
+    const streams = group.members.map(function* (member) {
+      const rows = catalogs.get(member.source).sessionsForView(
+        member.source, member.project, atSession ? cursor : null, backwards, hideImported);
+      for (const row of rows) yield { ...row, path:member.path, invalid:member.invalid };
+    });
     for (const row of mergeOrdered(streams, (a,b) => backwards ? compareSession(b,a) : compareSession(a,b))) {
       const {source,project,id,time} = row;
-      yield {...row, path:group.path, invalid:group.invalid, cursor:{path:group.path,source,project,id,time}};
+      yield {...row, cursor:{path:group.path,source,project,id,time}};
     }
     if (backwards) yield {header:true, group, cursor:header};
   }
@@ -270,9 +362,10 @@ function takeWindow(rows, limit) {
   return {items, more:false};
 }
 
-export function cursorWindow(entries, { pane, showInvalid, cursor }) {
+export function cursorWindow(entries, { pane, showInvalid, cursor, tree, hideImported }) {
+  if (pane === 'sessions') tree ??= projectTree(entries, new Map(), showInvalid);
   const size = pane === 'projects' ? PROJECT_PAGE : SESSION_PAGE;
-  const before = takeWindow(cursor ? seekRows(entries,pane,showInvalid,cursor,true) : [], size / 2);
-  const after = takeWindow(seekRows(entries,pane,showInvalid,cursor,false), size);
+  const before = takeWindow(cursor ? seekRows(entries,pane,showInvalid,cursor,true,tree,hideImported) : [], size / 2);
+  const after = takeWindow(seekRows(entries,pane,showInvalid,cursor,false,tree,hideImported), size);
   return {rows:before.items.reverse().concat(after.items), before:before.more, after:after.more};
 }

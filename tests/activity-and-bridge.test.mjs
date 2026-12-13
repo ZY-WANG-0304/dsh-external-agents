@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawn } from 'node:child_process';
+import { realpathSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -2512,4 +2512,37 @@ test('unregistered historical Agent providers never silently become Harness', ()
   assert.equal(removed.engineKey, 'unknown');
   assert.equal(removed.agent, undefined);
   assert.equal(removed.model, 'acme-model');
+});
+
+
+test('worktree grouping respects independent and nested workspace boundaries', async () => {
+  const { groupingFor } = await import('../packages/dsh-external-session-import/grouping.mjs');
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'import-group-')));
+  const main = join(root, 'repo');
+  const tree = join(root, 'fix');
+  const clone = join(root, 'copy');
+  const git = (...args) => execFileSync('git', args, { cwd:root, stdio:'pipe' });
+  try {
+    git('init', '-q', main);
+    git('-C', main, '-c', 'user.name=Test', '-c', 'user.email=test@example.org', 'commit', '--allow-empty', '-m', 'initial');
+    git('-C', main, 'worktree', 'add', '-q', '--detach', tree);
+    git('clone', '-q', main, clone);
+    git('-C', main, 'remote', 'add', 'origin', main);
+    const frontend = join(main, 'frontend');
+    const child = join(tree, 'frontend');
+    mkdirSync(frontend);
+    mkdirSync(child);
+    assert.equal((await groupingFor(tree, [])).target, main);
+    assert.equal((await groupingFor(tree, [main, tree])).target, tree);
+    assert.equal((await groupingFor(child, [frontend])).target, frontend);
+    const ambiguous = await groupingFor(child, [main, frontend]);
+    assert.equal(ambiguous.target, child);
+    assert.deepEqual(ambiguous.candidates, [main, frontend]);
+    assert.equal((await groupingFor(clone, [main])).target, clone);
+    assert.equal((await groupingFor(frontend, [main])).target, frontend);
+    git('-C', main, 'worktree', 'remove', tree);
+    assert.equal((await groupingFor(tree, [main])).target, tree);
+  } finally {
+    rmSync(root, { recursive:true, force:true });
+  }
 });
