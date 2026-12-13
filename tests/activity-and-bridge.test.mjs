@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import test from 'node:test';
+import { appendImportHistory } from '../packages/dsh-hybrid-agent-loop/src/import-history.mjs';
 import { fileURLToPath } from 'node:url';
 import {
   acpActivity,
@@ -2135,6 +2136,12 @@ test('merged import list groups canonical directories, seeks across sources and 
     entries[0].catalog.select({ project:'codex/a/demo', session:'55', checked:false });
     const query = cursor => cursorWindow(entries, {pane:'sessions',cursor});
     assert.deepEqual(selectionSummary(entries), {eligible:2,chosen:1,full:0,available:240});
+    // Seek a failure outside the first window, with identical titles, IDs and times across providers.
+    const project = 'claude/a/demo';
+    const { id, time } = entries[1].catalog.selected(40, project).find(row => row.id === '55');
+    const cursor = { path:'/a/demo', source:'claude', project, id, time };
+    assert.equal(time, 1987);
+    assert.deepEqual(query(cursor).rows[20].cursor, cursor);
     const joined = query({path:'/b/demo'});
     const boundary = joined.rows.findIndex(r => r.header);
     assert.equal(boundary,20);
@@ -2569,4 +2576,22 @@ test('history-only availability belongs to each provider even when directory pat
   } finally {
     for (const e of entries) e.catalog.close();
   }
+});
+
+test('import batches preserve the final records together and stop on cancellation', async () => {
+  const events = Array.from({ length: 258 }, (_, seq) => ({ seq }));
+  const batches = [];
+  const controller = new AbortController();
+  await appendImportHistory({ async append(batch) { batches.push(batch); } }, events, 255, controller.signal);
+  assert.deepEqual(batches.map(batch => batch.length), [255, 3]);
+  assert.deepEqual(batches.flat(), events);
+
+  let writes = 0;
+  await assert.rejects(appendImportHistory({
+    async append() {
+      writes++;
+      controller.abort();
+    },
+  }, events, 255, controller.signal), { name: 'AbortError' });
+  assert.equal(writes, 1);
 });

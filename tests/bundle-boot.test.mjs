@@ -656,6 +656,7 @@ test('DSH web-app bridges PTC tools and imports provider history through the bun
       const summary = { id: 'source-thread', cwd: workspaceDir, title: 'Imported planning session' };
       const emptySession = { ...summary, id: 'empty-session', title: 'Empty session' };
       const answer = 'The release format is CSV.';
+      const largeOutputs = Array.from({ length: 9 }, (_, i) => i + '史'.repeat(350000) + '-end');
       const reads = [];
       const disposeImporter = ctx.externalAgents.registerSessionImporter({
         contractVersion: 1,
@@ -670,6 +671,16 @@ test('DSH web-app bridges PTC tools and imports provider history through the bun
         },
         async readSession({ sessionId }) {
           reads.push(sessionId);
+          if (sessionId === 'large-history') return {
+            ...summary, id: sessionId,
+            messages: [
+              { role: 'user', text: 'start' },
+              { role: 'assistant', blocks: [
+                ...largeOutputs.map((output, i) => ({ type: 'tool_call', name: 'Read', arguments: { i }, output })),
+                { type: 'text', text: 'finished' },
+              ] },
+            ],
+          };
           if (sessionId === emptySession.id) return { ...emptySession, messages: [] };
           return {
             ...summary,
@@ -763,6 +774,42 @@ test('DSH web-app bridges PTC tools and imports provider history through the bun
       } finally {
         await stored.close();
       }
+      const largeBody = { source, sessionId: 'large-history' };
+      // Interrupt after the first durable batch. No partial session should be
+      // attached or accepted as an existing import on the next attempt.
+      const handleProto = Object.getPrototypeOf(stored);
+      const originalAppend = handleProto.append;
+      let writes = 0;
+      let partialId;
+      try {
+        handleProto.append = async function (events, ...args) {
+          if (this.header.id.startsWith('session-import-')) {
+            partialId = this.header.id;
+            if (++writes === 2) throw new Error('interrupted import');
+          }
+          return originalAppend.call(this, events, ...args);
+        };
+        const interrupted = await importApi('import', null, { ...largeBody, workspaceId: named.id });
+        assert.equal(interrupted.status, 502);
+        assert.equal(writes, 2);
+        assert.ok(!named.sessionIds.includes(partialId));
+      } finally {
+        handleProto.append = originalAppend;
+      }
+      const large = await importApi('import', null, largeBody);
+      assert.equal(large.data.existing, false, large.data.error);
+      assert.notEqual(large.data.sessionId, partialId);
+      assert.equal(large.status, 200, large.data.error);
+      const largeHandle = await ctx.sessionPersistence.open(large.data.sessionId, 'read');
+      try {
+        const { events } = await largeHandle.read(0);
+        assert.deepEqual(events.map(e => e.seq), events.map((_, i) => i));
+        assert.deepEqual(events.filter(e => e.type === 'tool/result').map(e => e.data.message.content[0].text), largeOutputs);
+        assert.equal(events.findLast(e => e.type === 'assistant/message').data.message.content[0].text, 'finished');
+      } finally {
+        await largeHandle.close();
+      }
+      assert.deepEqual((await importApi('import', null, largeBody)).data, { ...large.data, existing: true });
       await disposeImporter();
       const remainingNames = (await importApi('sources')).data.sources.map((entry) => entry.displayName);
       assert.equal(remainingNames.includes('Fixture source'), false);

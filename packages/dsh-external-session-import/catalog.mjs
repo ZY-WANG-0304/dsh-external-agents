@@ -156,7 +156,7 @@ export function createCatalog(source, describe, summarize, parentSignal) {
       writes++;
     },
     selected(after, project) {
-      if (project != null) return db.prepare('SELECT rowid AS cursor,id FROM session WHERE project=? AND pick=1 AND rowid>? ORDER BY rowid LIMIT 40').all(project, after);
+      if (project != null) return db.prepare('SELECT rowid AS cursor,id,-sort_time AS time FROM session WHERE project=? AND pick=1 AND rowid>? ORDER BY rowid LIMIT 40').all(project, after);
       return db.prepare('SELECT rowid AS cursor,id,title,path FROM project WHERE invalid=0 AND rowid>? AND EXISTS(SELECT 1 FROM session WHERE project=project.id AND pick=1) ORDER BY rowid LIMIT 32').all(after);
     },
     finishProject(id) {

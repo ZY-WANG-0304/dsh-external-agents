@@ -203,7 +203,10 @@ window.__ModuleLoader__.load({
         const root = element.current;
         if (root && anchor) {
           const key = JSON.stringify(anchor.cursor);
-          const row = Array.from(root.children).find(n => n.dataset.cursor === key);
+          const rows = Array.from(root.children);
+          // A directory is a top-level row when its destination has no other children.
+          const row = rows.find(n => n.dataset.cursor === key) ?? (anchor.cursor?.directory &&
+            rows.find(n => n.dataset.cursor === JSON.stringify({path:anchor.cursor.path})));
           if (row) root.scrollTop += row.getBoundingClientRect().top - root.getBoundingClientRect().top - root.clientTop - anchor.offset;
           else if (anchor.jump) root.scrollTop = 0;
         }
@@ -222,7 +225,7 @@ window.__ModuleLoader__.load({
 
       function jump(cursor) {
         pending.current = true;
-        navigate({cursor,offset:0,jump:true});
+        navigate({cursor,offset:cursor?.id != null ? (element.current?.clientHeight ?? 0) / 3 : 0,jump:true});
       }
       return {element,page,onScroll,jump,failure};
     }
@@ -273,6 +276,7 @@ window.__ModuleLoader__.load({
     function ImportDialog({ initialSourceId, workspace, openSession, openWorkspace, close }) {
       const heading = useId();
       const [sources, setSources] = useState([]);
+      const [located, setLocated] = useState(null);
       const [focusedPath, setFocusedPath] = useState('');
       const [workspaces, setWorkspaces] = useState([]);
       const historyPaths = useRef(new Set());
@@ -398,6 +402,7 @@ window.__ModuleLoader__.load({
       }, [versions, overrides, showInvalid]);
 
       function jump(path, target = path) {
+        setLocated(null);
         setFocusedPath(path);
         sessionList.jump({path:target});
       }
@@ -473,6 +478,7 @@ window.__ModuleLoader__.load({
       }, [chosenInActive, allChosenInActive]);
 
       function confirm() {
+        setLocated(null);
         void run('import', async signal => {
           await commands.current;
           const selectedSources = sources.filter(item => item.enabled && item.chosenProjects);
@@ -512,7 +518,7 @@ window.__ModuleLoader__.load({
                     await call('select', { project: projectId, session: session.id, checked: false, imported: true });
                   } catch (err) {
                     signal.throwIfAborted();
-                    result = { error: describeError(err) };
+                    result = { error: describeError(err), time: session.time };
                   }
                   update(p => ({ ...p, results: new Map(p.results).set(session.id, result) }));
                 }
@@ -535,14 +541,26 @@ window.__ModuleLoader__.load({
       const grouped = outcomes.filter((result) => result.attached && result.existing).length;
       const imported = outcomes.filter((result) => result.sessionId && !result.existing).length;
       const existing = outcomes.filter((result) => result.existing && !result.attached).length;
-      const failures = outcomes.filter((result) => result.error).length + allEntries.filter(({ project }) => project.importError).length;
-      const failedEntries = allEntries.filter(({ project }) =>
-        project.importError || [...project.results.values()].some((result) => result.error));
+      const failedEntries = [];
+      for (const { sourceId, project } of allEntries) {
+        if (!sourceById.get(sourceId)?.enabled) continue;
+        for (const [id, result] of project.results) {
+          if (result.error) failedEntries.push({ sourceId, project, id, result });
+        }
+        if (project.importError) failedEntries.push({ sourceId, project, result: project });
+      }
+      const failures = failedEntries.length;
       const retryCount = failures;
 
       function showFailure() {
-        const failed = failedEntries[0];
-        if (failed?.project.path) jump(failed.project.path, overrides.get(failed.project.path) ?? failed.project.target);
+        const next = (failedEntries.findIndex(entry => entry.result === located) + 1) % failures;
+        const { sourceId, project, id, result } = failedEntries[next];
+        const path = overrides.get(project.path) ?? project.target ?? project.path;
+        setLocated(result);
+        setFocusedPath(project.path);
+        if (collapsed.has(path)) setCollapsed(new Set([...collapsed].filter(p => p !== path)));
+        projectList.jump({ path, directory: project.path });
+        sessionList.jump(id == null ? { path } : { path, source: sourceId, project: project.id, id, time: result.time });
       }
 
       const retry = failures > 0 && chosenCount > 0;
@@ -639,7 +657,7 @@ window.__ModuleLoader__.load({
         const metadata = [directory, row.updatedAt && formatDate(row.updatedAt)].filter(Boolean).join(' · ');
         const result = item.projects.find(p => p.id === row.project)?.results.get(row.id);
         const sessionId = result?.sessionId || row.importedId;
-        return h('div', { key: JSON.stringify([row.source,row.project,row.id]), 'data-cursor':JSON.stringify(row.cursor), className:'dsh-import-row dsh-import-child', title:row.path },
+        return h('div', { key: JSON.stringify([row.source,row.project,row.id]), 'data-cursor':JSON.stringify(row.cursor), className:'dsh-import-row dsh-import-child', 'data-failed':result?.error && result === located ? '' : undefined, title:row.path },
           h('label', null, sessionId ? h(IconCheckOutlineRegular, {size:15}) :
             h('input', {type:'checkbox',className:'dsh-import-checkbox',checked:!!row.pick,disabled:saving || row.invalid || !!row.imported,
               onChange:e => choose(item.id,{project:row.project,session:row.id,checked:e.target.checked})}),
