@@ -126,6 +126,11 @@ test('live enable preserves the native loop and mounts only the restart notice',
       checkPending();
       await ctx.hmr.runExclusive(() => ctx.hmr.reconcileProfile());
       checkPending();
+      const manual = await ctx.pluginManager.setPluginEnabled(row('hybrid-agent-loop').id, true);
+      assert.equal(manual.application, 'applied');
+      assert.equal(row('agent-loop').fiber.uid, nativeId);
+      assert.equal(ctx.get('externalAgents'), undefined);
+      assert.ok(row('external-restart-notice').fiber);
       await ctx.pluginManager.setBundleEnabled('dsh-external-agents', false);
       assert.equal(row('external-restart-notice'), undefined);
       assert.equal(row('agent-loop').fiber.uid, nativeId);
