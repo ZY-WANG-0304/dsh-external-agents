@@ -16,7 +16,7 @@
 
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { realpathSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { realpathSync, readdirSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -781,11 +781,19 @@ test('DSH web-app bridges PTC tools and imports provider history through the bun
       const originalAppend = handleProto.append;
       let writes = 0;
       let partialId;
+      let visibleDuringWrite;
+      const importIds = async () => (await ctx.sessionPersistence.list())
+        .map(entry => entry.header.id).filter(id => id.startsWith('session-import-')).sort();
+      const beforeLarge = await importIds();
+      const staging = join(ctx.sessionPersistence.config.root, '.import-staging', 'pending');
       try {
         handleProto.append = async function (events, ...args) {
           if (this.header.id.startsWith('session-import-')) {
             partialId = this.header.id;
-            if (++writes === 2) throw new Error('interrupted import');
+            if (++writes === 2) {
+              visibleDuringWrite = await importIds();
+              throw new Error('interrupted import');
+            }
           }
           return originalAppend.call(this, events, ...args);
         };
@@ -793,16 +801,25 @@ test('DSH web-app bridges PTC tools and imports provider history through the bun
         assert.equal(interrupted.status, 502);
         assert.equal(writes, 2);
         assert.ok(!named.sessionIds.includes(partialId));
+        assert.deepEqual(await importIds(), beforeLarge);
+        assert.deepEqual(visibleDuringWrite, beforeLarge);
+        assert.deepEqual(readdirSync(staging), []);
+        assert.equal(await ctx.sessionPersistence.stat(partialId), undefined);
       } finally {
         handleProto.append = originalAppend;
       }
       const large = await importApi('import', null, largeBody);
       assert.equal(large.data.existing, false, large.data.error);
-      assert.notEqual(large.data.sessionId, partialId);
+      assert.equal(large.data.sessionId, partialId);
+      assert.deepEqual(await importIds(), [...beforeLarge, partialId].sort());
       assert.equal(large.status, 200, large.data.error);
+      assert.deepEqual(readdirSync(staging), []);
+      await sessionController.selectModel({ sessionId: partialId, provider: 'local-mock-web-ptc-claude', model: 'default' });
+      await ctx.sessionPersistence.flush();
       const largeHandle = await ctx.sessionPersistence.open(large.data.sessionId, 'read');
       try {
         const { events } = await largeHandle.read(0);
+        assert.ok(events.findLastIndex(e => e.type === 'model/selection') > events.findLastIndex(e => e.type === 'session/end-seed'));
         assert.deepEqual(events.map(e => e.seq), events.map((_, i) => i));
         assert.deepEqual(events.filter(e => e.type === 'tool/result').map(e => e.data.message.content[0].text), largeOutputs);
         assert.equal(events.findLast(e => e.type === 'assistant/message').data.message.content[0].text, 'finished');

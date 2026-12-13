@@ -20,7 +20,7 @@ import {
 } from '@deepseek-ai/dsh-session';
 import { SessionPersistenceNotFoundError } from '@deepseek-ai/dsh-session-persistence';
 import { HybridLoopAgent } from './hybrid-agent.mjs';
-import { appendImportHistory } from './import-history.mjs';
+import { stageImportHistory } from './import-history.mjs';
 import { inboxProjectionDefinition } from './inbox.mjs';
 import { ExternalAgentsService } from './registry.mjs';
 
@@ -515,7 +515,7 @@ export class HybridAgentLoop extends Service {
         publication = Promise.withResolvers();
         try {
           assertLive();
-          await this.appendUnstoredSuffix(stored, session, abort.signal);
+          await this.appendUnstoredSuffix(stored, session);
           assertLive();
           detachSession = agent.ctx.sessions.enter(session);
           agent.ctx.sessions.announce(session);
@@ -573,12 +573,10 @@ export class HybridAgentLoop extends Service {
     return { handle, storedCount: 0 };
   }
 
-  async appendUnstoredSuffix(stored, session, signal) {
+  async appendUnstoredSuffix(stored, session) {
     if (stored === undefined) return;
     const suffix = session.snapshotEvents(SessionLogOffset(stored.storedCount));
-    if (stored.importHistoryLength !== undefined) {
-      await appendImportHistory(stored.handle, suffix, stored.importHistoryLength, signal);
-    } else if (suffix.length > 0) await stored.handle.append(suffix);
+    if (suffix.length > 0) await stored.handle.append(suffix);
     stored.storedCount += suffix.length;
   }
 
@@ -594,7 +592,12 @@ export class HybridAgentLoop extends Service {
     );
     const published = (async () => {
       try {
-        const stored =
+        const staged = options.importHistoryLength === undefined ? undefined
+          : await stageImportHistory(
+              this.runtime.ctx.get('sessionPersistence'), preparation.session,
+              options.importHistoryLength, AbortSignal.any([this.ownership.signal, ...(options.signal ? [options.signal] : [])]),
+            );
+        const stored = staged ?? (
           options.signal === undefined
             ? await this.createStoredSession(preparation.session)
             : await raceAbortCall(
@@ -604,8 +607,7 @@ export class HybridAgentLoop extends Service {
                 (abandoned) => {
                   void abandoned?.handle.close().catch(() => {});
                 },
-              );
-        if (stored) stored.importHistoryLength = options.importHistoryLength;
+              ));
         return await this.initializeAgent(ownerCtx, {
           session: preparation.session,
           stored,

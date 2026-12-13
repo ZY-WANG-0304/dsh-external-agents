@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import test from 'node:test';
-import { appendImportHistory } from '../packages/dsh-hybrid-agent-loop/src/import-history.mjs';
+import { importBatches } from '../packages/dsh-hybrid-agent-loop/src/import-history.mjs';
 import { fileURLToPath } from 'node:url';
 import {
   acpActivity,
@@ -2580,18 +2580,13 @@ test('history-only availability belongs to each provider even when directory pat
 
 test('import batches preserve the final records together and stop on cancellation', async () => {
   const events = Array.from({ length: 258 }, (_, seq) => ({ seq }));
-  const batches = [];
   const controller = new AbortController();
-  await appendImportHistory({ async append(batch) { batches.push(batch); } }, events, 255, controller.signal);
+  const batches = [...importBatches(events, 255, controller.signal)];
   assert.deepEqual(batches.map(batch => batch.length), [255, 3]);
   assert.deepEqual(batches.flat(), events);
 
-  let writes = 0;
-  await assert.rejects(appendImportHistory({
-    async append() {
-      writes++;
-      controller.abort();
-    },
-  }, events, 255, controller.signal), { name: 'AbortError' });
-  assert.equal(writes, 1);
+  const interrupted = importBatches(events, 255, controller.signal);
+  assert.equal(interrupted.next().value.length, 255);
+  controller.abort();
+  assert.throws(() => interrupted.next(), { name: 'AbortError' });
 });
