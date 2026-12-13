@@ -4,6 +4,8 @@
 
 # dsh-external-agents
 
+**English** · [简体中文](./README.zh-CN.md)
+
 **Use Codex, Claude Code, Antigravity — and your own CLI agents — natively inside DeepSeek Harness.**
 
 Ask a local CLI to edit code, switch agents in the same conversation, and review tool requests in DSH.
