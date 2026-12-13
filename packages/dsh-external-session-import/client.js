@@ -290,10 +290,10 @@ window.__ModuleLoader__.load({
         h('div',{popover:'auto',ref:menu,id,className:'dsh-import-menu'},
           option(group.path),
           (plan.candidates.length > 0 || others.length > 0) && h('div', { className: 'dsh-import-menu-sep', role: 'separator' }),
-          plan.candidates.length > 0 && h('strong',null,t('Merge into','合并到')),
+          plan.candidates.length > 0 && h('strong',null,t('Related workspaces','关联工作区')),
           plan.candidates.map(option),
           plan.candidates.length > 0 && others.length > 0 && h('div', { className: 'dsh-import-menu-sep', role: 'separator' }),
-          others.length > 0 && h('strong',null,t('Other workspaces','其他工作区')),
+          others.length > 0 && h('strong',null,plan.candidates.length > 0 ? t('Other workspaces','其他工作区') : t('Move to workspace','归入工作区')),
           others.map(option)));
     }
 
