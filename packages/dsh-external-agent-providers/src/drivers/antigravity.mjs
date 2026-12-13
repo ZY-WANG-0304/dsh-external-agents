@@ -3,6 +3,7 @@
  * Zero `@deepseek-ai/*` imports.
  */
 
+import { isDeepStrictEqual } from 'node:util';
 import { execFile } from 'node:child_process';
 import { readFileSync, statSync } from 'node:fs';
 import { delimiter } from 'node:path';
@@ -90,6 +91,18 @@ const ACP_NON_MCP_MUTATING_KINDS = new Set(['execute', 'edit', 'delete']);
 
 function isDshHostAcpRequest(toolCall) {
   if (!toolCall || typeof toolCall !== 'object') return false;
+  // agy 1.5.30 classifies MCP as execute. Only its structured MCP operation
+  // can delegate approval to DSH, never a command with a matching title.
+  if (toolCall.name === 'call_mcp_tool') {
+    const { args, rawInput } = toolCall;
+    return toolCall.kind === 'execute' &&
+      args?.ServerName === HOST_MCP_SERVER_NAME &&
+      rawInput?.ServerName === HOST_MCP_SERVER_NAME &&
+      typeof args.ToolName === 'string' && args.ToolName.length > 0 &&
+      args.ToolName === rawInput.ToolName &&
+      isDeepStrictEqual(args.Arguments, rawInput.Arguments) &&
+      (toolCall.serverName === undefined || toolCall.serverName === HOST_MCP_SERVER_NAME);
+  }
   const title = String(toolCall.title || '');
   const toolName = String(toolCall.toolName || toolCall.name || '');
   const topLevelServerName = String(toolCall.serverName || '');
@@ -236,7 +249,7 @@ export function createAntigravityDriver(options = {}) {
               const toolName = String(params.toolCall?.title || 'antigravity_tool');
               let allow = false;
               if (allowOnce) {
-                if (isDshHostAcpRequest(params.toolCall)) {
+                if (input.mcpServers?.[HOST_MCP_SERVER_NAME]?.command && isDshHostAcpRequest(params.toolCall)) {
                   // Avoid double approval: inner DSH `ctx.tools` handles native approvals
                   // (and in Plan mode `dsh_host` only exposes strictly read-only host tools).
                   allow = true;
