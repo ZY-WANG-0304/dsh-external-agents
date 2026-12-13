@@ -15,8 +15,8 @@
  */
 
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawn } from 'node:child_process';
+import { realpathSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -486,7 +486,7 @@ test('moving cards in a second profile preserves shared provider settings and th
   }
 });
 
-test('DSH web-app bridges PTC tools and imports provider history through the bundle', async () => {
+test('DSH web-app bridges PTC tools and imports provider history through the bundle', async (t) => {
   const tempRoot = mkdtempSync(join(tmpdir(), 'dsh-web-ptc-boot-'));
   const home = join(tempRoot, 'dsh-home');
   const workspaceDir = join(tempRoot, 'workspace');
@@ -497,7 +497,7 @@ test('DSH web-app bridges PTC tools and imports provider history through the bun
   process.env.DSH_HOME = home;
 
   try {
-    initProfile(profileDir, ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app']);
+    initProfile(profileDir, ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app', '@deepseek-ai/dsh-experimental-forge-bundle']);
     linkSuiteIntoProfile(profileDir, { enableBundle: true });
 
     const baseYml = join(profileDir, 'cordis.yml');
@@ -509,7 +509,7 @@ test('DSH web-app bridges PTC tools and imports provider history through the bun
       installAnchor: DSH_INSTALL_ANCHOR,
       cwd: workspaceDir,
       home,
-      startedBundles: ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app', 'dsh-external-agents'],
+      startedBundles: ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app', '@deepseek-ai/dsh-experimental-forge-bundle', 'dsh-external-agents'],
       managedBundles: [],
       telemetryDisabledEnv: '1',
       overlays: [
@@ -576,6 +576,7 @@ test('DSH web-app bridges PTC tools and imports provider history through the bun
               const sched = await queryMcpHost(hostMcp, { name: 'schedule_list', args: {} });
               const goal = await queryMcpHost(hostMcp, { name: 'get_goal', args: {} });
               captured = {
+                cwd: input.cwd,
                 prompt: input.prompt,
                 externalSessionId: input.externalSessionId,
                 tools: sched.tools,
@@ -895,6 +896,202 @@ test('DSH web-app bridges PTC tools and imports provider history through the bun
       assert.equal(captured.externalSessionId, 'external-only-thread');
       assert.equal(captured.prompt.includes('Conversation history from'), false);
       await disposeBoundImporter();
+
+      const main = join(realpathSync(tempRoot), 'atlas');
+      const tree = join(realpathSync(tempRoot), 'fix-login');
+      const git = (...args) => execFileSync('git', args, { cwd: tempRoot, stdio: 'pipe' });
+      git('init', '-q', main);
+      git('-C', main, '-c', 'user.name=Test', '-c', 'user.email=test@example.org', 'commit', '--allow-empty', '-m', 'initial');
+      git('-C', main, 'worktree', 'add', '-q', '--detach', tree);
+      const atlas = await repository.create(main, 'Atlas');
+      const treeProjects = [main, tree].map(path => ({ id: path, title: path.split('/').pop(), path }));
+      const thread = path => ({ id: path, cwd: path, externalSessionId: 'native-' + path,
+        updatedAt: path === tree ? 2000 : 1000,
+        title: path === tree ? 'Fix login redirect' : 'Review project structure' });
+      let waitForProjects;
+      const disposeTrees = ctx.externalAgents.registerSessionImporter({
+        contractVersion: 1, providerId: 'local-mock-web-ptc-claude', sourceId: 'trees', displayName: 'Atlas Agent',
+        async listProjects() { await waitForProjects; return treeProjects; },
+        async listSessions({ projectId }) { return { sessions: [thread(projectId)] }; },
+        async readSession({ sessionId }) {
+          return { ...thread(sessionId), messages: [{ role:'user', text:'Review' }, { role:'assistant', text:'Done' }] };
+        },
+      });
+      const treeSource = (await importApi('sources')).data.sources.find(s => s.displayName === 'Atlas Agent').id;
+      const key = crypto.randomUUID();
+      const params = { source: treeSource, key, workspaceId: atlas.id };
+      for (let i = 0; i < 100; i++) {
+        if ((await importApi('scan', params)).data.done) break;
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      const listProjects = async options => {
+        const response = await importApi('scan/view', null, { keys:[key], pane:'projects', ...options });
+        assert.equal(response.status, 200);
+        return response.data.rows;
+      };
+      await importApi('scan/select', null, { key, destination:main, checked:true });
+      const collapsed = await listProjects({ collapsed:[main] });
+      assert.equal(collapsed.length, 1);
+      assert.equal(collapsed[0].directories, 2);
+      assert.equal(collapsed[0].chosen, 2);
+      assert.equal(collapsed[0].full, true);
+      await importApi('scan/select', null, { key, group:main, checked:false });
+      const expanded = await listProjects({});
+      assert.equal(expanded[0].full, false);
+      assert.equal(expanded[0].selected, true);
+      assert.deepEqual(expanded.slice(1).map(row => [row.path, row.chosen]), [[main,0], [tree,1]]);
+      const feed = async overrides => {
+        const response = await importApi('scan/view', null, { keys:[key], pane:'sessions', overrides });
+        assert.equal(response.status, 200);
+        return response.data.rows;
+      };
+      const [header, newest, oldest] = await feed([]);
+      assert.equal(header.group.path, main);
+      assert.equal(header.group.count, 2);
+      assert.deepEqual([newest.path, oldest.path], [tree, main]);
+      assert.deepEqual([newest.pick, oldest.pick], [1, 0]);
+      assert.equal(newest.cursor.path, main);
+      const separate = await feed([[tree,tree]]);
+      assert.deepEqual(separate.filter(row => row.header).map(row => row.group.path), [main, tree]);
+      const restored = await listProjects({ overrides:[[tree,tree]] });
+      assert.deepEqual(restored.map(row => [row.path,row.chosen]), [[main,0], [tree,1]]);
+      const view = await importApi('scan/view', null, { keys:[key], pane:'summary' });
+      assert.equal(view.data.chosen, 1);
+      assert.equal(view.data.destinations, 1);
+      const treeBody = { source:treeSource, key, sessionId:tree, projectId:tree, target:main };
+      const merged = await importApi('import', null, treeBody);
+      assert.equal(merged.status, 200, JSON.stringify(merged.data));
+      const rescan = { ...params, key:crypto.randomUUID() };
+      for (let i = 0; i < 100; i++) {
+        if ((await importApi('scan', rescan)).data.done) break;
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      await importApi('scan/select', null, { key:rescan.key, checked:true });
+      const afterImport = async hideImported => (await importApi('scan/view', null, {
+        keys:[rescan.key], pane:'sessions', hideImported,
+      })).data.rows;
+      const all = await afterImport(false);
+      assert.equal(all[1].importedId, merged.data.sessionId);
+      assert.equal(all[1].pick, 0);
+      const pending = await afterImport(true);
+      assert.equal(pending.length, 2);
+      assert.equal(pending[0].group.count, 1);
+      assert.equal(pending[1].path, main);
+      assert.equal(pending[1].pick, 1);
+      assert.deepEqual(await afterImport(false), all);
+      const treeAgent = ctx.agents.get(merged.data.sessionId);
+      assert.equal(treeAgent.session.header.cwd, main);
+      assert.equal(ctx.workingDirectory.get(treeAgent.session), tree);
+      assert.ok(atlas.sessionIds.includes(merged.data.sessionId));
+      assert.equal((await importApi('import', null, treeBody)).data.sessionId, merged.data.sessionId);
+      treeAgent.followup(createUserMessage({ content:[{ type:'text', text:'Continue.' }], source:{ kind:'user' } }));
+      await treeAgent.whenIdle();
+      assert.equal(captured.externalSessionId, 'native-' + tree);
+      assert.equal(captured.cwd, tree);
+      assert.ok(ctx.get('worktrees'));
+      assert.ok(ctx.get('forge'));
+      await repository.archiveSession(merged.data.sessionId);
+      const savedTree = await ctx.sessionPersistence.open(merged.data.sessionId, 'read');
+      try {
+        const { events } = await savedTree.read(0);
+        const moves = events.filter(e => ['working-directory/change', 'workspace-root/change'].includes(e.type));
+        assert.equal(moves.at(-1)?.data.cwd, tree);
+      } finally {
+        await savedTree.close();
+      }
+      assert.ok(existsSync(tree));
+      await repository.unarchiveSession(merged.data.sessionId);
+      git('-C', main, 'worktree', 'remove', tree);
+      await assert.rejects(ctx.workingDirectory.ensure(treeAgent), /Imported working directory unavailable/);
+      assert.equal(ctx.workingDirectory.get(treeAgent.session), tree);
+      const missing = join(main, 'deleted-checkout');
+      treeProjects.push({ id:missing, title:'Deleted', path:missing });
+      const historyKey = crypto.randomUUID();
+      for (let i = 0; i < 100; i++) {
+        if ((await importApi('scan', { source:treeSource, key:historyKey })).data.done) break;
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      await importApi('scan/select', null, { key:historyKey, historyPath:missing, enabled:true });
+      await importApi('scan/select', null, { key:historyKey, group:missing, checked:true });
+      const history = await importApi('import', null, {
+        source:treeSource, key:historyKey, projectId:missing, sessionId:missing,
+        manual:true, target:main, workspaceId:atlas.id,
+      });
+      assert.equal(history.status, 200, JSON.stringify(history.data));
+      const historical = ctx.agents.get(history.data.sessionId);
+      assert.equal(ctx.workingDirectory.get(historical.session), missing);
+      await assert.rejects(ctx.workingDirectory.ensure(historical), /Imported working directory unavailable/);
+      // Hold discovery until the other provider's directory choices have arrived.
+      const batchMain = join(realpathSync(tempRoot), 'batch-main');
+      const batchTree = join(realpathSync(tempRoot), 'batch-tree');
+      git('init', '-q', batchMain);
+      git('-C', batchMain, '-c', 'user.name=Test', '-c', 'user.email=test@example.org', 'commit', '--allow-empty', '-m', 'initial');
+      git('-C', batchMain, 'worktree', 'add', '-q', '--detach', batchTree);
+      const pkg = join(batchMain, 'pkg'), child = join(batchTree, 'pkg');
+      mkdirSync(pkg);
+      mkdirSync(child);
+      const nested = await repository.create(pkg, 'Package');
+      const moved = join(batchTree, 'moved');
+      mkdirSync(moved);
+      const gone = join(batchTree, 'gone');
+      treeProjects.splice(0, treeProjects.length, ...[batchTree,child,gone,moved].map(path => ({ id:path, path, title:path.split('/').pop() })));
+      const late = { source:treeSource, key:crypto.randomUUID() };
+      let releaseProjects;
+      waitForProjects = new Promise(resolve => { releaseProjects = resolve; });
+      await importApi('scan', late);
+      const selectLate = change => importApi('scan/select', null, { key:late.key, ...change });
+      await selectLate({ destination:batchMain, checked:true, overrides:[[batchTree,main]] });
+      assert.equal((await importApi('scan', {...late, status:'1'})).data.bulk, true);
+      // Moving a selected directory preserves its check when its old parent is unchecked.
+      const overrides = [[batchTree,pkg],[child,main],[moved,pkg]];
+      await selectLate({ destination:batchMain, checked:false, overrides });
+      await selectLate({ destination:main, checked:true, overrides });
+      // A re-enabled provider receives the history decision before listing the missing directory.
+      await selectLate({ historyPath:gone, enabled:true });
+      await selectLate({ group:gone, checked:true });
+      releaseProjects();
+      async function waitForScan(query) {
+        for (let i = 0; i < 200; i++) {
+          if ((await importApi('scan', query)).data.done) return;
+          await new Promise(resolve => setTimeout(resolve, 10));
+        }
+        assert.fail('scan did not complete');
+      }
+      await waitForScan(late);
+      const picked = async () => (await importApi('scan/selected', null, {key:late.key})).data.rows.map(p => p.id);
+      assert.deepEqual(await picked(), [child, gone, moved]);
+      await selectLate({ group:moved, checked:false });
+      await selectLate({ historyPath:gone, enabled:false });
+      assert.deepEqual(await picked(), [child]);
+      await selectLate({ group:batchTree, checked:true });
+      const other = { source:treeSource, key:crypto.randomUUID() };
+      await waitForScan(other);
+      await importApi('scan/select', null, {key:other.key, group:child, checked:true});
+      const batch = await importApi('scan/batch', null, {keys:[late.key]});
+      assert.equal(batch.status, 200);
+      const importFrom = (scan, path, target) => importApi('import', null, {
+        ...scan, projectId:path, sessionId:path, target,
+      });
+      // The registry mutation survives a failure to attach the first session.
+      const prototype = Object.getPrototypeOf(nested);
+      const attachment = t.mock.method(prototype, 'attachSession', async () => {
+        throw new Error('fixture attachment failed');
+      });
+      const first = await importFrom(late, batchTree, batchMain);
+      attachment.mock.restore();
+      assert.equal(first.status, 502, JSON.stringify(first.data));
+      assert.equal(first.data.error, 'fixture attachment failed');
+      // The same new boundary must still invalidate another dialog's scan.
+      assert.equal((await importFrom(other, child, pkg)).status, 409);
+      const second = await importFrom(late, child, pkg);
+      assert.equal(second.status, 200, JSON.stringify(second.data));
+      assert.equal(second.data.workspaceId, nested.id);
+      const retry = await importFrom(late, batchTree, batchMain);
+      assert.equal(retry.status, 200, JSON.stringify(retry.data));
+      assert.equal(retry.data.reusedWorkspace, true);
+      await importApi('scan/finishBatch', null, {key:late.key});
+      assert.equal((await importFrom(late, child, pkg)).status, 409);
+      await disposeTrees();
 
       disposeMockDriver();
     } finally {

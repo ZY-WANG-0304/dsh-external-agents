@@ -450,6 +450,7 @@ export class ExternalHostBridgeService extends Service {
           }
         }
         const cwd =
+          (session && this.hostCtx.get('workingDirectory')?.get(session)) ||
           (typeof parentAgent.workingDirectory?.current === 'function' && parentAgent.workingDirectory.current()) ||
           session?.header?.cwd ||
           process.cwd();

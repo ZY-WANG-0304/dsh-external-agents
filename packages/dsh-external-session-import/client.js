@@ -90,6 +90,7 @@ window.__ModuleLoader__.load({
       '.dsh-import-session{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1 1 0;overflow-wrap:anywhere}',
       '.dsh-import-session-title{font-size:13px;line-height:20px;color:var(--dsw-alias-label-primary);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}',
       '.dsh-import-session small,.dsh-import-result{font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary)}',
+      '.dsh-import-session small{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
       '.dsh-import-check{flex:none;margin-top:2px;display:inline-flex;align-items:center;justify-content:center;width:16px;height:16px;color:var(--dsw-alias-state-success-primary)}',
       '.dsh-import-row-actions{display:inline-flex;align-items:center;gap:6px;flex:none}',
       '.dsh-import-fail-btn{display:inline-flex;align-items:center;gap:4px;border:none;border-radius:999px;padding:2px 9px;font:inherit;font-size:12px;line-height:18px;font-weight:500;background:color-mix(in srgb,var(--dsw-alias-state-error-primary) 10%,transparent);color:var(--dsw-alias-state-error-primary);cursor:pointer}',
@@ -110,6 +111,24 @@ window.__ModuleLoader__.load({
       '@media(max-width:520px){.dsh-import-header{padding:14px 12px 12px 16px}.dsh-import-footer{flex-wrap:wrap;padding:12px 16px}.dsh-import-summary{width:100%}.dsh-import-row{flex-wrap:wrap}}',
       '.dsh-import-columns{grid-template-columns:minmax(152px,25%) minmax(0,1fr);grid-template-rows:minmax(0,1fr);gap:16px;padding:12px 16px}.dsh-import-provider-list,.dsh-import-browser{border:1px solid var(--dsw-alias-border-l3);border-radius:var(--dsw-radius-md,8px);overflow:hidden}.dsh-import-browser{display:grid;grid-template-columns:minmax(0,37%) minmax(0,1fr);min-width:0;min-height:0}.dsh-import-provider-row{flex:none}.dsh-import-project-list .dsh-import-project{min-height:64px;height:64px}.dsh-import-session-list .dsh-import-row,.dsh-import-group{box-sizing:border-box;height:52px;min-height:52px}.dsh-import-compact-groups .dsh-import-group{height:26px;min-height:26px}.dsh-import-group{display:flex;align-items:center;padding:0 10px;gap:7px;flex:none;border-bottom:1px solid var(--dsw-alias-border-l3)}.dsh-import-group-name{font-size:12px;line-height:18px;font-weight:400;color:var(--dsw-alias-label-secondary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.dsh-import-group small{font-size:11px;color:var(--dsw-alias-label-tertiary)}.dsh-import-group button{margin-left:auto}.dsh-import-origin{display:inline-flex;align-items:center;flex:none}.dsh-import-child label{align-items:center}.dsh-import-child:has(.dsh-import-error) .dsh-import-session small:not(.dsh-import-error){display:none}.dsh-import-child .dsh-import-error{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}.dsh-import-session-list .dsh-import-items{gap:0;overflow-anchor:none}.dsh-import-session-title{-webkit-line-clamp:1}.dsh-import-group .dsh-import-error{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.dsh-import-project-btn{justify-content:center}.dsh-import-project{align-items:center}',
       '@media(max-width:640px){.dsh-import-columns{grid-template-columns:64px minmax(0,1fr);gap:6px;padding:8px 6px}.dsh-import-browser{grid-template-columns:minmax(84px,34%) minmax(0,1fr)}.dsh-import-provider-name,.dsh-import-provider-row .dsh-import-count{display:none}.dsh-import-provider-list .dsh-import-items{padding:4px 2px}.dsh-import-provider-row{padding:4px;gap:4px}.dsh-import-provider .dsh-import-spinner{position:absolute;right:0;bottom:0;width:10px;height:10px}.dsh-import-provider{position:relative;min-width:16px}.dsh-import-provider-list .dsh-import-list-heading label{font-size:0;gap:0}.dsh-import-heading-spacer,.dsh-import-project-list .dsh-import-result{display:none}.dsh-import-list-heading{padding:0 6px;gap:3px}.dsh-import-eye{font-size:10px}.dsh-import-provider-list>.dsh-import-list-heading{justify-content:center}.dsh-import-provider-list .dsh-import-result{font-size:10px}.dsh-import-group{padding:0 3px;gap:3px}.dsh-import-group button{font-size:10px}.dsh-import-row,.dsh-import-project{padding:4px}.dsh-import-list-heading label{white-space:nowrap}.dsh-import-project-list .dsh-import-eye{font-size:0}.dsh-import-project-list .dsh-import-eye svg{width:16px}.dsh-import-row-actions{flex:none}.dsh-import-session small{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.dsh-import-session{min-width:0}.dsh-import-row button{white-space:nowrap}.dsh-import-row{flex-wrap:nowrap}}',
+      '.dsh-import-destination{position:relative;margin-left:auto;max-width:61%;min-width:0;font-size:12px;color:var(--dsw-alias-label-secondary)}',
+      '.dsh-import-destination>button{display:flex;align-items:center;gap:4px;max-width:100%;background:none;border:0;color:inherit;font:inherit;cursor:pointer;border-radius:5px;padding:2px 5px}',
+      '.dsh-import-destination span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
+      '.dsh-import-menu{position:fixed;inset:auto;margin:0;box-sizing:border-box;width:min(300px,90vw);padding:5px;border:1px solid var(--dsw-alias-border-l3);border-radius:10px;background:var(--dsw-alias-bg-layer-1,Canvas);color:var(--dsw-alias-label-primary);box-shadow:0 5px 24px #0002;overflow:auto}',
+      '.dsh-import-menu button{display:flex;align-items:center;gap:7px;width:100%;padding:6px 8px;background:none;color:inherit;font:inherit;border:none;text-align:left;cursor:pointer;border-radius:5px}',
+      '.dsh-import-menu button:hover,.dsh-import-menu button:focus-visible,.dsh-import-destination>button:hover{background:var(--dsw-alias-interactive-bg-hover)}',
+      '.dsh-import-menu strong{display:block;padding:7px 8px 3px;font-size:11px;color:var(--dsw-alias-label-tertiary);font-weight:normal}',
+      '.dsh-import-menu small{display:block;overflow:hidden;text-overflow:ellipsis;direction:rtl;text-align:left}.dsh-import-menu i{width:12px;flex:none;font-style:normal}',
+      '@media(hover:hover){.dsh-import-project:not(:hover) .dsh-import-optional:not(:focus-within):not(:has(:popover-open)){opacity:0}}',
+      '.dsh-import-project-list .dsh-import-project{position:relative;gap:6px;padding:5px 6px 5px 25px;box-sizing:border-box;height:56px;min-height:56px}',
+      '.dsh-import-project-list .is-directory{padding-left:44px;height:50px;min-height:50px}',
+      '.dsh-import-project.is-directory:before{content:"";position:absolute;left:30px;top:-2px;bottom:0;border-left:1px solid var(--dsw-alias-border-l3)}',
+      '.dsh-import-expand{position:absolute;left:2px;display:grid;place-items:center;width:22px;height:26px;border:0;background:none;cursor:pointer;color:var(--dsw-alias-label-secondary);padding:0}',
+      '.dsh-import-expand[aria-expanded=true] svg{transform:rotate(90deg)}.dsh-import-project-title{max-width:100%}',
+      '.dsh-import-project-title small,.dsh-import-menu small{flex:none;font-weight:400;font-size:11px;color:var(--dsw-alias-label-tertiary)}',
+      '.dsh-import-destination{flex:none}.dsh-import-destination>button{font-size:15px;font-weight:600;line-height:20px;letter-spacing:1px}',
+      '.dsh-import-menu small{max-width:100%}.dsh-import-project:has(.dsh-import-error){height:68px;min-height:68px}',
+      '@media(max-width:760px){.dsh-import-browser{grid-template-columns:minmax(0,46%) minmax(0,1fr)}.dsh-import-project-list .dsh-import-project{gap:4px;padding-right:1px;padding-left:18px}.dsh-import-project-list .is-directory{padding-left:27px}.dsh-import-project.is-directory:before{left:17px}.dsh-import-expand{left:0;width:17px}.dsh-import-project-title small{display:none}}',
     ].join('');
 
     function spinner() {
@@ -144,7 +163,7 @@ window.__ModuleLoader__.load({
       return null;
     }
 
-    function useCursorList(pane, versions, showInvalid) {
+    function useCursorList(pane, versions, showInvalid, treeOptions = '{}') {
       const element = useRef(null);
       const restore = useRef(null);
       const pending = useRef(false);
@@ -158,7 +177,7 @@ window.__ModuleLoader__.load({
         const anchor = explicit ? navigation : visibleAnchor(element.current);
         pending.current = true;
         const keys = JSON.parse(versions).map(([key]) => key);
-        request('scan/view', {body:{keys,pane,showInvalid,cursor:anchor?.cursor},signal:controller.signal})
+        request('scan/view', {body:{keys,pane,showInvalid,cursor:anchor?.cursor,...JSON.parse(treeOptions)},signal:controller.signal})
           .then(result => {
             if (controller.signal.aborted) return;
             handled.current = navigation;
@@ -177,7 +196,7 @@ window.__ModuleLoader__.load({
             if (!controller.signal.aborted) { pending.current = false; setFailure(err.message); }
           });
         return () => controller.abort();
-      }, [versions,showInvalid,navigation]);
+      }, [versions,showInvalid,navigation,treeOptions]);
 
       useLayoutEffect(() => {
         const anchor = restore.current;
@@ -208,10 +227,56 @@ window.__ModuleLoader__.load({
       return {element,page,onScroll,jump,failure};
     }
 
+    function Destination({ group, workspaces, value, change, disabled, t }) {
+      const menu = useRef(null);
+      const id = useId();
+      const plan = group.plan;
+      const target = value ?? plan.target;
+      const keep = target === group.path ? t('Keep original group', '保留原分组') : t('Restore as separate project', '还原为独立项目');
+      const name = path => workspaces.find(w => w.path === path)?.title || path.split(/[\\/]/).pop() || path;
+      const others = workspaces.map(w => w.path).filter(path => path !== group.path && !plan.candidates.includes(path));
+      if (target === group.path && !plan.candidates.length && !others.length) return null;
+      const label = target === group.path ? (plan.missing ? t('Choose workspace', '选择工作区') : keep) :
+        (plan.missing ? t('History only · ', '仅历史 · ') : t('Merge into ', '合并到 ')) + name(target);
+      const hint = plan.missing ? t('Choose a workspace to import history only.', '原目录不可用，选择工作区后仅导入历史。') : plan.main ? t('Git worktree of ', 'Git 工作树所属仓库 ') + plan.main : group.path;
+      function open(event) {
+        event.preventDefault();
+        const node = menu.current;
+        if (node.matches(':popover-open')) return node.hidePopover();
+        const box = event.currentTarget.getBoundingClientRect();
+        node.showPopover();
+        const above = box.top > innerHeight - box.bottom;
+        node.style.maxHeight = Math.min(340, (above ? box.top : innerHeight - box.bottom) - 12) + 'px';
+        node.style.left = Math.max(5, box.right - node.offsetWidth) + 'px';
+        node.style.top = (above ? box.top - node.offsetHeight - 4 : box.bottom + 4) + 'px';
+        node.querySelector('[aria-pressed=true]')?.focus({preventScroll:true});
+      }
+      function option(path) {
+        const recommended = path === plan.target && path !== group.path;
+        return h('button', { key:path, type:'button', title:recommended ? hint : path,
+          'aria-pressed':target === path, onClick:() => { menu.current.hidePopover(); change(path); } },
+          h('i',null,target === path ? '✓' : ''),
+          h('span',null,path === group.path ? keep : name(path),path !== group.path && h('small',null,h('bdi',null,path))),
+          recommended && h('small', {style:{marginLeft:'auto',flex:'none'}},t('Suggested','推荐')));
+      }
+      return h('div',{className:'dsh-import-destination' + (!plan.main && !plan.missing && !value ? ' dsh-import-optional' : '')},
+        h('button',{type:'button',disabled,onClick:open,'aria-label':t('Group directory ', '调整目录归属 ')+group.title,popoverTarget:id,popoverTargetAction:'show','aria-controls':id,title:label + ' · ' + target + '\n' + hint},
+          h('span',{'aria-hidden':true},'···')),
+        h('div',{popover:'auto',ref:menu,id,className:'dsh-import-menu'},
+          option(group.path),
+          plan.candidates.length > 0 && h('strong',null,t('Merge into','合并到')),
+          plan.candidates.map(option),
+          others.length > 0 && h('strong',null,t('Other workspaces','其他工作区')),
+          others.map(option)));
+    }
+
     function ImportDialog({ initialSourceId, workspace, openSession, openWorkspace, close }) {
       const heading = useId();
       const [sources, setSources] = useState([]);
       const [focusedPath, setFocusedPath] = useState('');
+      const [workspaces, setWorkspaces] = useState([]);
+      const historyPaths = useRef(new Set());
+      const [overrides, setOverrides] = useState(new Map());
       const [summary, setSummary] = useState({});
       const commands = useRef(Promise.resolve());
       const [pendingChoice, setPendingChoice] = useState(0);
@@ -252,6 +317,7 @@ window.__ModuleLoader__.load({
       }
 
       const scans = useRef(new Map());
+      const [showImported, setShowImported] = useState(true);
       const [showInvalid, setShowInvalid] = useState(false);
 
 
@@ -296,11 +362,13 @@ window.__ModuleLoader__.load({
         scans.current.set(id, { key });
         updateSource(id, item => ({ ...item, enabled: true, scanning: true, projectsError: '', revision: null }));
         scans.current.get(id).ready = refresh(id);
+        for (const historyPath of historyPaths.current) choose(id, { historyPath, enabled:true });
       }
 
       useEffect(() => {
         void run('sources', async signal => {
-          const data = await request('sources', { signal });
+          const [data, destinations] = await Promise.all([request('sources', { signal }), request('workspaces', { signal })]);
+          setWorkspaces(destinations.workspaces);
           signal.throwIfAborted();
           const initial = data.sources.map(item => ({ ...item, projects: [], enabled: true, scanning: true }));
           setSources(initial);
@@ -316,20 +384,22 @@ window.__ModuleLoader__.load({
       // A view cursor contains only ready sources; new discoveries invalidate the same window.
       const versions = JSON.stringify(sources.filter(item => item.enabled && item.revision != null)
         .map(item => [scans.current.get(item.id)?.key, item.revision]).filter(([key]) => key));
-      const projectList = useCursorList('projects',versions,showInvalid);
-      const sessionList = useCursorList('sessions',versions,showInvalid);
+      const [collapsed, setCollapsed] = useState(new Set());
+      const projectList = useCursorList('projects',versions,showInvalid,
+        JSON.stringify({overrides:[...overrides],collapsed:[...collapsed]}));
+      const sessionList = useCursorList('sessions',versions,showInvalid, JSON.stringify({hideImported:!showImported,overrides:[...overrides]}));
       useEffect(() => {
         const controller = new AbortController();
         const keys = JSON.parse(versions).map(([key]) => key);
-        request('scan/view', {body:{keys,pane:'summary'},signal:controller.signal})
+        request('scan/view', {body:{keys,pane:'summary',showInvalid,overrides:[...overrides]},signal:controller.signal})
           .then(next => { if (!controller.signal.aborted) setSummary(next); })
           .catch(err => { if (!controller.signal.aborted) setError(err.message); });
         return () => controller.abort();
-      }, [versions]);
+      }, [versions, overrides, showInvalid]);
 
-      function jump(path) {
+      function jump(path, target = path) {
         setFocusedPath(path);
-        sessionList.jump({path});
+        sessionList.jump({path:target});
       }
 
       function chooseAcross(change) {
@@ -373,6 +443,8 @@ window.__ModuleLoader__.load({
             return t('This session has no text messages to import.', '这条会话没有可导入的文本消息。');
           case 'invalid-path':
             return t('The original directory is unavailable on this Harness host.', '来源目录在此 Harness 主机上不可用。');
+          case 'project-changed':
+            return t('Project changed. Reopen the import dialog.', '项目归属已变化，请重新打开导入窗口。');
           case 'workspace-mismatch':
             return t('The session belongs to a different directory.', '这条会话的工作目录与项目目录不同。');
           default:
@@ -390,7 +462,6 @@ window.__ModuleLoader__.load({
       const chosenCount = chosenInActive;
       const selectedCount = sources.reduce((sum,item) => sum + (item.chosenSessions || 0), 0);
       const scanCount = sources.filter(item => item.enabled).length;
-      const chosenSourcesCount = sources.filter(item => item.chosenProjects).length;
       const allSourcesSelected = sources.length > 0 && sources.every(item => item.enabled);
       const someSourcesSelected = !allSourcesSelected && sources.some(item => item.enabled);
 
@@ -404,7 +475,10 @@ window.__ModuleLoader__.load({
       function confirm() {
         void run('import', async signal => {
           await commands.current;
-          for (const item of sources.filter(item => item.chosenProjects)) {
+          const selectedSources = sources.filter(item => item.enabled && item.chosenProjects);
+          const keys = selectedSources.map(item => scans.current.get(item.id).key);
+          await request('scan/batch', { body:{keys}, signal });
+          for (const item of selectedSources) {
             const key = scans.current.get(item.id)?.key;
             const call = (op, body) => request('scan/' + op, { body: { key, ...body }, signal });
             async function* selected(project) {
@@ -418,6 +492,8 @@ window.__ModuleLoader__.load({
             }
             for await (const row of selected()) {
               const projectId = row.id;
+              const target = overrides.get(row.path) ?? row.target;
+              const destinationId = workspaces.find(w => w.path === target)?.id;
               const update = change => updateSource(item.id, source => {
                 const projects = [...source.projects];
                 let index = projects.findIndex(p => p.id === projectId);
@@ -430,7 +506,7 @@ window.__ModuleLoader__.load({
                 for await (const session of selected(projectId)) {
                   let result;
                   try {
-                    result = await request('import', { body: { source: item.id, sessionId: session.id, projectId, key }, signal });
+                    result = await request('import', { body: { source: item.id, sessionId: session.id, projectId, key, target, workspaceId: destinationId, manual: overrides.has(row.path) }, signal });
                     const { workspaceId, reusedWorkspace } = result;
                     update(p => ({ ...p, workspaceId, reusedWorkspace: p.reusedWorkspace ?? reusedWorkspace, importError: undefined }));
                     await call('select', { project: projectId, session: session.id, checked: false, imported: true });
@@ -466,7 +542,7 @@ window.__ModuleLoader__.load({
 
       function showFailure() {
         const failed = failedEntries[0];
-        if (failed?.project.path) jump(failed.project.path);
+        if (failed?.project.path) jump(failed.project.path, overrides.get(failed.project.path) ?? failed.project.target);
       }
 
       const retry = failures > 0 && chosenCount > 0;
@@ -487,21 +563,63 @@ window.__ModuleLoader__.load({
           : '';
       }
 
-      function renderProject(group) {
-        const active = group.path === focusedPath;
-        return h('div', { key: group.path, 'data-cursor':JSON.stringify(group.cursor), className: 'dsh-import-project' + (active ? ' is-focused' : '') },
-          h('input', { type: 'checkbox', className: 'dsh-import-checkbox', 'aria-label': t('Select project ', '选择项目 ') + group.title,
-            checked: group.selected && group.full, ref: n => { if (n) n.indeterminate = group.selected && !group.full; },
-            disabled: saving || group.invalid || !group.available, onChange: e => chooseAcross({ group: group.path, checked: e.target.checked }) }),
-          h('button', { type: 'button', className: 'dsh-import-project-btn', onClick: () => jump(group.path),
-            'aria-pressed': active, title: group.path },
-            h('span', { className: 'dsh-import-project-title' }, h('strong', null, group.title),
-              group.members.some(m => sourceById.get(m.source)?.current === m.project) ? spinner() : null),
-            h('span', { className: 'dsh-import-project-path', title: group.path }, h('bdi', { dir: 'ltr' }, group.path)),
-            group.invalid && h('small', {className:'dsh-import-error'}, t('Unavailable', '目录不可用'))));
+      function regroup(group, path) {
+        setOverrides(previous => new Map(previous).set(group.path, path));
+        setCollapsed(previous => {
+          const next = new Set(previous);
+          next.delete(path);
+          return next;
+        });
+        if (group.plan.missing) {
+          const enabled = path !== group.path;
+          if (enabled) historyPaths.current.add(group.path);
+          else historyPaths.current.delete(group.path);
+          chooseAcross({ historyPath:group.path, enabled });
+        }
+        projectList.jump({path});
+        jump(group.path, path);
       }
 
-
+      function renderProject(group) {
+        const branch = !!group.directories;
+        const expanded = branch && !collapsed.has(group.path);
+        const child = !!group.parent;
+        const active = !branch && group.path === focusedPath;
+        const name = workspaces.find(w => w.path === group.path)?.title;
+        const title = branch ? name || group.path.split(/[\\/]/).pop() || group.path : group.title;
+        const toggle = () => setCollapsed(previous => {
+          const next = new Set(previous);
+          if (expanded) next.add(group.path);
+          else next.delete(group.path);
+          return next;
+        });
+        const select = e => {
+          const checked = e.target.checked;
+          if (branch) chooseAcross({destination:group.path, checked, overrides:[...overrides]});
+          else chooseAcross({group:group.path, checked});
+        };
+        const classes = ['dsh-import-project', branch && 'is-branch', child && 'is-directory', active && 'is-focused'];
+        return h('div', { key:JSON.stringify(group.cursor), 'data-cursor':JSON.stringify(group.cursor),
+          className:classes.filter(Boolean).join(' ') },
+          branch && h('button', {type:'button',className:'dsh-import-expand',onClick:toggle,
+            'aria-expanded':expanded,'aria-label':(expanded ? t('Collapse ', '收起 ') : t('Expand ', '展开 ')) + title},
+            h('svg',{width:14,height:14,viewBox:'0 0 16 16',fill:'none',stroke:'currentColor',strokeWidth:1.6},
+              h('path',{d:'M6 3.5 10.5 8 6 12.5'}))),
+          h('input', { type:'checkbox',className:'dsh-import-checkbox',
+            'aria-label':(child ? t('Select directory ', '选择目录 ') : t('Select project ', '选择项目 ')) + title,
+            checked:group.selected && group.full,ref:n => { if (n) n.indeterminate = group.selected && !group.full; },
+            disabled:saving || group.invalid || !group.available,onChange:select }),
+          h('button', { type:'button',className:'dsh-import-project-btn',title:group.path,
+            onClick:() => jump(group.path, group.parent ?? group.path),'aria-pressed':active },
+            h('span',{className:'dsh-import-project-title'},h('strong',null,title),
+              branch && h('small',null,t(group.directories + ' directories',group.directories + ' 个目录')),
+              group.members?.some(m => sourceById.get(m.source)?.current === m.project) ? spinner() : null),
+            h('span',{className:'dsh-import-project-path'},h('bdi',{dir:'ltr'},group.path)),
+            group.plan?.missing && h('small',{className:'dsh-import-error'},group.invalid ?
+              t('Unavailable', '目录不可用') : t('History only','仅导入历史'))),
+          !workspace && group.plan && h(Destination, {group, workspaces, t, disabled:saving || !group.pending,
+            value:overrides.get(group.path), change:path => regroup(group,path) }));
+      }
 
       function renderFeed(row) {
         if (row.header) {
@@ -510,23 +628,26 @@ window.__ModuleLoader__.load({
           const ready = members.find(p => p?.workspaceId);
           const problem = members.find(p => p?.importError)?.importError || g.members.find(m => m.error)?.error;
           return h('div', { key: JSON.stringify(['group', g.path]), 'data-cursor':JSON.stringify(row.cursor), className: 'dsh-import-group', title: g.path },
-            h('span', {className:'dsh-import-group-name'}, g.title), h('small', null, g.count),
+            h('span', {className:'dsh-import-group-name'}, workspaces.find(w => w.path === g.path)?.title || g.title), h('small', null, g.count),
             problem && h('small', {className:'dsh-import-error',title:problem}, problem),
             ready && h(Button, { size:'sm', variant:'ghost', disabled:saving,
               onClick: () => run('opening', () => openWorkspace(ready.workspaceId)) }, t('Open workspace','打开工作区')));
         }
         const item = sourceById.get(row.source);
         if (!item?.enabled) return null;
+        const directory = row.path?.split(/[\\/]/).filter(Boolean).pop() || row.path;
+        const metadata = [directory, row.updatedAt && formatDate(row.updatedAt)].filter(Boolean).join(' · ');
         const result = item.projects.find(p => p.id === row.project)?.results.get(row.id);
-        return h('div', { key: JSON.stringify([row.source,row.project,row.id]), 'data-cursor':JSON.stringify(row.cursor), className:'dsh-import-row dsh-import-child' },
-          h('label', null, result?.sessionId ? h(IconCheckOutlineRegular, {size:15}) :
+        const sessionId = result?.sessionId || row.importedId;
+        return h('div', { key: JSON.stringify([row.source,row.project,row.id]), 'data-cursor':JSON.stringify(row.cursor), className:'dsh-import-row dsh-import-child', title:row.path },
+          h('label', null, sessionId ? h(IconCheckOutlineRegular, {size:15}) :
             h('input', {type:'checkbox',className:'dsh-import-checkbox',checked:!!row.pick,disabled:saving || row.invalid || !!row.imported,
               onChange:e => choose(item.id,{project:row.project,session:row.id,checked:e.target.checked})}),
             h('span',{className:'dsh-import-origin',title:item.displayName,'aria-label':item.displayName},h(ProviderIcon,{item})),
             h('span',{className:'dsh-import-session'}, h('span',{className:'dsh-import-session-title'},row.title || t('Untitled','未命名会话')),
-              row.updatedAt && h('small',null,formatDate(row.updatedAt)),
+              metadata && h('small',null,metadata),
               result?.error && h('small',{className:'dsh-import-error',title:result.error}, result.error))),
-          result?.sessionId && h(Button,{size:'sm',variant:'ghost',onClick:()=>{openSession(result.sessionId);close();}},t('Open','打开')));
+          sessionId && h(Button,{size:'sm',variant:'ghost',onClick:()=>{openSession(sessionId);close();}},t('Open','打开')));
       }
 
       return h(Modal, {
@@ -611,8 +732,16 @@ window.__ModuleLoader__.load({
                 h('input',{type:'checkbox',className:'dsh-import-checkbox',checked:!!summary.available && selectedCount===summary.available,
                   ref:n=>{if(n)n.indeterminate=selectedCount>0 && selectedCount<summary.available;},
                   disabled:saving || !summary.available,onChange:e=>chooseAcross({checked:e.target.checked})}),t('Sessions','会话')),
-                h('span',{className:'dsh-import-result'},t('Selected ','已选 ')+selectedCount+'/'+(summary.available||0))),
+                h('span',{className:'dsh-import-result'},t('Selected ','已选 ')+selectedCount+'/'+(summary.available||0)),
+                h('button',{type:'button',className:'dsh-import-eye','aria-pressed':showImported,
+                  'aria-label':t('Imported sessions','已导入会话'),
+                  title:showImported ? t('Hide imported sessions','隐藏已导入会话') : t('Show imported sessions','显示已导入会话'),
+                  onClick:()=>{setShowImported(!showImported);sessionList.jump(null);}},
+                  h(Eye,{open:showImported}),t('Imported','已导入'))),
               h('div',{className:'dsh-import-items',ref:sessionList.element,onScroll:sessionList.onScroll},
+                !showImported && !loading && !sessionList.page.rows.length && !sessionList.failure &&
+                  h('div',{className:'dsh-import-result',style:{padding:'12px',textAlign:'center'}},
+                    t('No sessions to import. Imported sessions are hidden.', '暂无待导入会话，已导入会话已隐藏。')),
                 sessionList.page.rows.map(renderFeed),
                 sessionList.page.rows.length > 0 && !sessionList.page.after && h('div',{'aria-hidden':true,style:{flex:'none',height:'calc(100% - 26px)'}}))),
           ),
@@ -624,11 +753,8 @@ window.__ModuleLoader__.load({
                 counts.map((item) => h(Tag, { key: item, tone: 'neutral' }, item)),
                 failures ? h('button', { type: 'button', className: 'dsh-import-fail-btn', onClick: showFailure },
                   t(`${failures} failed · Locate`, `${failures} 项失败 · 定位`)) : null)
-                : chosenCount ? (chosenSourcesCount > 1
-                  ? t(`${chosenSourcesCount} providers · ${chosenCount} projects · ${selectedCount} sessions selected`,
-                    `已选 ${chosenSourcesCount} 个 Provider · ${chosenCount} 个项目 · ${selectedCount} 条会话`)
-                  : t(`${chosenCount} projects · ${selectedCount} sessions selected`,
-                    `已选 ${chosenCount} 个项目 · ${selectedCount} 条会话`)) : null)),
+                : chosenCount ? t(`${selectedCount} sessions → ${summary.destinations} projects`,
+                    `已选择 ${selectedCount} 条会话，将归入 ${summary.destinations} 个项目`) : null)),
           h('div', { className: 'dsh-import-footer-actions' },
             ready && !chosenCount && !failures && !loading
               ? h(Button, { variant: 'primary', onClick: close }, t('Done', '完成'))

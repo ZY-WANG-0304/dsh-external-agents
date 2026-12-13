@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawn } from 'node:child_process';
+import { realpathSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -2512,4 +2512,61 @@ test('unregistered historical Agent providers never silently become Harness', ()
   assert.equal(removed.engineKey, 'unknown');
   assert.equal(removed.agent, undefined);
   assert.equal(removed.model, 'acme-model');
+});
+
+
+test('worktree grouping respects independent and nested workspace boundaries', async () => {
+  const { groupingFor } = await import('../packages/dsh-external-session-import/grouping.mjs');
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'import-group-')));
+  const main = join(root, 'repo');
+  const tree = join(root, 'fix');
+  const clone = join(root, 'copy');
+  const git = (...args) => execFileSync('git', args, { cwd:root, stdio:'pipe' });
+  try {
+    git('init', '-q', main);
+    git('-C', main, '-c', 'user.name=Test', '-c', 'user.email=test@example.org', 'commit', '--allow-empty', '-m', 'initial');
+    git('-C', main, 'worktree', 'add', '-q', '--detach', tree);
+    git('clone', '-q', main, clone);
+    git('-C', main, 'remote', 'add', 'origin', main);
+    const frontend = join(main, 'frontend');
+    const child = join(tree, 'frontend');
+    mkdirSync(frontend);
+    mkdirSync(child);
+    assert.equal((await groupingFor(tree, [])).target, main);
+    assert.equal((await groupingFor(tree, [main, tree])).target, tree);
+    assert.equal((await groupingFor(child, [frontend])).target, frontend);
+    const ambiguous = await groupingFor(child, [main, frontend]);
+    assert.equal(ambiguous.target, child);
+    assert.deepEqual(ambiguous.candidates, [main, frontend]);
+    assert.equal((await groupingFor(clone, [main])).target, clone);
+    assert.equal((await groupingFor(frontend, [main])).target, frontend);
+    git('-C', main, 'worktree', 'remove', tree);
+    assert.equal((await groupingFor(tree, [main])).target, tree);
+  } finally {
+    rmSync(root, { recursive:true, force:true });
+  }
+});
+
+test('history-only availability belongs to each provider even when directory paths match', async () => {
+  const { createCatalog, cursorWindow, projectTree } = await import('../packages/dsh-external-session-import/catalog.mjs');
+  const signal = new AbortController().signal;
+  const entries = ['a','b'].map(id => {
+    const source = { id, signal, importer:{ async scan({emit}) {
+      await emit({ id, path:'/gone', title:'gone', invalid:true }, {id, title:id, updatedAt:1});
+    } } };
+    return { source, catalog:createCatalog(source, p=>p, s=>s, signal) };
+  });
+  try {
+    await Promise.all(entries.map(e => e.catalog.start(async () => {})));
+    for (const enabled of entries) {
+      for (const e of entries) e.catalog.allowHistory('/gone', e === enabled);
+      const tree = projectTree(entries, new Map([['/gone','/main']]), true);
+      const {rows} = cursorWindow(entries, {pane:'sessions', tree});
+      assert.equal(tree.summary.available, 1);
+      assert.deepEqual(rows.slice(1).filter(r => !r.invalid).map(r => r.source), [enabled.source.id]);
+      assert.equal(tree.window(new Set())().rows[1].invalid, false);
+    }
+  } finally {
+    for (const e of entries) e.catalog.close();
+  }
 });

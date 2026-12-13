@@ -1,7 +1,8 @@
-import { createCatalog, cursorWindow, selectionSummary } from './catalog.mjs';
+import { createCatalog, cursorWindow, projectTree } from './catalog.mjs';
 import { createHash } from 'node:crypto';
 import { realpath, stat } from 'node:fs/promises';
-import { isAbsolute } from 'node:path';
+import { groupingFor } from './grouping.mjs';
+import { basename, isAbsolute } from 'node:path';
 import { installModelSelection } from '@deepseek-ai/dsh-agent';
 import {
   AssistantStreamAccumulator,
@@ -176,8 +177,17 @@ function buildAssistantStream(blocks) {
   return stream.snapshot();
 }
 
-function makeSeed(sessionId, source, snapshot, titleEnabled, driver, initialModelSelection) {
+function makeSeed(sessionId, source, snapshot, titleEnabled, driver, initialModelSelection, executionPath, historyDirectory) {
   const session = Session.create(sessionId);
+  if (historyDirectory) {
+    // The directory is gone, so set() cannot restore it. Replay the original
+    // location as history, checking the host projection before publishing.
+    session.append('workspace-root/change', { cwd: executionPath });
+    if (historyDirectory.get(session) !== executionPath) {
+      session.append('working-directory/change', { cwd: executionPath });
+    }
+    if (historyDirectory.get(session) !== executionPath) throw new ImportError(409, 'Unsupported working directory history.');
+  }
   let turn = 0;
   let step = 0;
   let stepOpen = false;
@@ -383,6 +393,7 @@ function makeSeed(sessionId, source, snapshot, titleEnabled, driver, initialMode
     externalSessionId: snapshot.externalSessionId,
     sourceSessionId: snapshot.id,
     revision: snapshot.revision,
+    ...(executionPath && { executionPath }),
   });
   if (driver?.id && snapshot.externalSessionId && driver.capabilities?.resume !== false) {
     const eventsBeforeBinding = session.snapshotEvents();
@@ -460,7 +471,7 @@ function extractRecordKeys(sessionId, event) {
 }
 
 function createSessionIndex(ctx, indexSignal) {
-  /** @type {Map<string, { revision: unknown, keys: Set<string> }>} */
+  /** @type {Map<string, { revision: unknown, keys: Set<string>, imports: Set<string> }>} */
   const bySession = new Map();
   /** @type {Map<string, Set<string>>} */
   const byExternal = new Map();
@@ -492,10 +503,12 @@ function createSessionIndex(ctx, indexSignal) {
     if (!keys.length) return;
     let entry = bySession.get(sessionId);
     if (!entry) {
-      entry = { revision: undefined, keys: new Set() };
+      entry = { revision: undefined, keys: new Set(), imports: new Set() };
       bySession.set(sessionId, entry);
     }
+    const imported = pluginRecordOf(event)?.type === SOURCE_RECORD;
     for (const key of keys) {
+      if (imported) entry.imports.add(key);
       entry.keys.add(key);
       addMapping(sessionId, key);
     }
@@ -508,14 +521,8 @@ function createSessionIndex(ctx, indexSignal) {
       const { events } = await handle.read(0);
       signal?.throwIfAborted();
       removeSession(sessionId);
-      const keys = new Set();
-      for (const event of events) {
-        for (const key of extractRecordKeys(sessionId, event)) {
-          keys.add(key);
-          addMapping(sessionId, key);
-        }
-      }
-      bySession.set(sessionId, { revision, keys });
+      bySession.set(sessionId, { revision, keys:new Set(), imports:new Set() });
+      for (const event of events) recordEvent(sessionId, event);
     } finally {
       await handle.close();
     }
@@ -563,12 +570,12 @@ function createSessionIndex(ctx, indexSignal) {
     signal?.throwIfAborted();
   }
 
-  function findSessionId(providerId, candidates) {
+  function findSessionId(providerId, candidates, importsOnly = false) {
     for (const candidate of candidates) {
       if (typeof candidate !== 'string' || !candidate) continue;
-      const owners = byExternal.get(externalKey(providerId, candidate));
-      if (owners && owners.size) {
-        return owners.values().next().value;
+      const key = externalKey(providerId, candidate);
+      for (const owner of byExternal.get(key) ?? []) {
+        if (!importsOnly || bySession.get(owner)?.imports.has(key)) return owner;
       }
     }
     return undefined;
@@ -588,8 +595,24 @@ export function apply(ctx) {
   const index = createSessionIndex(ctx, lifetime.signal);
   ctx.effect(() => () => lifetime.abort(), 'external-session-import requests');
 
-  async function importSession(source, sessionId, workspace, signal, project) {
-    const outcome = await ensureSession(source, sessionId, workspace?.path ?? project?.path, signal);
+  // DSH normally recovers a missing directory by moving to the header cwd.
+  // A grouping decision must never authorize that move for an external session.
+  ctx.on('working-directory/access', async ({ agent, path }, next) => {
+    if (path === null) {
+      const current = ctx.get('workingDirectory')?.get(agent.session);
+      if (current && current !== agent.session.header.cwd && await localDirectory(current) !== current) {
+        const imported = agent.session.snapshotEvents().some(event => {
+          const record = pluginRecordOf(event);
+          return record?.type === SOURCE_RECORD && record.data.executionPath === current;
+        });
+        if (imported) throw new Error('Imported working directory unavailable. Restore it or explicitly choose another directory.');
+      }
+    }
+    return next();
+  });
+
+  async function importSession(source, sessionId, workspace, signal, project, origin) {
+    const outcome = await ensureSession(source, sessionId, workspace?.path ?? project?.path, signal, origin);
     if (!workspace && !project) return outcome;
     signal.throwIfAborted();
     if (outcome.existing) {
@@ -608,13 +631,15 @@ export function apply(ctx) {
       const existing = await registry.resolveByPath(project.path);
       workspace = existing ?? await registry.create(project.path, project.title);
       reusedWorkspace = Boolean(existing);
+      // Attachment can fail independently after the registry has changed.
+      if (!existing) project.created?.set(project.path, workspace.id);
     }
     const attached = !workspace.sessionIds.includes(outcome.sessionId);
     if (attached) await workspace.attachSession(outcome.sessionId);
     return { ...outcome, attached, ...(project ? { workspaceId: workspace.id, reusedWorkspace } : {}) };
   }
 
-  async function ensureSession(source, sessionId, workspacePath, signal) {
+  async function ensureSession(source, sessionId, workspacePath, signal, origin) {
     const target = `session-import-${digest([source.providerId, source.sourceId, sessionId])}`;
     await index.sync(signal);
     const existingById = index.findSessionId(source.providerId, [sessionId]);
@@ -632,11 +657,15 @@ export function apply(ctx) {
       const existingByExternal = index.findSessionId(source.providerId, [snapshot.externalSessionId, snapshot.id]);
       if (existingByExternal) return { sessionId: existingByExternal, existing: true };
       if (!snapshot.messages.length) throw new ImportError(400, 'This session has no text messages to import.', 'empty-session');
-      const cwd = await localDirectory(snapshot.cwd);
+      const currentPath = await localDirectory(snapshot.cwd);
+      const sourcePath = origin?.path;
+      const historyOnly = origin?.missing && !currentPath && snapshot.cwd === sourcePath && workspacePath !== sourcePath;
+      if (origin?.missing && !historyOnly) throw new ImportError(409, 'Source directory changed. Reopen the import dialog.');
+      const cwd = historyOnly ? sourcePath : currentPath;
       if (!cwd) {
         throw new ImportError(400, 'The source working directory is unavailable on the Harness host.', 'invalid-path');
       }
-      if (workspacePath && cwd !== workspacePath) {
+      if (workspacePath && cwd !== (sourcePath ?? workspacePath)) {
         throw new ImportError(400, 'The session working directory differs from the workspace path.', 'workspace-mismatch');
       }
 
@@ -651,6 +680,9 @@ export function apply(ctx) {
       const preset = presets ? (await presets.resolve(undefined)).id : undefined;
       const driver = ctx.externalAgents.getDriverByProvider?.(source.providerId);
       const initialModelSelection = await resolveImportedModelSelection(ctx, source.providerId, snapshot.model);
+      const executionPath = workspacePath && cwd !== workspacePath ? cwd : undefined;
+      const directory = ctx.get('workingDirectory');
+      if (executionPath && !directory?.set) throw new ImportError(503, 'Working directory service unavailable.');
       const seed = makeSeed(
         target,
         source,
@@ -658,6 +690,8 @@ export function apply(ctx) {
         Boolean(ctx.get('sessionTitle')),
         driver,
         initialModelSelection,
+        executionPath,
+        historyOnly ? directory : null,
       );
       await ctx.agents.create({
         sessionId: target,
@@ -665,9 +699,10 @@ export function apply(ctx) {
         meta: { cwd: workspacePath ?? cwd, ...(preset === undefined ? {} : { agentPreset: preset }) },
         agentOptions,
         signal,
-        async setup(agentCtx) {
+        async setup(agentCtx, agent) {
           installModelSelection(agentCtx);
           if (presets) await presets.mount(agentCtx, preset);
+          if (executionPath && !historyOnly) await directory.set(agent, executionPath, signal);
         },
       });
       for (const event of seed) index.recordEvent(target, event);
@@ -715,10 +750,23 @@ export function apply(ctx) {
     }
 
     register('/sources', 'GET', () => ({ sources: ctx.externalAgents.listSessionImporters() }));
+    register('/workspaces', 'GET', () => ({
+      workspaces: ctx.get('workspaceRegistry')?.list().map(({ id, title, path }) => ({ id, title, path })) ?? [],
+    }));
     const catalogs = new Map();
+    let treeCache;
+    function choicesFor(overrides = []) {
+      if (!Array.isArray(overrides) || overrides.some(pair => !Array.isArray(pair) || pair.length !== 2 ||
+          pair.some(value => typeof value !== 'string'))) throw new ImportError(400, 'Invalid grouping choices.');
+      return new Map(overrides);
+    }
+    function inheritedPick(pick, path) {
+      return pick?.preserved.has(path) ? pick.preserved.get(path) : pick?.checked;
+    }
     function discard(key) {
       catalogs.get(key)?.catalog.close();
       catalogs.delete(key);
+      treeCache = undefined;
     }
     scope.effect(() => {
       const timer = setInterval(() => {
@@ -737,21 +785,62 @@ export function apply(ctx) {
       discard(key);
       return {};
     });
+    // One confirmation can span several providers. Ignore only workspaces
+    // created by this confirmation when rechecking the original Git boundaries.
+    register('/scan/batch', 'POST', async request => {
+      const { keys } = await requestBody(request);
+      if (!Array.isArray(keys) || !keys.length || keys.length > 64) throw new ImportError(400, 'Invalid batch');
+      const entries = keys.map(key => catalogs.get(key));
+      if (entries.some(e => !e || e.source.signal.aborted)) throw new ImportError(410, 'Scan expired');
+      const created = new Map();
+      for (const entry of entries) entry.created = created;
+      return {};
+    });
     for (const operation of ['select','selected','finishProject','finishBatch']) {
       register('/scan/' + operation, 'POST', async request => {
         const body = await requestBody(request);
         const entry = catalogs.get(body.key);
         if (!entry || entry.source.signal.aborted) throw new ImportError(410, 'Scan expired. Reopen the import dialog.');
         entry.used = Date.now();
-        if (operation === 'selected') return { rows: entry.catalog.selected(body.after || 0, body.project) };
-        if (operation === 'select') entry.catalog.select(body);
+        if (operation === 'selected') {
+          const rows = entry.catalog.selected(body.after || 0, body.project);
+          if (body.project == null) for (const row of rows) row.target = entry.plans.get(row.path)?.target;
+          return { rows };
+        }
+        if (operation === 'select') {
+          if (body.historyPath !== undefined) {
+            const plan = entry.plans.get(body.historyPath);
+            if ((!plan || plan.missing) && typeof body.historyPath === 'string' && isAbsolute(body.historyPath)) entry.catalog.allowHistory(body.historyPath, body.enabled === true);
+          } else if (body.destination !== undefined) {
+            const target = requiredString(body.destination, 'destination');
+            const choices = choicesFor(body.overrides);
+            // An override can be known from another provider before this one
+            // discovers the directory. Save that choice just like a child click.
+            const previous = entry.targetPicks.get(target);
+            const preserved = new Map();
+            for (const [path, destination] of choices) {
+              if (destination === target) entry.catalog.select({ group:path, checked:body.checked });
+              else preserved.set(path, inheritedPick(previous, path));
+            }
+            entry.targetPicks.set(target, { checked:body.checked === true, preserved });
+            for (const [path, plan] of entry.plans) {
+              if (!choices.has(path) && plan.target === target) entry.catalog.select({ group:path, checked:body.checked });
+            }
+          } else {
+            if (body.group == null && body.session == null && body.project == null) entry.targetPicks.clear();
+            entry.catalog.select(body);
+          }
+        }
         if (operation === 'finishProject') entry.catalog.finishProject(body.project);
-        if (operation === 'finishBatch') entry.catalog.finishBatch();
+        if (operation === 'finishBatch') {
+          delete entry.created;
+          entry.catalog.finishBatch();
+        }
         return {};
       });
     }
     register('/scan/view', 'POST', async request => {
-      const { keys, pane, showInvalid, cursor } = await requestBody(request);
+      const { keys, pane, showInvalid, hideImported, cursor, overrides = [], collapsed = [] } = await requestBody(request);
       if (!Array.isArray(keys) || keys.length > 64 || !['projects','sessions','summary'].includes(pane) ||
           (cursor != null && (typeof cursor.path !== 'string' || (cursor.id !== undefined &&
             (pane !== 'sessions' || typeof cursor.id !== 'string' || typeof cursor.source !== 'string' ||
@@ -760,7 +849,22 @@ export function apply(ctx) {
       }
       const entries = [...new Set(keys)].map(key => catalogs.get(key));
       if (entries.some(e => !e || e.source.signal.aborted)) throw new ImportError(410, 'Scan expired');
-      return pane === 'summary' ? selectionSummary(entries) : cursorWindow(entries, {pane, showInvalid, cursor});
+      const signature = JSON.stringify([keys, entries.map(e => e.catalog.status().revision), overrides, !!showInvalid]);
+      if (treeCache?.signature !== signature) {
+        treeCache = { signature, tree:projectTree(entries, choicesFor(overrides), showInvalid) };
+      }
+      const { tree } = treeCache;
+      if (pane === 'sessions') return cursorWindow(entries, {pane, cursor, tree, hideImported:hideImported === true});
+      if (pane === 'summary') return { ...tree.summary, destinations:tree.summary.chosen };
+      if (!Array.isArray(collapsed) || collapsed.some(path => typeof path !== 'string')) {
+        throw new ImportError(400, 'Invalid collapsed projects.');
+      }
+      const layout = JSON.stringify(collapsed);
+      if (treeCache.layout !== layout) {
+        treeCache.layout = layout;
+        treeCache.page = tree.window(new Set(collapsed));
+      }
+      return treeCache.page(cursor);
     });
     register('/scan', 'GET', async request => {
       const params = new URL(request.url).searchParams;
@@ -775,17 +879,28 @@ export function apply(ctx) {
         if (params.get('resume') === '1') throw new ImportError(410, 'Scan expired. Reopen the import dialog.');
         if (catalogs.size >= 64) throw new ImportError(429, 'Too many open scans');
         const registered = new Set(ctx.get('workspaceRegistry')?.list().map(w => w.path));
+        const boundaries = [...registered];
         const workspace = workspaceId === null ? null : ctx.get('workspaceRegistry')?.get(workspaceId);
         if (workspaceId !== null && !workspace) throw new ImportError(404, 'The destination workspace is unavailable.');
+        const plans = new Map();
+        const targetPicks = new Map();
         const catalog = createCatalog(source, async p => {
           const path = await localDirectory(p.path);
-          if (workspace && path !== workspace.path) return null;
-          return { ...p, path: path || p.path || p.id, invalid: !path, existing: registered.has(path) };
+          if (!path && typeof p.path === 'string' && isAbsolute(p.path)) plans.set(p.path, { missing:true, target:p.path, candidates:[] });
+          if (path && !plans.has(path)) plans.set(path, await groupingFor(path, boundaries, source.signal));
+          if (workspace && plans.get(path)?.target !== workspace.path) return null;
+          const pick = targetPicks.get(plans.get(path)?.target);
+          return { ...p, path: path || p.path || p.id, invalid: !path, existing: registered.has(path),
+            initialPick: inheritedPick(pick, path) };
         }, raw => {
           const row = normalizeSummary(raw);
-          return index.findSessionId(source.providerId, [row.id, row.externalSessionId]) ? null : row;
+          const ids = [row.externalSessionId, row.id];
+          const importedId = index.findSessionId(source.providerId, ids, true);
+          if (importedId) return { ...row, importedId };
+          // Native DSH bindings without an import record stay out of the importer.
+          return index.findSessionId(source.providerId, ids) ? null : row;
         }, lifetime.signal);
-        entry = { catalog, source, workspaceId };
+        entry = { catalog, source, workspaceId, plans, targetPicks };
         catalogs.set(key, entry);
         void catalog.start(signal => index.sync(signal));
       }
@@ -797,6 +912,8 @@ export function apply(ctx) {
       };
       if (params.get('status') === '1') {
         const status = entry.catalog.status();
+        // A destination selection can precede the first project in this scan.
+        if (!status.done && !status.bulk) status.bulk = [...entry.targetPicks.values()].some(pick => pick.checked || [...pick.preserved.values()].includes(true));
         return params.get('revision') === status.revision ? {done: status.done, unchanged:true} : status;
       }
       return entry.catalog.read({
@@ -856,16 +973,32 @@ export function apply(ctx) {
         const entry = catalogs.get(body.key);
         const project = entry?.source === source && entry.catalog.project(requiredString(body.projectId, 'project ID'));
         if (!project || !entry.catalog.isSelected(project.id, sessionId)) throw new ImportError(400, 'Select a session to import.');
-        const path = await localDirectory(project.path);
-        if (!path) throw new ImportError(400, 'The source directory is unavailable.', 'invalid-path');
-        if (!ctx.get('workspaceRegistry')) throw new ImportError(503, 'The Harness workspace registry is unavailable.');
-        if (entry.workspaceId !== null) {
-          const workspace = ctx.get('workspaceRegistry').get(entry.workspaceId);
-          if (!workspace || workspace.path !== path) throw new ImportError(409, 'The destination workspace has changed.');
-          const result = await importSession(source, sessionId, workspace, signal);
+        const path = project.path;
+        const actual = await localDirectory(path);
+        const registry = ctx.get('workspaceRegistry');
+        if (!registry) throw new ImportError(503, 'The Harness workspace registry is unavailable.');
+        const plan = entry.plans.get(path);
+        const target = body.target ?? plan?.target;
+        const changed = () => new ImportError(409, 'Project changed. Reopen the import dialog.', 'project-changed');
+        if (!plan || !target || await localDirectory(target) !== target) throw changed();
+        if (plan.missing ? actual || !body.manual || !body.workspaceId : actual !== path) throw changed();
+        const workspace = await registry.resolveByPath(target);
+        if (body.workspaceId && workspace?.id !== body.workspaceId) throw changed();
+        if (target !== path && !plan.missing) {
+          const boundaries = registry.list().filter(w => entry.created?.get(w.path) !== w.id);
+          const fresh = await groupingFor(path, boundaries.map(w => w.path), signal);
+          if (fresh.root !== plan.root || fresh.main !== plan.main) throw changed();
+          if (!body.manual && (target !== plan.target || fresh.target !== target)) throw changed();
+          if (body.manual && !workspace && !fresh.candidates.includes(target)) throw changed();
+        }
+        if (entry.workspaceId !== null && workspace?.id !== entry.workspaceId) throw changed();
+        if (workspace) {
+          const result = await importSession(source, sessionId, workspace, signal, undefined, { path, missing:plan.missing });
           return { ...result, workspaceId: workspace.id, reusedWorkspace: true };
         }
-        return importSession(source, sessionId, undefined, signal, { path, title: project.title });
+        return importSession(source, sessionId, undefined, signal, {
+          path: target, title: target === path ? project.title : basename(target), created:entry.created,
+        }, { path });
       }
       const workspace = body.workspaceId === undefined ? undefined
         : ctx.get('workspaceRegistry')?.get(requiredString(body.workspaceId, 'workspace ID'));
