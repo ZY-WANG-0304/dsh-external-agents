@@ -466,14 +466,17 @@ test('ExternalAgentsService persists provider config overrides and hot-toggles L
     assert.deepEqual(ext1.getDisplaySettings(), {
       replyBadgePlacement: 'turn-tail-top',
       showNativeReplyBadge: true,
+      useEngineRunningIcon: true,
     });
     const updatedDisplay = ext1.updateDisplaySettings({
       replyBadgePlacement: 'assistant-actions',
       showNativeReplyBadge: false,
+      useEngineRunningIcon: false,
     });
     assert.deepEqual(updatedDisplay, {
       replyBadgePlacement: 'assistant-actions',
       showNativeReplyBadge: false,
+      useEngineRunningIcon: false,
     });
     ext1.updateDriverConfig('mock-cli', { exposeUnavailable: true });
     ext1.moveDriver('mock-cli', 'other', 'before');
@@ -481,6 +484,7 @@ test('ExternalAgentsService persists provider config overrides and hot-toggles L
     assert.deepEqual(ext1.getDisplaySettings(), {
       replyBadgePlacement: 'assistant-actions',
       showNativeReplyBadge: false,
+      useEngineRunningIcon: false,
     });
 
     await ctx1.fiber.dispose();
@@ -501,6 +505,7 @@ test('ExternalAgentsService persists provider config overrides and hot-toggles L
     assert.deepEqual(ext2.getDisplaySettings(), {
       replyBadgePlacement: 'assistant-actions',
       showNativeReplyBadge: false,
+      useEngineRunningIcon: false,
     });
     await ctx2.fiber.dispose();
   } finally {
