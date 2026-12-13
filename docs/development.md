@@ -40,7 +40,7 @@ ELECTRON_RUN_AS_NODE=1 "/Applications/DeepSeek Harness.app/Contents/MacOS/DeepSe
 
 Register a history adapter alongside your driver. The adapter follows the calling Cordis plugin's lifetime. The dialog scans enabled sources progressively, caches summaries in temporary SQLite storage, and requests full conversations on import.
 
-For streaming discovery, implement `scan({ signal, emit })` and await `emit(project, sessionSummary)` for each session or `emit(project)` for an empty project. Otherwise, the importer uses the listing methods below.
+Registration requires `listProjects`, `listSessions`, and `readSession`. For streaming discovery, you can also implement `scan({ signal, emit })` and await `emit(project, sessionSummary)` for each session or `emit(project)` for an empty project. When present, `scan` replaces calls to the two listing methods during discovery.
 
 ```js
 ctx.externalAgents.registerSessionImporter({
@@ -64,6 +64,8 @@ ctx.externalAgents.registerSessionImporter({
 });
 ```
 
-Use a stable `sourceId` for each provider installation or account. Project IDs, session IDs, and pagination cursors are opaque strings. Session IDs are unique within a source. Use the original absolute working directory for both project `path` and session `cwd`, even when several directories share a destination. If `id` encodes a lookup key, return the native thread ID as `externalSessionId` in both summaries and snapshots for deduplication and resume. It defaults to `id` in the snapshot.
+Use a stable `sourceId` for each provider installation or account. Project IDs, session IDs, and pagination cursors are opaque strings. Deduplication checks both `id` and `externalSessionId` under the same `providerId`, regardless of `sourceId`. Keep both identifiers unique across all sources for that provider. A collision can make a different session appear already imported.
+
+Use the original absolute working directory for both project `path` and session `cwd`, even when several directories share a destination. If `id` encodes a lookup key, return the native thread ID as `externalSessionId` in both summaries and snapshots for deduplication and resume. It defaults to `id` in the snapshot.
 
 Return messages in conversation order. Use `{ role: 'user' | 'assistant', text }` for plain text or `blocks` to preserve reasoning, tool calls, and tool results. Resolve provider-specific history formats in the adapter. The [Yi adapter](https://github.com/ZY-WANG-0304/dsh-external-agent-yi) uses the local app-server as its source.
