@@ -2590,3 +2590,31 @@ test('import batches preserve the final records together and stop on cancellatio
   controller.abort();
   assert.throws(() => interrupted.next(), { name: 'AbortError' });
 });
+
+test('restart client requests one localized native success toast on activation', () => {
+  const source = readFileSync(new URL('../packages/dsh-external-agents/client.js', import.meta.url), 'utf8');
+  let client;
+  new Function('window', source)({
+    __ModuleLoader__: { load({ id, factory }) {
+      assert.equal(id, 'dsh-external-agents');
+      client = factory();
+    } },
+  });
+  assert.deepEqual(client.inject, ['locale', 'contextMenus']);
+  for (const [language, expected] of [
+    ['zh', 'External Agents 已安装，重启 DSH 后生效。'],
+    ['en', 'External Agents installed. Restart DSH to activate.'],
+  ]) {
+    const dictionaries = new Map();
+    const notices = [];
+    client.apply({
+      effect: fn => fn(),
+      locale: {
+        register: (key, messages) => dictionaries.set(key, messages),
+        bind: key => id => dictionaries.get(key)[language][id],
+      },
+      contextMenus: { notify: (...args) => notices.push(args) },
+    });
+    assert.deepEqual(notices, [[expected, true]]);
+  }
+});

@@ -209,6 +209,12 @@ export class HybridAgentLoop extends Service {
   });
 
   constructor(ctx, config) {
+    // A manual row toggle can override disabled: !!js before the first restart.
+    // Leave the native loop in charge. Service registers immediately in super().
+    const started = ctx.get('profileContext')?.startedBundles;
+    if (started && !started.includes('dsh-external-agents') && ctx.get('agentLoop')) {
+      return {};
+    }
     super(ctx, 'agentLoop');
     this.config = {
       agents: applyLauncherIdentities(config.agents ?? [], ctx.get(CONFIGURED_AGENT_IDENTITIES_KEY)),
