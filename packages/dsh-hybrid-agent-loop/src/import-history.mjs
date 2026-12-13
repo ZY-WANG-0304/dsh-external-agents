@@ -1,4 +1,5 @@
 import { link, mkdir, mkdtemp, open, rm } from 'node:fs/promises';
+import { setTimeout as delay } from 'node:timers/promises';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 
 const MAX_EVENTS = 256;
@@ -25,31 +26,66 @@ export function* importBatches(events, historyLength, signal) {
   yield events.slice(start);
 }
 
+// Session IDs are global across workspace directories. Serialize the final
+// existence check and publication across DSH processes sharing this root.
+// SQLite releases its write lock on close or process exit, including crashes.
+async function publish(root, signal, action) {
+  const { DatabaseSync } = await import('node:sqlite');
+  const db = new DatabaseSync(join(root, '.import-staging', 'publish.sqlite'));
+  try {
+    const deadline = performance.now() + 10000;
+    for (;;) {
+      signal.throwIfAborted();
+      try {
+        db.exec('BEGIN IMMEDIATE');
+        break;
+      } catch (error) {
+        if (error.errcode !== 5 || performance.now() >= deadline) throw error; // SQLITE_BUSY
+        await delay(20, undefined, { signal });
+      }
+    }
+    return await action();
+  } finally {
+    db.close();
+  }
+}
+
 // The JSONL backend publishes its first append. Keep multi-batch writes in a
 // separate backend until the complete artifact can be linked without overwrite.
-// Other backends and small imports retain DSH's single-append creation path.
+// Other backends retain DSH's single-append creation path.
 export async function stageImportHistory(persistence, session, historyLength, signal) {
   if (persistence?.name !== 'session-persistence-jsonl') return;
   const events = session.snapshotEvents();
   const iterator = importBatches(events, historyLength, signal);
   const first = iterator.next().value;
-  if (first.length === events.length) return;
-
-  const { Context } = await import('@deepseek-ai/cordis');
-  const jsonl = await import('@deepseek-ai/dsh-session-persistence-jsonl');
   const root = resolve(persistence.config.root);
   // Keep temporary artifacts below the two levels scanned by the live backend.
   const staging = join(root, '.import-staging', 'pending');
   await mkdir(staging, { recursive: true, mode: 0o700 });
+  const options = { inheritedEventCount: session.inheritedEventCount, signal };
+  if (first.length === events.length) {
+    return publish(root, signal, async () => {
+      // create() checks every project for this ID before claiming it.
+      const handle = await persistence.create(session.header, options);
+      try {
+        await handle.append(first, { signal });
+        return { handle, storedCount: events.length };
+      } catch (error) {
+        await handle.close();
+        throw error;
+      }
+    });
+  }
+
+  const { Context } = await import('@deepseek-ai/cordis');
+  const jsonl = await import('@deepseek-ai/dsh-session-persistence-jsonl');
   const temp = await mkdtemp(join(staging, 'batch-'));
   try {
     const ctx = new Context();
     let location;
     try {
       await ctx.plugin(jsonl, { root: temp, compression: persistence.config.compression }).await();
-      const handle = await ctx.sessionPersistence.create(session.header, {
-        inheritedEventCount: session.inheritedEventCount, signal,
-      });
+      const handle = await ctx.sessionPersistence.create(session.header, options);
       try {
         await handle.append(first, { signal });
         for (const batch of iterator) await handle.append(batch, { signal });
@@ -65,8 +101,11 @@ export async function stageImportHistory(persistence, session, historyLength, si
     if (path.split(sep).length !== 3 || path.startsWith('..')) throw new Error('Unexpected JSONL session path');
     const target = join(root, path);
     await mkdir(dirname(target), { recursive: true, mode: 0o700 });
-    signal.throwIfAborted();
-    await link(location.path, target);
+    await publish(root, signal, async () => {
+      if (await persistence.stat(session.header.id, { signal })) throw new Error('Session already exists');
+      signal.throwIfAborted();
+      await link(location.path, target);
+    });
     if (process.platform !== 'win32') {
       const sessionDir = dirname(target);
       for (const path of [sessionDir, dirname(sessionDir), root]) {

@@ -1167,3 +1167,36 @@ test('DSH web-app bridges PTC tools and imports provider history through the bun
     rmSync(tempRoot, { recursive: true, force: true });
   }
 });
+
+test('two JSONL stores importing one session into different workspaces publish only one global ID', async () => {
+  const { Context } = await import('@deepseek-ai/cordis');
+  const { Session } = await import('@deepseek-ai/dsh-session');
+  const jsonl = await import('@deepseek-ai/dsh-session-persistence-jsonl');
+  const { stageImportHistory } = await import('../packages/dsh-hybrid-agent-loop/src/import-history.mjs');
+  const root = mkdtempSync(join(tmpdir(), 'dsh-import-race-'));
+  const stores = [new Context(), new Context()];
+  const id = SessionId('session-import-race');
+  try {
+    for (const ctx of stores) await ctx.plugin(jsonl, { root }).await();
+    const results = await Promise.allSettled(stores.map((ctx, i) => {
+      const session = Session.create(id);
+      for (let n = 0; n < 260; n++) session.append('session/title', {
+        title: String(n), source: { kind:'user' }, messageSeqs: [],
+      });
+      return stageImportHistory(ctx.sessionPersistence, {
+        header: { ...session.header, cwd: join(root, 'workspace-' + i) },
+        inheritedEventCount: session.inheritedEventCount,
+        snapshotEvents: () => session.snapshotEvents(),
+      }, 259, new AbortController().signal);
+    }));
+    for (const ctx of stores) {
+      assert.deepEqual((await ctx.sessionPersistence.list()).map(entry => entry.header.id), [id]);
+      assert.equal((await ctx.sessionPersistence.stat(id)).header.id, id);
+    }
+    assert.equal(results.filter(r => r.status === 'fulfilled').length, 1);
+    assert.match(results.find(r => r.status === 'rejected').reason.message, /already exists/i);
+  } finally {
+    for (const ctx of stores) await ctx.fiber.dispose();
+    rmSync(root, { recursive:true, force:true });
+  }
+});
