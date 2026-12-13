@@ -246,7 +246,7 @@ window.__ModuleLoader__.load({
       const id = useId();
       const plan = group.plan;
       const target = value ?? plan.target;
-      const keep = target === group.path ? t('Keep original group', '保留原分组') : t('Restore as separate project', '还原为独立项目');
+      const keep = target === group.path ? t('Keep as separate workspace', '保持独立工作区') : t('Use as separate workspace', '作为独立工作区');
       const name = path => workspaces.find(w => w.path === path)?.title || path.split(/[\\/]/).pop() || path;
       const others = workspaces.map(w => w.path).filter(path => path !== group.path && !plan.candidates.includes(path));
       if (target === group.path && !plan.candidates.length && !others.length) return null;
@@ -290,10 +290,10 @@ window.__ModuleLoader__.load({
         h('div',{popover:'auto',ref:menu,id,className:'dsh-import-menu'},
           option(group.path),
           (plan.candidates.length > 0 || others.length > 0) && h('div', { className: 'dsh-import-menu-sep', role: 'separator' }),
-          plan.candidates.length > 0 && h('strong',null,t('Related workspaces','关联工作区')),
+          plan.candidates.length > 0 && h('strong',null,t('Group into related workspace','归入关联工作区')),
           plan.candidates.map(option),
           plan.candidates.length > 0 && others.length > 0 && h('div', { className: 'dsh-import-menu-sep', role: 'separator' }),
-          others.length > 0 && h('strong',null,plan.candidates.length > 0 ? t('Other workspaces','其他工作区') : t('Move to workspace','归入工作区')),
+          others.length > 0 && h('strong',null,plan.candidates.length > 0 ? t('Group into another workspace','归入其他工作区') : t('Group into workspace','归入工作区')),
           others.map(option)));
     }
 
