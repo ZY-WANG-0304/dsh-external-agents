@@ -15,6 +15,12 @@ import {
 import { createAntigravityDriver } from '../packages/dsh-external-agent-providers/src/drivers/antigravity.mjs';
 import { createClaudeDriver } from '../packages/dsh-external-agent-providers/src/drivers/claude.mjs';
 import { createCodexDriver } from '../packages/dsh-external-agent-providers/src/drivers/codex.mjs';
+import {
+  inspectAntigravityNativeContext,
+  inspectClaudeNativeContext,
+  inspectCodexNativeContext,
+  parseCodexMcpServerNames,
+} from '../packages/dsh-external-agent-providers/src/native-context.mjs';
 import { createAntigravitySessionImporter } from '../packages/dsh-external-agent-providers/src/importers/antigravity.mjs';
 import { createClaudeSessionImporter } from '../packages/dsh-external-agent-providers/src/importers/claude.mjs';
 import { createCodexSessionImporter } from '../packages/dsh-external-agent-providers/src/importers/codex.mjs';
@@ -24,6 +30,7 @@ import {
   DEFAULT_EXCLUDED_TOOLS,
   buildBridgedToolCatalog,
   formatDshToolResultForMcp,
+  parseMcpServerName,
   sanitizeMcpToolName,
   shouldBridgeTool,
 } from '../packages/dsh-external-host-bridge/src/tool-filter.mjs';
@@ -204,6 +211,25 @@ test('tool-filter enforces default exclusions, category switches, include/exclud
   assert.equal(shouldBridgeTool('plugin_manager', { planMode: true, includeTools: ['plugin_manager'] }), false);
   assert.equal(shouldBridgeTool('skill', { planMode: true, excludeTools: ['skill'] }), false);
 
+  // Native MCP server deduplication (hyphen/underscore normalized, includeTools still wins)
+  assert.equal(parseMcpServerName('mcp__trace-canvas__list_threads'), 'trace-canvas');
+  assert.equal(parseMcpServerName('plugin_manager'), null);
+  assert.equal(
+    shouldBridgeTool('mcp__trace_canvas__list_threads', { nativeMcpServers: ['trace-canvas'] }),
+    false,
+  );
+  assert.equal(
+    shouldBridgeTool('mcp__openmotion__create_project', { nativeMcpServers: ['trace-canvas'] }),
+    true,
+  );
+  assert.equal(
+    shouldBridgeTool('mcp__trace_canvas__list_threads', {
+      nativeMcpServers: ['trace-canvas'],
+      includeTools: ['mcp__trace_canvas__*'],
+    }),
+    true,
+  );
+
   // Name sanitization & collision avoidance
   const used = new Set();
   const first = sanitizeMcpToolName('vendor.tool:run', used);
@@ -231,6 +257,7 @@ test('zero-@deepseek-ai driver modules and runtime-kit have no DSH core imports 
   const zeroDshFiles = [
     '../packages/dsh-external-agent-providers/src/runtime-kit.mjs',
     '../packages/dsh-external-agent-providers/src/activity.mjs',
+    '../packages/dsh-external-agent-providers/src/native-context.mjs',
     '../packages/dsh-external-agent-providers/src/drivers/codex.mjs',
     '../packages/dsh-external-agent-providers/src/drivers/claude.mjs',
     '../packages/dsh-external-agent-providers/src/drivers/antigravity.mjs',
@@ -293,6 +320,92 @@ test('zero-@deepseek-ai driver modules and runtime-kit have no DSH core imports 
       { id: 'antigravity', modalities: ['text', 'image'] },
     ],
   );
+  for (const drv of drivers) {
+    assert.equal(typeof drv.inspectNativeContext, 'function', `${drv.id} should expose inspectNativeContext`);
+  }
+});
+
+test('native-context inspects Codex, Claude, and Antigravity MCP servers and skills without DSH imports', () => {
+  const tempRoot = mkdtempSync(join(tmpdir(), 'dsh-native-ctx-'));
+  try {
+    const homeDir = join(tempRoot, 'home');
+    const cwd = join(tempRoot, 'workspace', 'sub');
+    mkdirSync(join(homeDir, '.codex', 'skills', 'codex-only'), { recursive: true });
+    mkdirSync(join(homeDir, '.codex', 'skills', '.system', 'imagegen'), { recursive: true });
+    mkdirSync(join(homeDir, '.agents', 'skills', 'shared-skill'), { recursive: true });
+    mkdirSync(join(homeDir, '.claude', 'skills', 'claude-only'), { recursive: true });
+    mkdirSync(join(homeDir, '.gemini', 'config', 'skills', 'agy-only'), { recursive: true });
+    mkdirSync(join(cwd, '.codex'), { recursive: true });
+    mkdirSync(join(cwd, '.claude'), { recursive: true });
+
+    writeFileSync(
+      join(homeDir, '.codex', 'skills', 'codex-only', 'SKILL.md'),
+      '---\nname: codex-frontmatter-name\n---\n# body\n',
+    );
+    writeFileSync(join(homeDir, '.codex', 'skills', '.system', 'imagegen', 'SKILL.md'), '# imagegen\n');
+    writeFileSync(join(homeDir, '.agents', 'skills', 'shared-skill', 'SKILL.md'), '# shared\n');
+    writeFileSync(join(homeDir, '.claude', 'skills', 'claude-only', 'SKILL.md'), '# claude\n');
+    writeFileSync(join(homeDir, '.gemini', 'config', 'skills', 'agy-only', 'SKILL.md'), '# agy\n');
+
+    writeFileSync(
+      join(homeDir, '.codex', 'config.toml'),
+      [
+        '[mcp_servers.everme]',
+        'command = "everme"',
+        '[mcp_servers.everme.env]',
+        'FOO = "bar"',
+        '[mcp_servers."trace-canvas"]',
+        'command = "tc"',
+        '[mcp_servers.disabled_srv]',
+        'enabled = false',
+      ].join('\n'),
+    );
+    writeFileSync(
+      join(cwd, '.codex', 'config.toml'),
+      '[mcp_servers.local_codex_srv]\ncommand = "local"\n',
+    );
+
+    assert.deepEqual(
+      parseCodexMcpServerNames(readFileSync(join(homeDir, '.codex', 'config.toml'), 'utf8')).sort(),
+      ['everme', 'trace-canvas'],
+    );
+
+    const codexCtx = inspectCodexNativeContext({ homeDir, codexHome: join(homeDir, '.codex'), cwd });
+    assert.deepEqual(codexCtx.mcpServers.sort(), ['everme', 'local_codex_srv', 'trace-canvas']);
+    assert.deepEqual(codexCtx.skillNames.sort(), ['codex-frontmatter-name', 'imagegen', 'shared-skill']);
+
+    writeFileSync(
+      join(homeDir, '.claude.json'),
+      JSON.stringify({
+        mcpServers: {
+          'trace-canvas': { command: 'tc' },
+          off_srv: { command: 'off', disabled: true },
+        },
+        projects: {
+          [join(tempRoot, 'workspace')]: {
+            mcpServers: { proj_mcp: { command: 'proj' } },
+          },
+        },
+      }),
+    );
+    writeFileSync(
+      join(cwd, '.mcp.json'),
+      JSON.stringify({ mcpServers: { cwd_mcp: { command: 'cwd' } } }),
+    );
+    const claudeCtx = inspectClaudeNativeContext({ homeDir, claudeHome: join(homeDir, '.claude'), cwd });
+    assert.deepEqual(claudeCtx.mcpServers.sort(), ['cwd_mcp', 'proj_mcp', 'trace-canvas']);
+    assert.deepEqual(claudeCtx.skillNames.sort(), ['claude-only', 'shared-skill']);
+
+    writeFileSync(
+      join(homeDir, '.gemini', 'config', 'mcp_config.json'),
+      JSON.stringify({ mcpServers: { agy_mcp: { command: 'agy' } } }),
+    );
+    const agyCtx = inspectAntigravityNativeContext({ homeDir, geminiHome: join(homeDir, '.gemini'), cwd });
+    assert.deepEqual(agyCtx.mcpServers.sort(), ['agy_mcp']);
+    assert.deepEqual(agyCtx.skillNames.sort(), ['agy-only', 'shared-skill']);
+  } finally {
+    rmSync(tempRoot, { recursive: true, force: true });
+  }
 });
 
 test('Codex, Claude, and Antigravity drivers map permission modes, planMode, systemPromptAppend, and suppress duplicate dsh_host approvals', async () => {

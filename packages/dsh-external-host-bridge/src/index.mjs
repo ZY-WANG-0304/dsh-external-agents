@@ -365,6 +365,29 @@ export class ExternalHostBridgeService extends Service {
   }
 
   /**
+   * Inspect the active external driver's native MCP servers and skills for a session.
+   * @param {any} parentAgent
+   * @param {string} cwd
+   */
+  async resolveDriverNativeContext(parentAgent, cwd) {
+    const providerId = parentAgent?.model?.current?.()?.provider;
+    if (!providerId) return null;
+    const externalAgents = this.hostCtx.get?.('externalAgents');
+    const driver = externalAgents?.getDriverByProvider?.(providerId);
+    if (!driver || typeof driver.inspectNativeContext !== 'function') return null;
+    try {
+      const inspected = await driver.inspectNativeContext({ cwd });
+      if (!inspected || typeof inspected !== 'object') return null;
+      return {
+        mcpServers: Array.isArray(inspected.mcpServers) ? inspected.mcpServers : [],
+        skillNames: Array.isArray(inspected.skillNames) ? inspected.skillNames : [],
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  /**
    * Inspect the real candidate DSH tools currently bridgeable for a live session.
    * Respects the session's active Preset (`minimal` supports none) and Plan mode.
    * @param {string} sessionId
@@ -383,6 +406,12 @@ export class ExternalHostBridgeService extends Service {
     if (!toolsService) {
       return { tools: [], presetId, planMode, hostContextSupported, hostContextPreview: '' };
     }
+    const cwd =
+      (session && this.hostCtx.get('workingDirectory')?.get(session)) ||
+      (typeof parentAgent.workingDirectory?.current === 'function' && parentAgent.workingDirectory.current()) ||
+      session?.header?.cwd ||
+      process.cwd();
+    const nativeContext = await this.resolveDriverNativeContext(parentAgent, cwd);
 
     let toolSet = undefined;
     let schemas = [];
@@ -410,6 +439,7 @@ export class ExternalHostBridgeService extends Service {
 
       const catalog = buildBridgedToolCatalog(schemas, {
         ...this.config,
+        nativeMcpServers: nativeContext?.mcpServers,
         planMode,
       });
       const schemaByName = new Map();
@@ -449,11 +479,6 @@ export class ExternalHostBridgeService extends Service {
             activeMcpTools.push(mcpTool);
           }
         }
-        const cwd =
-          (session && this.hostCtx.get('workingDirectory')?.get(session)) ||
-          (typeof parentAgent.workingDirectory?.current === 'function' && parentAgent.workingDirectory.current()) ||
-          session?.header?.cwd ||
-          process.cwd();
         const permission =
           (typeof parentAgent.permission?.current === 'function' && parentAgent.permission.current()) ||
           session?.header?.permission ||
@@ -474,6 +499,7 @@ export class ExternalHostBridgeService extends Service {
           dshToMcp: activeDshToMcp,
           mcpServerName: HOST_MCP_SERVER_NAME,
           mcpBridged: driverSupportsMcp && activeMcpTools.length > 0,
+          nativeContext,
         });
       } catch {
         hostContextPreview = '';
@@ -750,9 +776,11 @@ export class ExternalHostBridgeService extends Service {
         ...(Array.isArray(this.config.excludeTools) ? this.config.excludeTools : []),
         ...sessionState.disabledTools,
       ];
+      const nativeContext = turnContext.nativeContext ?? null;
       const catalog = buildBridgedToolCatalog(schemas, {
         ...this.config,
         excludeTools: mergedExcludeTools,
+        nativeMcpServers: nativeContext?.mcpServers,
         planMode: Boolean(turnContext.planMode),
       });
       const canBridgeMcp =
@@ -783,6 +811,7 @@ export class ExternalHostBridgeService extends Service {
             dshToMcp: catalog.dshToMcp,
             mcpServerName: HOST_MCP_SERVER_NAME,
             mcpBridged: Boolean(bridgeHandle),
+            nativeContext,
           })
         : '';
 

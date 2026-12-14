@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { claudeActivity } from '../activity.mjs';
+import { inspectClaudeNativeContext } from '../native-context.mjs';
 import {
   findBinaryExecutable,
   searchPaths,
@@ -233,6 +234,9 @@ export function createClaudeDriver(options = {}) {
       available ? 'Local CLI (claude)' : 'Local CLI (claude — not installed)',
     discoverModels({ onUpdate, onDone }) {
       return probeClaudeModels(resolveBinary, onUpdate, onDone);
+    },
+    inspectNativeContext({ cwd } = {}) {
+      return inspectClaudeNativeContext({ cwd });
     },
     startTurn(input, sink) {
       const binary = resolveBinary();

@@ -1161,6 +1161,20 @@ test('dsh_host dynamically bridges Preset/custom tools, skips minimal preset, ex
         output: textOutput,
         execute: async ({ query }) => ({ text: `session_search:${query}` }),
       });
+      ctx.tools.register({
+        name: 'mcp__trace_canvas__list_threads',
+        description: 'Duplicate MCP tool already connected natively by Driver A',
+        parameters: { type: 'object', properties: {}, additionalProperties: false },
+        output: textOutput,
+        execute: async () => ({ text: 'trace_canvas:ok' }),
+      });
+      ctx.tools.register({
+        name: 'mcp__dsh_only__ping',
+        description: 'DSH-only MCP tool not connected natively by Driver A',
+        parameters: { type: 'object', properties: {}, additionalProperties: false },
+        output: textOutput,
+        execute: async () => ({ text: 'dsh_only:pong' }),
+      });
       const customToolCalls = [];
       ctx.tools.register({
         name: 'acme.deploy:prod',
@@ -1183,9 +1197,16 @@ test('dsh_host dynamically bridges Preset/custom tools, skips minimal preset, ex
       let planActive = false;
       let activePreset = 'standard';
       ctx.provide('skills', {
-        list: async () => [
-          { name: 'dsh-doc', description: 'Search and read DeepSeek Harness documentation' },
-        ],
+        list: async () => {
+          const items = [
+            { name: 'dsh-doc', description: 'Search and read DeepSeek Harness documentation' },
+            { name: 'native-shared-skill', description: 'SHOULD_BE_DEDUPED_BY_NATIVE_CONTEXT' },
+          ];
+          for (let idx = 1; idx <= 35; idx += 1) {
+            items.push({ name: `dsh-extra-skill-${idx}`, description: `Extra DSH skill ${idx}` });
+          }
+          return items;
+        },
       });
       ctx.provide('planMode', {
         selectedActive: () => planActive,
@@ -1232,6 +1253,16 @@ test('dsh_host dynamically bridges Preset/custom tools, skips minimal preset, ex
         order: 35,
         text: 'Use session_search to inspect past DSH sessions.',
       });
+      ctx.systemPrompt.section({
+        name: 'mcp:trace-canvas',
+        order: 36,
+        text: 'SHOULD_NOT_LEAK_DEDUPED_NATIVE_MCP',
+      });
+      ctx.systemPrompt.section({
+        name: 'mcp:dsh-only',
+        order: 37,
+        text: 'Use dsh-only MCP for host-only operations.',
+      });
 
       const nativeApprovals = [];
       ctx.on('approval/request', async (req) => {
@@ -1253,6 +1284,12 @@ test('dsh_host dynamically bridges Preset/custom tools, skips minimal preset, ex
             permissions: ['readOnly', 'default', 'full'],
           },
           initialModels: [{ id: 'a-1', name: 'A-1' }],
+          inspectNativeContext() {
+            return {
+              mcpServers: ['trace-canvas'],
+              skillNames: ['native-shared-skill'],
+            };
+          },
           startTurn(input, sink) {
             const done = (async () => {
               let mcpList = null;
@@ -1327,7 +1364,13 @@ test('dsh_host dynamically bridges Preset/custom tools, skips minimal preset, ex
       assert.equal(driverACalls.length, 1);
       assert.equal(driverACalls[0].hasHostMcp, true);
       assert.equal(driverACalls[0].planMode, false);
-      assert.deepEqual(driverACalls[0].mcpList.sort(), ['acme_deploy_prod', 'plugin_manager', 'session_search', 'skill']);
+      assert.deepEqual(driverACalls[0].mcpList.sort(), [
+        'acme_deploy_prod',
+        'mcp__dsh_only__ping',
+        'plugin_manager',
+        'session_search',
+        'skill',
+      ]);
       assert.equal(driverACalls[0].mcpCall?.content?.[0]?.text, 'deployed:canary:allowed-once');
       assert.deepEqual(customToolCalls, ['canary']);
       // Native DSH approval fired exactly once (no double approval)
@@ -1335,9 +1378,14 @@ test('dsh_host dynamically bridges Preset/custom tools, skips minimal preset, ex
       // <dsh-host-environment> delivered via systemPromptAppend (NOT duplicated in user prompt)
       assert.match(driverACalls[0].systemPromptAppend, /<dsh-host-environment>/);
       assert.match(driverACalls[0].systemPromptAppend, /dsh-doc/);
+      assert.match(driverACalls[0].systemPromptAppend, /dsh-extra-skill-35/);
+      assert.doesNotMatch(driverACalls[0].systemPromptAppend, /native-shared-skill/);
+      assert.doesNotMatch(driverACalls[0].systemPromptAppend, /Available `dsh_host` host tools for this turn/);
       assert.match(driverACalls[0].systemPromptAppend, /Test Harness/);
       assert.match(driverACalls[0].systemPromptAppend, /custom:release-policy/);
       assert.match(driverACalls[0].systemPromptAppend, /Use session_search to inspect past DSH sessions/);
+      assert.match(driverACalls[0].systemPromptAppend, /Use dsh-only MCP for host-only operations/);
+      assert.doesNotMatch(driverACalls[0].systemPromptAppend, /SHOULD_NOT_LEAK_DEDUPED_NATIVE_MCP/);
       assert.doesNotMatch(driverACalls[0].systemPromptAppend, /SHOULD_NOT_LEAK_EXCLUDED_BASH_DOC/);
       assert.doesNotMatch(driverACalls[0].systemPromptAppend, /SHOULD_NOT_LEAK_PTC_ONLY/);
       assert.doesNotMatch(driverACalls[0].systemPromptAppend, /SHOULD_NOT_LEAK_PTC_SDK/);

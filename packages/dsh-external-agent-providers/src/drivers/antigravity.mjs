@@ -7,6 +7,7 @@ import { execFile } from 'node:child_process';
 import { readFileSync, statSync } from 'node:fs';
 import { delimiter } from 'node:path';
 import { acpActivity } from '../activity.mjs';
+import { inspectAntigravityNativeContext } from '../native-context.mjs';
 import { findBinaryExecutable, searchPaths, spawnJsonLineProcess } from '../runtime-kit.mjs';
 
 const DEFAULT_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
@@ -207,6 +208,9 @@ export function createAntigravityDriver(options = {}) {
       available ? 'Local CLI (agy)' : 'Local CLI (agy — not installed)',
     discoverModels({ onUpdate, onDone }) {
       return probeAntigravityModels(resolveBinary, onUpdate, onDone);
+    },
+    inspectNativeContext({ cwd } = {}) {
+      return inspectAntigravityNativeContext({ cwd });
     },
     startTurn(input, sink) {
       const binary = resolveBinary();

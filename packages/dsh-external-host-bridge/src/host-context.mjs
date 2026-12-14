@@ -12,6 +12,7 @@
  */
 
 import { PERSONA_PREFIX_SECTION, PERSONA_SUFFIX_SECTION, renderPrompt } from '@deepseek-ai/dsh-system-prompt';
+import { normalizeMcpServerName, parseMcpServerName } from './tool-filter.mjs';
 
 /**
  * DSH system prompt sections that duplicate external CLI built-ins or generic harness
@@ -57,9 +58,30 @@ function isDefaultGenericPersona(text) {
   return GENERIC_PERSONA_PATTERNS.some((pattern) => pattern.test(trimmed));
 }
 
-function shouldSkipSection(name, bridgedDshNames) {
+function collectBridgedMcpServers(bridgedDshNames) {
+  const servers = new Set();
+  for (const name of bridgedDshNames) {
+    const serverName = parseMcpServerName(name);
+    if (serverName) {
+      servers.add(normalizeMcpServerName(serverName));
+    }
+  }
+  return servers;
+}
+
+function shouldSkipSection(name, bridgedDshNames, bridgedMcpServers, nativeMcpServers) {
   if (!name || SKIPPED_SECTION_NAMES.has(name)) return true;
   if (name === PERSONA_PREFIX_SECTION || name === PERSONA_SUFFIX_SECTION) return true;
+  if (name === 'mcp-resource-servers') {
+    return bridgedMcpServers.size === 0;
+  }
+  if (name.startsWith('mcp:')) {
+    const serverKey = normalizeMcpServerName(name.slice('mcp:'.length));
+    if (!serverKey) return true;
+    if (nativeMcpServers.has(serverKey) && !bridgedMcpServers.has(serverKey)) return true;
+    if (bridgedMcpServers.size === 0 || !bridgedMcpServers.has(serverKey)) return true;
+    return false;
+  }
   if (name.startsWith('tool:')) {
     const toolKey = name.slice('tool:'.length);
     // Keep tool-specific sections only if that tool (or a matching prefix like `schedule_` / `goal_`) is bridged.
@@ -99,9 +121,10 @@ function truncateText(text, maxChars) {
  * @param {any} parentAgent
  * @param {any} toolSet
  * @param {Set<string>} bridgedDshNames
+ * @param {Set<string>} nativeMcpServers
  * @param {AbortSignal} signal
  */
-async function collectPresetAndPluginGuidance(hostCtx, parentAgent, toolSet, bridgedDshNames, signal) {
+async function collectPresetAndPluginGuidance(hostCtx, parentAgent, toolSet, bridgedDshNames, nativeMcpServers, signal) {
   const systemPrompt = hostCtx.get?.('systemPrompt');
   if (!systemPrompt || typeof systemPrompt.assemble !== 'function') {
     return { personaParts: [], extraSections: [] };
@@ -116,6 +139,7 @@ async function collectPresetAndPluginGuidance(hostCtx, parentAgent, toolSet, bri
       ...(modelSelection ? { modelSelection } : {}),
       ...(toolSet ? { toolSet } : {}),
     });
+    const bridgedMcpServers = collectBridgedMcpServers(bridgedDshNames);
     const personaParts = [];
     const extraSections = [];
     for (const section of assembly?.sections || []) {
@@ -134,7 +158,7 @@ async function collectPresetAndPluginGuidance(hostCtx, parentAgent, toolSet, bri
         }
         continue;
       }
-      if (!shouldSkipSection(section.name, bridgedDshNames)) {
+      if (!shouldSkipSection(section.name, bridgedDshNames, bridgedMcpServers, nativeMcpServers)) {
         extraSections.push({
           name: section.name,
           text: truncateText(trimmed, 1200),
@@ -152,9 +176,10 @@ async function collectPresetAndPluginGuidance(hostCtx, parentAgent, toolSet, bri
  * @param {any} hostCtx
  * @param {any} parentAgent
  * @param {string} cwd
+ * @param {Set<string>} nativeSkillNames
  * @param {AbortSignal} signal
  */
-async function collectVisibleSkills(hostCtx, parentAgent, cwd, signal) {
+async function collectVisibleSkills(hostCtx, parentAgent, cwd, nativeSkillNames, signal) {
   const presets = hostCtx.get?.('agentPresets');
   const skillRegistry = presets?.serviceFor?.(parentAgent, 'skills') ?? hostCtx.get?.('skills');
   if (!skillRegistry || typeof skillRegistry.list !== 'function') return [];
@@ -162,9 +187,15 @@ async function collectVisibleSkills(hostCtx, parentAgent, cwd, signal) {
     const skills = await skillRegistry.list({ scope: parentAgent, cwd, signal });
     if (!Array.isArray(skills)) return [];
     return skills
-      .filter((item) => item && typeof item.name === 'string' && item.invocation?.modelInvocable !== false)
+      .filter((item) => {
+        if (!item || typeof item.name !== 'string' || item.invocation?.modelInvocable === false) {
+          return false;
+        }
+        const normalized = item.name.trim().toLowerCase();
+        return normalized.length > 0 && !nativeSkillNames.has(normalized);
+      })
       .map((item) => ({
-        name: item.name,
+        name: item.name.trim(),
         description: typeof item.description === 'string' ? item.description.trim() : '',
       }));
   } catch {
@@ -185,6 +216,7 @@ async function collectVisibleSkills(hostCtx, parentAgent, cwd, signal) {
  *   dshToMcp: Map<string, string>;
  *   mcpServerName: string;
  *   mcpBridged: boolean;
+ *   nativeContext?: { mcpServers?: Iterable<string>; skillNames?: Iterable<string> } | null;
  * }} params
  * @returns {Promise<string>}
  */
@@ -198,6 +230,7 @@ export async function buildDshHostEnvironmentBlock(params) {
     dshToMcp,
     mcpServerName,
     mcpBridged,
+    nativeContext,
   } = params;
 
   const presetId = turnContext.agentPresetId || null;
@@ -217,10 +250,27 @@ export async function buildDshHostEnvironmentBlock(params) {
   } catch {}
 
   const bridgedDshNames = mcpBridged ? new Set(dshToMcp.keys()) : new Set();
+  const nativeMcpServers = new Set();
+  for (const name of nativeContext?.mcpServers || []) {
+    const normalized = normalizeMcpServerName(name);
+    if (normalized) nativeMcpServers.add(normalized);
+  }
+  const nativeSkillNames = new Set();
+  for (const name of nativeContext?.skillNames || []) {
+    const normalized = String(name || '').trim().toLowerCase();
+    if (normalized) nativeSkillNames.add(normalized);
+  }
   const [{ personaParts, extraSections }, skills] = await Promise.all([
-    collectPresetAndPluginGuidance(hostCtx, parentAgent, toolSet, bridgedDshNames, turnContext.signal),
+    collectPresetAndPluginGuidance(
+      hostCtx,
+      parentAgent,
+      toolSet,
+      bridgedDshNames,
+      nativeMcpServers,
+      turnContext.signal,
+    ),
     bridgedDshNames.has('skill') || (!mcpBridged && dshToMcp.has('skill'))
-      ? collectVisibleSkills(hostCtx, parentAgent, turnContext.cwd, turnContext.signal)
+      ? collectVisibleSkills(hostCtx, parentAgent, turnContext.cwd, nativeSkillNames, turnContext.signal)
       : Promise.resolve([]),
   ]);
 
@@ -234,15 +284,13 @@ export async function buildDshHostEnvironmentBlock(params) {
   ];
 
   if (mcpBridged && bridgedTools.length > 0) {
-    const toolNamesPreview = bridgedTools.map((t) => t.name).join(', ');
     if (turnContext.planMode) {
       lines.push(
-        `- Plan mode is active: inspect and produce a concrete plan without mutating files or host state. Only read-only \`${mcpServerName}\` host tools are available during planning: ${toolNamesPreview}.`,
+        `- Plan mode is active: inspect and produce a concrete plan without mutating files or host state. Only read-only \`${mcpServerName}\` host tools are exposed during planning.`,
       );
     } else {
       lines.push(
         `- Use the \`${mcpServerName}\` MCP server for DSH host operations (plugins, skills, schedules, goals, subagents, user-installed DSH plugin tools, etc.) instead of manually editing \`~/.dsh\` configuration files.`,
-        `- Available \`${mcpServerName}\` host tools for this turn: ${toolNamesPreview}.`,
       );
     }
   } else if (turnContext.planMode) {
@@ -279,8 +327,9 @@ export async function buildDshHostEnvironmentBlock(params) {
         ? `Available DSH skills (load via \`${mcpServerName}\` tool \`${skillMcpName}\`, e.g. \`dsh-doc\` for DSH documentation):`
         : 'Available DSH skills:',
     );
-    for (const skill of skills.slice(0, 30)) {
-      lines.push(skill.description ? `- ${skill.name}: ${skill.description}` : `- ${skill.name}`);
+    for (const skill of skills) {
+      const summary = skill.description ? truncateText(skill.description, 240) : '';
+      lines.push(summary ? `- ${skill.name}: ${summary}` : `- ${skill.name}`);
     }
   }
 

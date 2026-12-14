@@ -1253,6 +1253,35 @@ export class ExternalAgentsService extends Service {
     const cleanups = [];
 
     const capabilities = normalizeCapabilities(info.driver?.capabilities);
+    let nativeContext = null;
+    if (typeof info.driver?.inspectNativeContext === 'function') {
+      try {
+        const inspected = await info.driver.inspectNativeContext({
+          cwd: String(info.cwd),
+          signal: info.signal,
+        });
+        if (inspected && typeof inspected === 'object') {
+          nativeContext = Object.freeze({
+            mcpServers: Array.isArray(inspected.mcpServers)
+              ? Object.freeze(
+                  inspected.mcpServers
+                    .filter((item) => typeof item === 'string' && item.trim())
+                    .map((item) => item.trim()),
+                )
+              : Object.freeze([]),
+            skillNames: Array.isArray(inspected.skillNames)
+              ? Object.freeze(
+                  inspected.skillNames
+                    .filter((item) => typeof item === 'string' && item.trim())
+                    .map((item) => item.trim()),
+                )
+              : Object.freeze([]),
+          });
+        }
+      } catch (inspectError) {
+        this.hostCtx.logger?.warn('externalAgents: inspectNativeContext failed:', inspectError);
+      }
+    }
 
     const turnContext = Object.freeze({
       sessionId: String(info.sessionId),
@@ -1264,6 +1293,7 @@ export class ExternalAgentsService extends Service {
       driverId: String(info.driver?.id || ''),
       providerId: String(info.driver?.provider?.id || ''),
       capabilities,
+      nativeContext,
       signal: info.signal,
       addMcpServer(name, serverConfig) {
         if (typeof name !== 'string' || !name) {

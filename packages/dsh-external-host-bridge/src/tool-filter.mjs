@@ -97,6 +97,37 @@ export function matchesAnyToolPattern(name, patterns) {
 }
 
 /**
+ * Extract the MCP server name from a DSH bridged MCP tool name (`mcp__<server>__<tool>`).
+ * Returns `null` when `toolName` is not an MCP tool name.
+ * @param {string} toolName
+ */
+export function parseMcpServerName(toolName) {
+  if (typeof toolName !== 'string' || !toolName.startsWith('mcp__')) return null;
+  const rest = toolName.slice('mcp__'.length);
+  const sepIdx = rest.indexOf('__');
+  if (sepIdx <= 0) return null;
+  return rest.slice(0, sepIdx);
+}
+
+/**
+ * Normalize an MCP server name so `trace-canvas` and `trace_canvas` match consistently.
+ * @param {string} name
+ */
+export function normalizeMcpServerName(name) {
+  return String(name || '').trim().toLowerCase().replace(/[^a-z0-9]/g, '_');
+}
+
+function isNativeMcpServer(serverName, nativeMcpServers) {
+  if (!serverName || !nativeMcpServers) return false;
+  const normalized = normalizeMcpServerName(serverName);
+  if (!normalized) return false;
+  for (const candidate of nativeMcpServers) {
+    if (normalizeMcpServerName(candidate) === normalized) return true;
+  }
+  return false;
+}
+
+/**
  * Decide whether a visible DSH tool should be exposed over `dsh_host`.
  *
  * Precedence:
@@ -104,9 +135,10 @@ export function matchesAnyToolPattern(name, patterns) {
  *   2. `includeTools` overrides default exclusions and category switches.
  *   3. `DEFAULT_EXCLUDED_TOOLS` are blocked by default.
  *   4. Category switches: `bridgeWebTools`, `bridgeMcpTools`, `bridgeSubagentTools`.
+ *   5. `nativeMcpServers` deduplicates MCP servers already connected natively by the external CLI.
  *
  * @param {string} toolName
- * @param {{ bridgeWebTools?: boolean; bridgeMcpTools?: boolean; bridgeSubagentTools?: boolean; includeTools?: string[]; excludeTools?: string[] }} [config]
+ * @param {{ bridgeWebTools?: boolean; bridgeMcpTools?: boolean; bridgeSubagentTools?: boolean; includeTools?: string[]; excludeTools?: string[]; nativeMcpServers?: Iterable<string> | null; planMode?: boolean }} [config]
  */
 export function shouldBridgeTool(toolName, config = {}) {
   if (typeof toolName !== 'string' || !toolName) return false;
@@ -128,6 +160,10 @@ export function shouldBridgeTool(toolName, config = {}) {
   if (matchesAnyToolPattern(toolName, DEFAULT_EXCLUDED_TOOLS)) return false;
   if (!config.bridgeWebTools && WEB_TOOL_NAMES.includes(toolName)) return false;
   if (config.bridgeMcpTools === false && toolName.startsWith('mcp__')) return false;
+  if (config.nativeMcpServers && toolName.startsWith('mcp__')) {
+    const serverName = parseMcpServerName(toolName);
+    if (isNativeMcpServer(serverName, config.nativeMcpServers)) return false;
+  }
   if (config.bridgeSubagentTools === false && SUBAGENT_TOOL_NAMES.includes(toolName)) return false;
 
   return true;
