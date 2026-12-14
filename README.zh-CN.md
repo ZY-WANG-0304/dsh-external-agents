@@ -94,7 +94,7 @@
 
 ## 搭配 T3 Inbox
 
-**50% 的 T3 Code 体验。**
+**T3 Code 体验（50%）。**
 
 <p align="center">
   <img src="./docs/images/t3-inbox-new-session.png" alt="新会话页：左侧栏按注意力列出会话，其中一条停在待批准；输入区显示 Codex + Harness 工具" width="920" />
