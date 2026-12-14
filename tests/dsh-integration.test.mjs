@@ -1125,6 +1125,20 @@ test('dsh_host dynamically bridges Preset/custom tools, skips minimal preset, ex
         output: textOutput,
         execute: async ({ query }) => ({ text: `session_search:${query}` }),
       });
+      ctx.tools.register({
+        name: 'mcp__open_motion__ping',
+        description: 'Bridged MCP tool for open-motion server',
+        parameters: { type: 'object', properties: {}, additionalProperties: false },
+        output: textOutput,
+        execute: async () => ({ text: 'open_motion:pong' }),
+      });
+      ctx.tools.register({
+        name: 'list_mcp_resources',
+        description: 'List MCP resources',
+        parameters: { type: 'object', properties: {}, additionalProperties: false },
+        output: textOutput,
+        execute: async () => ({ text: '[]' }),
+      });
       const customToolCalls = [];
       ctx.tools.register({
         name: 'acme.deploy:prod',
@@ -1147,9 +1161,15 @@ test('dsh_host dynamically bridges Preset/custom tools, skips minimal preset, ex
       let planActive = false;
       let activePreset = 'standard';
       ctx.provide('skills', {
-        list: async () => [
-          { name: 'dsh-doc', description: 'Search and read DeepSeek Harness documentation' },
-        ],
+        list: async () => {
+          const items = [
+            { name: 'dsh-doc', description: 'Search and read DeepSeek Harness documentation' },
+          ];
+          for (let idx = 1; idx <= 35; idx += 1) {
+            items.push({ name: `dsh-extra-skill-${idx}`, description: `Extra DSH skill ${idx}` });
+          }
+          return items;
+        },
       });
       ctx.provide('planMode', {
         selectedActive: () => planActive,
@@ -1195,6 +1215,21 @@ test('dsh_host dynamically bridges Preset/custom tools, skips minimal preset, ex
         name: 'tool:session-query',
         order: 35,
         text: 'Use session_search to inspect past DSH sessions.',
+      });
+      ctx.systemPrompt.section({
+        name: 'mcp:unbridged-server',
+        order: 36,
+        text: 'SHOULD_NOT_LEAK_UNBRIDGED_MCP',
+      });
+      ctx.systemPrompt.section({
+        name: 'mcp:open-motion',
+        order: 37,
+        text: 'Use open-motion MCP for animation tasks.',
+      });
+      ctx.systemPrompt.section({
+        name: 'mcp-resource-servers',
+        order: 38,
+        text: 'Use list_mcp_resources to inspect MCP resource servers.',
       });
 
       const nativeApprovals = [];
@@ -1291,7 +1326,14 @@ test('dsh_host dynamically bridges Preset/custom tools, skips minimal preset, ex
       assert.equal(driverACalls.length, 1);
       assert.equal(driverACalls[0].hasHostMcp, true);
       assert.equal(driverACalls[0].planMode, false);
-      assert.deepEqual(driverACalls[0].mcpList.sort(), ['acme_deploy_prod', 'plugin_manager', 'session_search', 'skill']);
+      assert.deepEqual(driverACalls[0].mcpList.sort(), [
+        'acme_deploy_prod',
+        'list_mcp_resources',
+        'mcp__open_motion__ping',
+        'plugin_manager',
+        'session_search',
+        'skill',
+      ]);
       assert.equal(driverACalls[0].mcpCall?.content?.[0]?.text, 'deployed:canary:allowed-once');
       assert.deepEqual(customToolCalls, ['canary']);
       // Native DSH approval fired exactly once (no double approval)
@@ -1299,9 +1341,14 @@ test('dsh_host dynamically bridges Preset/custom tools, skips minimal preset, ex
       // <dsh-host-environment> delivered via systemPromptAppend (NOT duplicated in user prompt)
       assert.match(driverACalls[0].systemPromptAppend, /<dsh-host-environment>/);
       assert.match(driverACalls[0].systemPromptAppend, /dsh-doc/);
+      assert.match(driverACalls[0].systemPromptAppend, /dsh-extra-skill-35/);
+      assert.doesNotMatch(driverACalls[0].systemPromptAppend, /Available `dsh_host` host tools for this turn/);
       assert.match(driverACalls[0].systemPromptAppend, /Test Harness/);
       assert.match(driverACalls[0].systemPromptAppend, /custom:release-policy/);
       assert.match(driverACalls[0].systemPromptAppend, /Use session_search to inspect past DSH sessions/);
+      assert.match(driverACalls[0].systemPromptAppend, /Use open-motion MCP for animation tasks/);
+      assert.match(driverACalls[0].systemPromptAppend, /Use list_mcp_resources to inspect MCP resource servers/);
+      assert.doesNotMatch(driverACalls[0].systemPromptAppend, /SHOULD_NOT_LEAK_UNBRIDGED_MCP/);
       assert.doesNotMatch(driverACalls[0].systemPromptAppend, /SHOULD_NOT_LEAK_EXCLUDED_BASH_DOC/);
       assert.doesNotMatch(driverACalls[0].systemPromptAppend, /SHOULD_NOT_LEAK_PTC_ONLY/);
       assert.doesNotMatch(driverACalls[0].systemPromptAppend, /SHOULD_NOT_LEAK_PTC_SDK/);
@@ -1328,6 +1375,13 @@ test('dsh_host dynamically bridges Preset/custom tools, skips minimal preset, ex
       assert.equal(driverACalls[2].hasHostMcp, true);
       assert.deepEqual(driverACalls[2].mcpList.sort(), ['session_search', 'skill']);
       assert.match(driverACalls[2].systemPromptAppend, /planMode=on/);
+      assert.match(
+        driverACalls[2].systemPromptAppend,
+        /Only read-only `dsh_host` host tools are exposed during planning\./,
+      );
+      assert.doesNotMatch(driverACalls[2].systemPromptAppend, /during planning:/);
+      assert.doesNotMatch(driverACalls[2].systemPromptAppend, /Use open-motion MCP for animation tasks/);
+      assert.doesNotMatch(driverACalls[2].systemPromptAppend, /Use list_mcp_resources to inspect MCP resource servers/);
       assert.equal(readCliBinding(handle.agent.session)?.planMode, true);
 
       // 4. Turn 4: disable Plan Mode -> fresh binding again, dsh_host restored, planMode=false
@@ -1734,10 +1788,40 @@ test('registry validates iconUrl/iconSvg caps, external-driver accepts notice te
         },
         execute: async () => ({ text: 'ok' }),
       });
+      ctx.tools.register({
+        name: 'mcp__open_motion__ping',
+        description: 'OpenMotion ping',
+        parameters: { type: 'object', properties: {}, additionalProperties: false },
+        output: {
+          schema: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'], additionalProperties: false },
+          render: (_args, out) => [{ type: 'text', text: out.text }],
+        },
+        execute: async () => ({ text: 'pong' }),
+      });
+      ctx.tools.register({
+        name: 'list_mcp_resources',
+        description: 'List MCP resources',
+        parameters: { type: 'object', properties: {}, additionalProperties: false },
+        output: {
+          schema: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'], additionalProperties: false },
+          render: (_args, out) => [{ type: 'text', text: out.text }],
+        },
+        execute: async () => ({ text: '[]' }),
+      });
       ctx.systemPrompt.section({
         name: 'tool:plugin-manager',
         order: 50,
         text: 'PLUGIN_MANAGER_TOOL_GUIDANCE_SHOULD_BE_OMITTED_WITHOUT_MCP',
+      });
+      ctx.systemPrompt.section({
+        name: 'mcp:open-motion',
+        order: 51,
+        text: 'MCP_SERVER_GUIDANCE_SHOULD_BE_OMITTED_WITHOUT_MCP',
+      });
+      ctx.systemPrompt.section({
+        name: 'mcp-resource-servers',
+        order: 52,
+        text: 'MCP_RESOURCE_GUIDANCE_SHOULD_BE_OMITTED_WITHOUT_MCP',
       });
 
       let capturedSystemAppend = '';
@@ -1808,6 +1892,14 @@ test('registry validates iconUrl/iconSvg caps, external-driver accepts notice te
       assert.ok(
         !capturedSystemAppend.includes('PLUGIN_MANAGER_TOOL_GUIDANCE_SHOULD_BE_OMITTED_WITHOUT_MCP'),
         'Unbridged tool:* section should not leak when mcpServers is false',
+      );
+      assert.ok(
+        !capturedSystemAppend.includes('MCP_SERVER_GUIDANCE_SHOULD_BE_OMITTED_WITHOUT_MCP'),
+        'Unbridged mcp:* section should not leak when mcpServers is false',
+      );
+      assert.ok(
+        !capturedSystemAppend.includes('MCP_RESOURCE_GUIDANCE_SHOULD_BE_OMITTED_WITHOUT_MCP'),
+        'Unbridged mcp-resource-servers section should not leak when mcpServers is false',
       );
 
       // Both notice.text and legacy notice.message should surface as reasoning blocks
