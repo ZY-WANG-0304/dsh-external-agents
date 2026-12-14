@@ -1370,6 +1370,7 @@ test('dsh_host dynamically bridges Preset/custom tools, skips minimal preset, ex
       assert.equal(driverACalls[0].planMode, false);
       assert.deepEqual(driverACalls[0].mcpList.sort(), [
         'acme_deploy_prod',
+        'dsh_session_history',
         'list_mcp_resources',
         'mcp__open_motion__ping',
         'plugin_manager',
@@ -1408,16 +1409,16 @@ test('dsh_host dynamically bridges Preset/custom tools, skips minimal preset, ex
       assert.equal(driverACalls[1].externalSessionId, 'driver-a-sess-norm');
       assert.match(driverACalls[1].systemPromptAppend, /<dsh-host-environment>/);
 
-      // 3. Turn 3: enable Plan Mode mid-session -> fresh binding (planMode changed),
+      // 3. Turn 3: enable Plan Mode mid-session -> resumes same external thread while updating planMode,
       // dsh_host ONLY exposes read-only host tools (`session_search`, `skill`), excluding write tools (`plugin_manager`, `acme_deploy_prod`)
       planActive = true;
       handle.agent.followup(userTextMessage('Draft plan for refactor'));
       await handle.agent.whenIdle();
       assert.equal(driverACalls.length, 3);
       assert.equal(driverACalls[2].planMode, true);
-      assert.equal(driverACalls[2].externalSessionId, undefined);
+      assert.equal(driverACalls[2].externalSessionId, 'driver-a-sess-norm');
       assert.equal(driverACalls[2].hasHostMcp, true);
-      assert.deepEqual(driverACalls[2].mcpList.sort(), ['session_search', 'skill']);
+      assert.deepEqual(driverACalls[2].mcpList.sort(), ['dsh_session_history', 'session_search', 'skill']);
       assert.match(driverACalls[2].systemPromptAppend, /planMode=on/);
       assert.match(
         driverACalls[2].systemPromptAppend,
@@ -1429,14 +1430,15 @@ test('dsh_host dynamically bridges Preset/custom tools, skips minimal preset, ex
       assert.doesNotMatch(driverACalls[2].systemPromptAppend, /Use list_mcp_resources to inspect MCP resource servers/);
       assert.equal(readCliBinding(handle.agent.session)?.planMode, true);
 
-      // 4. Turn 4: disable Plan Mode -> fresh binding again, dsh_host restored, planMode=false
+      // 4. Turn 4: disable Plan Mode -> resumes same external thread, dsh_host restored, planMode=false
       planActive = false;
       handle.agent.followup(userTextMessage('Now execute the plan'));
       await handle.agent.whenIdle();
       assert.equal(driverACalls.length, 4);
       assert.equal(driverACalls[3].planMode, false);
-      assert.equal(driverACalls[3].externalSessionId, undefined);
+      assert.equal(driverACalls[3].externalSessionId, 'driver-a-sess-plan');
       assert.equal(driverACalls[3].hasHostMcp, true);
+      assert.ok(driverACalls[3].mcpList.includes('plugin_manager'));
       assert.equal(readCliBinding(handle.agent.session)?.planMode, false);
 
       // 4b. Turn 5: switch sandbox to `read-only` (permission === 'readOnly', planMode === false):
@@ -1447,6 +1449,7 @@ test('dsh_host dynamically bridges Preset/custom tools, skips minimal preset, ex
       await handle.agent.whenIdle();
       assert.equal(driverACalls.length, 5);
       assert.equal(driverACalls[4].planMode, false);
+      assert.equal(driverACalls[4].externalSessionId, 'driver-a-sess-norm');
       assert.equal(driverACalls[4].hasHostMcp, true);
       assert.match(driverACalls[4].systemPromptAppend, /permission=readOnly/);
       setSandboxMode(handle.agent.session, 'workspace-write');
@@ -1545,6 +1548,202 @@ test('dsh_host dynamically bridges Preset/custom tools, skips minimal preset, ex
 
       disposeB();
       disposeA();
+    } finally {
+      await ctx.fiber.dispose();
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Native fork routing: forkAtTurn truncates mid-session rewind, tip-only fork guards against parent divergence, and fork failure falls back to budgeted handoff', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-external-agents-native-fork-'));
+  const workspaceDir = join(root, 'workspace');
+  const sessionsDir = join(root, 'sessions');
+  try {
+    execFileSync('mkdir', ['-p', workspaceDir]);
+    writeFileSync(join(workspaceDir, 'note.txt'), 'v0\n');
+    const { ctx } = await bootTestHarness(workspaceDir, sessionsDir);
+    try {
+      const codexCalls = [];
+      const claudeCalls = [];
+      let codexThreadSeq = 0;
+      let codexTurnSeq = 0;
+      let claudeThreadSeq = 0;
+      let failNextCodexFork = false;
+
+      const disposeCodex = ctx.externalAgents.registerDriver({
+        contractVersion: 1,
+        id: 'codex-fork-test',
+        provider: { id: 'local-codex-fork', displayName: 'CodexFork' },
+        capabilities: {
+          resume: true,
+          fork: true,
+          forkAtTurn: true,
+          steer: false,
+          mcpServers: false,
+          reasoningEffort: false,
+          permissions: ['readOnly', 'default', 'full'],
+        },
+        initialModels: [{ id: 'default', name: 'Default' }],
+        isAvailable: () => true,
+        startTurn(input, sink) {
+          codexCalls.push({
+            externalSessionId: input.externalSessionId,
+            forkFromSessionId: input.forkFromSessionId,
+            forkAtTurnId: input.forkAtTurnId,
+            prompt: input.prompt,
+          });
+          if (input.forkFromSessionId && failNextCodexFork) {
+            failNextCodexFork = false;
+            return { done: Promise.reject(new Error('Simulated missing external thread')) };
+          }
+          const sessionId = input.externalSessionId || `codex-th-${++codexThreadSeq}`;
+          const turnId = `codex-turn-${++codexTurnSeq}`;
+          sink.emit({ type: 'session_bound', sessionId, turnId });
+          sink.emit({ type: 'text_delta', text: `codex reply on ${sessionId}` });
+          return { done: Promise.resolve() };
+        },
+      });
+
+      const disposeClaude = ctx.externalAgents.registerDriver({
+        contractVersion: 1,
+        id: 'claude-fork-test',
+        provider: { id: 'local-claude-fork', displayName: 'ClaudeFork' },
+        capabilities: {
+          resume: true,
+          fork: true,
+          forkAtTurn: false,
+          steer: false,
+          mcpServers: false,
+          reasoningEffort: false,
+          permissions: ['readOnly', 'default', 'full'],
+        },
+        initialModels: [{ id: 'default', name: 'Default' }],
+        isAvailable: () => true,
+        startTurn(input, sink) {
+          claudeCalls.push({
+            externalSessionId: input.externalSessionId,
+            forkFromSessionId: input.forkFromSessionId,
+            forkAtTurnId: input.forkAtTurnId,
+            prompt: input.prompt,
+          });
+          const sessionId = input.externalSessionId || `claude-th-${++claudeThreadSeq}`;
+          sink.emit({ type: 'session_bound', sessionId });
+          sink.emit({ type: 'text_delta', text: `claude reply on ${sessionId}` });
+          return { done: Promise.resolve() };
+        },
+      });
+
+      // --- Scenario A: Codex (`forkAtTurn: true`) mid-session rewind fork ---
+      const codexParentId = SessionId('native-fork-codex-parent');
+      const codexParent = await ctx.agents.create({
+        sessionId: codexParentId,
+        meta: { cwd: workspaceDir },
+        agentOptions: { provider: 'local-codex-fork', model: 'default' },
+      });
+      codexParent.agent.followup(userTextMessage('Codex Turn 1 kept'));
+      await codexParent.agent.whenIdle();
+      codexParent.agent.followup(userTextMessage('Codex Turn 2 rolled back'));
+      await codexParent.agent.whenIdle();
+
+      const codexCheckpoints = await ctx.turnRollback.listCheckpoints(codexParentId);
+      const codexRewindSeq = codexCheckpoints[0].rewindAtSeq;
+      const codexChildId = SessionId('native-fork-codex-child');
+      const codexChild = await ctx.agents.create({
+        sessionId: codexChildId,
+        seed: buildForkSeed(codexParent.agent.session.snapshotEvents(), codexRewindSeq),
+        inheritedEventCount: SessionLogOffset(codexRewindSeq + 1),
+        meta: { cwd: workspaceDir, isSeeded: true },
+        agentOptions: { provider: 'local-codex-fork', model: 'default' },
+      });
+      codexChild.agent.followup(userTextMessage('Branch after Turn 1'));
+      await codexChild.agent.whenIdle();
+
+      // Must use native fork with `lastTurnId` = Turn 1's externalTurnId and NO full handoff
+      assert.equal(codexCalls.length, 3);
+      assert.equal(codexCalls[2].externalSessionId, undefined);
+      assert.equal(codexCalls[2].forkFromSessionId, 'codex-th-1');
+      assert.equal(codexCalls[2].forkAtTurnId, 'codex-turn-1');
+      assert.doesNotMatch(codexCalls[2].prompt, /<conversation-handoff>/);
+
+      // --- Scenario B: Native fork failure automatically falls back to fresh thread + handoff ---
+      failNextCodexFork = true;
+      const codexFallbackId = SessionId('native-fork-codex-fallback');
+      const codexFallback = await ctx.agents.create({
+        sessionId: codexFallbackId,
+        seed: buildForkSeed(codexParent.agent.session.snapshotEvents(), codexRewindSeq),
+        inheritedEventCount: SessionLogOffset(codexRewindSeq + 1),
+        meta: { cwd: workspaceDir, isSeeded: true },
+        agentOptions: { provider: 'local-codex-fork', model: 'default' },
+      });
+      codexFallback.agent.followup(userTextMessage('Fallback branch question'));
+      await codexFallback.agent.whenIdle();
+
+      assert.equal(codexCalls.length, 5);
+      assert.equal(codexCalls[3].forkFromSessionId, 'codex-th-1');
+      assert.equal(codexCalls[4].forkFromSessionId, undefined);
+      assert.equal(codexCalls[4].externalSessionId, undefined);
+      assert.match(codexCalls[4].prompt, /<conversation-handoff>/);
+      assert.match(codexCalls[4].prompt, /Codex Turn 1 kept/);
+      assert.doesNotMatch(codexCalls[4].prompt, /Codex Turn 2 rolled back/);
+
+      // --- Scenario C: Claude (`fork: true, forkAtTurn: false`) ---
+      const claudeParentId = SessionId('native-fork-claude-parent');
+      const claudeParent = await ctx.agents.create({
+        sessionId: claudeParentId,
+        meta: { cwd: workspaceDir },
+        agentOptions: { provider: 'local-claude-fork', model: 'default' },
+      });
+      claudeParent.agent.followup(userTextMessage('Claude Turn 1'));
+      await claudeParent.agent.whenIdle();
+
+      // C1. Tip fork (parent has NOT advanced past Turn 1) -> native `--fork-session`
+      const claudeTipEvents = claudeParent.agent.session.snapshotEvents();
+      const claudeTipSeq = claudeTipEvents[claudeTipEvents.length - 1].seq;
+      const claudeTipChild = await ctx.agents.create({
+        sessionId: SessionId('native-fork-claude-tip'),
+        seed: buildForkSeed(claudeTipEvents, claudeTipSeq),
+        inheritedEventCount: SessionLogOffset(claudeTipSeq + 1),
+        meta: { cwd: workspaceDir, isSeeded: true },
+        agentOptions: { provider: 'local-claude-fork', model: 'default' },
+      });
+      claudeTipChild.agent.followup(userTextMessage('Side chat at tip'));
+      await claudeTipChild.agent.whenIdle();
+
+      assert.equal(claudeCalls.length, 2);
+      assert.equal(claudeCalls[1].forkFromSessionId, 'claude-th-1');
+      assert.equal(claudeCalls[1].forkAtTurnId, undefined);
+      assert.doesNotMatch(claudeCalls[1].prompt, /<conversation-handoff>/);
+
+      // C2. Parent advances to Turn 2; a child forked from Turn 1 MUST NOT tip-fork (would leak Turn 2)
+      claudeParent.agent.followup(userTextMessage('Claude Turn 2 secret'));
+      await claudeParent.agent.whenIdle();
+      const claudeMidChild = await ctx.agents.create({
+        sessionId: SessionId('native-fork-claude-mid'),
+        seed: buildForkSeed(claudeTipEvents, claudeTipSeq),
+        inheritedEventCount: SessionLogOffset(claudeTipSeq + 1),
+        meta: { cwd: workspaceDir, isSeeded: true },
+        agentOptions: { provider: 'local-claude-fork', model: 'default' },
+      });
+      claudeMidChild.agent.followup(userTextMessage('Rewound branch question'));
+      await claudeMidChild.agent.whenIdle();
+
+      assert.equal(claudeCalls.length, 4);
+      assert.equal(claudeCalls[3].forkFromSessionId, undefined);
+      assert.equal(claudeCalls[3].externalSessionId, undefined);
+      assert.match(claudeCalls[3].prompt, /<conversation-handoff>/);
+      assert.match(claudeCalls[3].prompt, /Claude Turn 1/);
+      assert.doesNotMatch(claudeCalls[3].prompt, /Claude Turn 2 secret/);
+
+      await claudeMidChild.dispose();
+      await claudeTipChild.dispose();
+      await claudeParent.dispose();
+      await codexFallback.dispose();
+      await codexChild.dispose();
+      await codexParent.dispose();
+      disposeClaude();
+      disposeCodex();
     } finally {
       await ctx.fiber.dispose();
     }

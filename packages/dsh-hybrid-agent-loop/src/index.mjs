@@ -23,3 +23,10 @@ export {
   readCliBinding,
   resolveCliExecutionPolicy,
 } from './external-driver.mjs';
+export {
+  DEFAULT_HANDOFF_TOKEN_CAP,
+  HISTORY_TOOL_NAME,
+  buildBudgetedHandoff,
+  computeHandoffCharBudget,
+  estimateTokens,
+} from './handoff-budget.mjs';

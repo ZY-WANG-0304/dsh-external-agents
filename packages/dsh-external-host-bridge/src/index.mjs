@@ -27,9 +27,19 @@ import {
   sanitizeMcpToolName,
   shouldBridgeTool,
 } from './tool-filter.mjs';
+import {
+  SESSION_HISTORY_TOOL_DESCRIPTOR,
+  SESSION_HISTORY_TOOL_NAME,
+  executeSessionHistoryTool,
+} from './session-history-tool.mjs';
 
 export { openLocalMcpBridge } from './bridge.mjs';
 export { buildDshHostEnvironmentBlock } from './host-context.mjs';
+export {
+  SESSION_HISTORY_TOOL_DESCRIPTOR,
+  SESSION_HISTORY_TOOL_NAME,
+  executeSessionHistoryTool,
+} from './session-history-tool.mjs';
 export {
   DEFAULT_EXCLUDED_TOOLS,
   PLAN_MODE_SAFE_HOST_TOOLS,
@@ -686,6 +696,15 @@ export class ExternalHostBridgeService extends Service {
         excludeTools: mergedExcludeTools,
         planMode: Boolean(turnContext.planMode),
       });
+      const includeHistoryTool =
+        shouldBridgeTool(SESSION_HISTORY_TOOL_NAME, {
+          ...this.config,
+          excludeTools: mergedExcludeTools,
+          planMode: Boolean(turnContext.planMode),
+        }) && !catalog.mcpToDsh.has(SESSION_HISTORY_TOOL_NAME);
+      if (includeHistoryTool) {
+        catalog.mcpTools.push(SESSION_HISTORY_TOOL_DESCRIPTOR);
+      }
       const canBridgeMcp =
         Boolean(toolsService) &&
         catalog.mcpTools.length > 0 &&
@@ -771,6 +790,9 @@ export class ExternalHostBridgeService extends Service {
       serverName: HOST_MCP_SERVER_NAME,
       listTools: () => catalog.mcpTools,
       callTool: async (mcpToolName, args) => {
+        if (mcpToolName === SESSION_HISTORY_TOOL_NAME && !catalog.mcpToDsh.has(mcpToolName)) {
+          return executeSessionHistoryTool(parentAgent?.session, args);
+        }
         const dshToolName = catalog.mcpToDsh.get(mcpToolName);
         if (!dshToolName) {
           return {

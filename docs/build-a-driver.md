@@ -150,6 +150,8 @@ interface ExternalAgentDriver {
   };
   capabilities?: {
     resume?: boolean; // Supports resuming prior CLI threads (default: true)
+    fork?: boolean; // Supports native session/thread fork from a parent externalSessionId (default: false)
+    forkAtTurn?: boolean; // Supports truncating native fork at a specific externalTurnId (default: false)
     steer?: boolean; // Supports mid-turn steering via returned `steer(text)` handle
     mcpServers?: boolean; // Supports mounting DSH `dsh_host` MCP server
     reasoningEffort?: boolean; // Supports reasoning effort selection
@@ -207,7 +209,9 @@ interface DriverModelEntry {
   - `'default'`: workspace-write + ask approval outside workspace.
   - `'full'`: full access, no approval prompts.
 - `planMode: boolean` — Orthogonal DSH Plan Mode toggle. When `true`, disallow mutating workspace tools and instruct the CLI to produce a plan only.
-- `externalSessionId?: string` — Previous CLI thread/session ID emitted via `session_bound`.
+- `externalSessionId?: string` — Previous CLI thread/session ID emitted via `session_bound` when resuming the same session.
+- `forkFromSessionId?: string` — Parent CLI thread/session ID to natively fork from when `capabilities.fork === true` (mutually exclusive with `externalSessionId`).
+- `forkAtTurnId?: string` — Inclusive external turn ID to fork through when `capabilities.forkAtTurn === true` (e.g. Codex `thread/fork` `lastTurnId`).
 - `attachments?: Array<{ path: string; mediaType?: string; name?: string }>` — Attached images/files.
 - `mcpServers?: Record<string, { command: string; args: string[]; env?: Record<string, string> }>` — Ephemeral MCP servers contributed by DSH (including `dsh_host`).
 - `env?: Record<string, string>` — Extra environment variables from TurnContributors.
@@ -250,7 +254,8 @@ Emit structured events as the CLI streams output:
 
 | Event `type` | Payload | Purpose |
 | --- | --- | --- |
-| `session_bound` | `{ type: 'session_bound', sessionId: string }` | Persist the CLI's native thread ID for subsequent `--resume` turns (`externalSessionId` alias also accepted). |
+| `session_bound` | `{ type: 'session_bound', sessionId: string, turnId?: string }` | Persist the CLI's native thread ID (and optional turn ID) for subsequent resume/fork turns (`externalSessionId` alias also accepted). |
+| `turn_bound` | `{ type: 'turn_bound', turnId: string }` | Record the external turn ID produced for this turn so mid-session rewind/fork can truncate at `forkAtTurnId`. |
 | `text_delta` | `{ type: 'text_delta', text: string }` | Stream assistant text. |
 | `reasoning_delta` | `{ type: 'reasoning_delta', text: string }` | Stream reasoning / thought text. |
 | `activity` | `{ type: 'activity', id: string, kind: 'tool' \| 'command' \| 'file' \| 'search' \| 'mcp' \| 'other', toolName?: string, activityStatus: 'running' \| 'completed' \| 'failed' \| 'declined' \| 'interrupted', detail?: string, arguments?: unknown, isError?: boolean }` | Render native DSH tool/activity cards. |

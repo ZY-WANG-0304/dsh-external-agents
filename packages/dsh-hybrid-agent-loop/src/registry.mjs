@@ -199,6 +199,8 @@ export function normalizeCapabilities(rawCapabilities) {
   const cap = rawCapabilities && typeof rawCapabilities === 'object' ? rawCapabilities : {};
   return Object.freeze({
     resume: cap.resume !== false,
+    fork: Boolean(cap.fork),
+    forkAtTurn: Boolean(cap.forkAtTurn),
     steer: Boolean(cap.steer),
     mcpServers: Boolean(cap.mcpServers),
     reasoningEffort: Boolean(cap.reasoningEffort),
@@ -535,6 +537,8 @@ class DriverRecord {
       refreshing: this.isRefreshing(),
       capabilities: {
         resume: capabilities.resume,
+        fork: capabilities.fork,
+        forkAtTurn: capabilities.forkAtTurn,
         steer: capabilities.steer,
         mcpServers: capabilities.mcpServers,
         reasoningEffort: capabilities.reasoningEffort,
