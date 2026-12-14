@@ -15,7 +15,7 @@
 [![DSH](https://img.shields.io/badge/DeepSeek%20Harness-%3E%3D0.2.2--rc.3-111827)](https://github.com/deepseek-ai/deepseek-harness#run-from-npm)
 [![Node.js](https://img.shields.io/badge/node-%3E%3D22-339933)](https://nodejs.org/)
 
-[功能演示](#功能演示) · [快速开始](#快速开始) · [使用指南](./docs/usage.md) · [开发驱动](./docs/build-a-driver.md)
+[功能演示](#功能演示) · [快速开始](#快速开始) · [搭配 T3 Inbox](#搭配-t3-inbox) · [使用指南](./docs/usage.md) · [开发驱动](./docs/build-a-driver.md)
 
 </div>
 
@@ -70,7 +70,7 @@
 [导入命令行会话历史](./docs/usage.md#import-sessions)时，可以将关联的 Git 工作树归到同一项目下。每个会话仍使用原来的工作目录。
 
 <p align="center">
-  <img src="./docs/images/session-import.png" alt="三个 Atlas 工作树和独立 docs 项目中的示例会话" width="920" />
+  <img src="./docs/images/session-import.png" alt="导入外部会话：Codex、Claude Code、Antigravity 三家 provider 同时可选，项目与会话按目录列出，同目录的工作树归到同一项目" width="920" />
 </p>
 
 ## 快速开始
@@ -92,8 +92,34 @@
 
 你可以为其他命令行工具[开发驱动](./docs/build-a-driver.md)，也可以[添加会话导入器](./docs/development.md#add-a-session-importer)。
 
+## 搭配 T3 Inbox
+
+**T3 Code 体验（50%）。**
+
+<p align="center">
+  <img src="./docs/images/t3-inbox-new-session.png" alt="新会话页：左侧栏按注意力列出会话，其中一条停在待批准；输入区显示 Codex + Harness 工具" width="920" />
+</p>
+
+T3 Code 最抓人的不是界面，而是它把注意力放在会话之上：后台在跑的线程不占你的视线，只有需要你拍板时才浮上来。这个模型在 DSH 上可以由两个插件拼出来——**本插件决定「谁来跑」**，Codex、Claude Code、Antigravity 或你自己的 CLI，都跑在你的机器、你的仓库里；**[T3 Inbox](https://github.com/tungloong/dsh-t3-inbox) 决定「谁在等你」**（社区插件，MIT，与 T3 Code 官方无关），它接管左侧栏，按注意力分成置顶、收件箱、运行中、已收尾、已暂缓。
+
+外部智能体跑的就是 DSH 的普通会话，运行态和待交互由宿主统一上报，所以两者能严丝合缝地拼上：
+
+| 正在发生 | 它出现在哪 |
+| --- | --- |
+| Codex 在后台改三个仓库 | 运行中，折成一条 |
+| 停下来等你批准或回答 | 收件箱，「待批准 / 待输入」 |
+| 跑完你还没看 | 收件箱，「完成」未读 |
+| 看过了，暂时不管 | 收尾 / 暂缓 |
+
+一台电脑、几个仓库、十几个智能体，视野里只剩**此刻需要你的事**。随时可在设置里切回原生「工作区视图」。
+
+<p align="center">
+  <img src="./docs/images/t3-inbox-running.png" alt="运行中：Codex 在后台连续调用工具，侧栏把它折进运行中分区并显示耗时，主区滚动与阅读不被打断" width="920" />
+</p>
+
 ## 更多 DSH 插件
 
+- **[T3 Inbox](https://github.com/tungloong/dsh-t3-inbox)** 把侧栏换成注意力收件箱，和本插件搭配接近 T3 Code 的单机体验（见上一节）。
 - [Yi Agent](https://github.com/ZY-WANG-0304/dsh-external-agent-yi) 将 Yi Agent 接入 DSH。
 - [Turn Rollback](https://github.com/ZY-WANG-0304/dsh-turn-rollback) 按对话轮次回滚会话和工作区文件。
 - [Bundle Presets](https://github.com/ZY-WANG-0304/dsh-bundle-presets) 保存插件组合，方便下次一键应用。

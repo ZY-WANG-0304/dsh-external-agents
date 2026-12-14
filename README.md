@@ -15,7 +15,7 @@ Ask a local CLI to edit code, switch agents in the same conversation, and review
 [![DSH](https://img.shields.io/badge/DeepSeek%20Harness-%3E%3D0.2.2--rc.3-111827)](https://github.com/deepseek-ai/deepseek-harness#run-from-npm)
 [![Node.js](https://img.shields.io/badge/node-%3E%3D22-339933)](https://nodejs.org/)
 
-[In Action](#in-action) · [Quick Start](#quick-start) · [User Guide](./docs/usage.md) · [Build a Driver](./docs/build-a-driver.md)
+[In Action](#in-action) · [Quick Start](#quick-start) · [Pairing with T3 Inbox](#pairing-with-t3-inbox) · [User Guide](./docs/usage.md) · [Build a Driver](./docs/build-a-driver.md)
 
 </div>
 
@@ -70,7 +70,7 @@ Open **Harness Bridge** in the composer to preview host context and choose which
 [Import CLI history](./docs/usage.md#import-sessions) and group linked Git worktrees under one project. Each session keeps its own working directory.
 
 <p align="center">
-  <img src="./docs/images/session-import.png" alt="Sample sessions from three Atlas worktrees and a separate docs project" width="920" />
+  <img src="./docs/images/session-import.png" alt="Import external sessions: Codex, Claude Code and Antigravity providers side by side, with projects and sessions grouped by directory" width="920" />
 </p>
 
 ## Quick Start
@@ -92,8 +92,34 @@ Open **Harness Bridge** in the composer to preview host context and choose which
 
 [Build a driver](./docs/build-a-driver.md) for another CLI or [add a session importer](./docs/development.md#add-a-session-importer).
 
+## Pairing with T3 Inbox
+
+**T3 Code experience (50%).**
+
+<p align="center">
+  <img src="./docs/images/t3-inbox-new-session.png" alt="New session page: the sidebar lists sessions by attention, one waiting on approval, with Codex + Harness tools in the composer" width="920" />
+</p>
+
+The part of T3 Code that sticks isn't the chrome — it's that attention sits above the conversation: background threads stay out of sight until they need your call. Two plugins reproduce it. **This one decides who runs** — Codex, Claude Code, Antigravity or your own CLI, on your machine, in your repos. **[T3 Inbox](https://github.com/tungloong/dsh-t3-inbox) decides who is waiting on you** (community plugin, MIT, not affiliated with T3 Code): it takes over the left sidebar and partitions sessions into Pinned, Inbox, Working, Settled and Snoozed.
+
+An external agent is an ordinary DSH Session, so running state and pending interaction are reported by the host — that is what makes the two fit:
+
+| Happening now | Where it shows up |
+| --- | --- |
+| Codex rewriting three repos in the background | Working — one quiet strip |
+| Stopped for your approval or answer | Inbox, “needs approval” / “needs input” |
+| Finished and unseen | Inbox, an unread “done” dot |
+| Seen, not now | Settled / Snoozed |
+
+One computer, a few repos, a dozen agents — only what needs you right now in view. Settings → Inbox puts the native Workspaces view back any time.
+
+<p align="center">
+  <img src="./docs/images/t3-inbox-running.png" alt="Running: Codex keeps calling tools in the background while the sidebar folds it into Working with an elapsed timer, leaving the main pane undisturbed" width="920" />
+</p>
+
 ## More DSH Plugins
 
+- **[T3 Inbox](https://github.com/tungloong/dsh-t3-inbox)** turns the sidebar into an attention inbox; paired with this plugin it gets close to the T3 Code single-machine feel (see the section above).
 - [Yi Agent](https://github.com/ZY-WANG-0304/dsh-external-agent-yi) adds a third-party coding agent.
 - [Turn Rollback](https://github.com/ZY-WANG-0304/dsh-turn-rollback) restores conversations and workspace files by turn.
 - [Bundle Presets](https://github.com/ZY-WANG-0304/dsh-bundle-presets) saves and reapplies plugin combinations.
