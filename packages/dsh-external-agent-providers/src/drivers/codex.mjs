@@ -9,7 +9,7 @@ import { homedir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { codexActivity } from '../activity.mjs';
-import { inspectCodexNativeContext } from '../native-context.mjs';
+import { probeCodexNativeContext } from '../native-context.mjs';
 import {
   findBinaryExecutable,
   searchPaths,
@@ -232,8 +232,8 @@ export function createCodexDriver(options = {}) {
       if (cached.length > 0) onUpdate(cached);
       return probeCodexModels(resolveBinary, onUpdate, onDone);
     },
-    inspectNativeContext({ cwd } = {}) {
-      return inspectCodexNativeContext({ cwd });
+    inspectNativeContext({ cwd, signal } = {}) {
+      return probeCodexNativeContext({ binary: resolveBinary(), cwd, signal });
     },
     startTurn(input, sink) {
       const binary = resolveBinary();

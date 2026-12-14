@@ -7,9 +7,16 @@
  * or repeated skill listings.
  */
 
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { execFile, spawn } from 'node:child_process';
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { createInterface } from 'node:readline';
+
+const CODEX_PROBE_CACHE_TTL_MS = 30_000;
+const CODEX_PROBE_TIMEOUT_MS = 2500;
+const MAX_PROBE_CACHE_ENTRIES = 64;
+const codexProbeCache = new Map();
 
 function safeReadText(filePath) {
   if (!filePath || !existsSync(filePath)) return '';
@@ -49,10 +56,19 @@ function extractSkillNameFromFrontmatter(skillMdPath, fallbackName) {
  * Scan skill root directories for `SKILL.md` entries (including `.system/` subdirectories).
  * @param {string[]} rootDirs
  * @param {Set<string>} target
+ * @param {Set<string>} [visitedRealpaths]
  */
-export function collectSkillNamesFromDirs(rootDirs, target) {
+export function collectSkillNamesFromDirs(rootDirs, target, visitedRealpaths = new Set()) {
   for (const rootDir of rootDirs) {
     if (!rootDir || !existsSync(rootDir)) continue;
+    let canonicalRoot = rootDir;
+    try {
+      canonicalRoot = realpathSync(rootDir);
+    } catch {
+      canonicalRoot = resolve(rootDir);
+    }
+    if (visitedRealpaths.has(canonicalRoot)) continue;
+    visitedRealpaths.add(canonicalRoot);
     let entries;
     try {
       entries = readdirSync(rootDir, { withFileTypes: true });
@@ -77,10 +93,41 @@ export function collectSkillNamesFromDirs(rootDirs, target) {
         continue;
       }
       if (entry.name.startsWith('.')) {
-        collectSkillNamesFromDirs([entryPath], target);
+        collectSkillNamesFromDirs([entryPath], target, visitedRealpaths);
       }
     }
   }
+}
+
+function stripTomlComment(rawLine) {
+  let inSingle = false;
+  let inDouble = false;
+  let escaped = false;
+  for (let idx = 0; idx < rawLine.length; idx += 1) {
+    const ch = rawLine[idx];
+    if (inDouble) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inDouble = false;
+      }
+      continue;
+    }
+    if (inSingle) {
+      if (ch === "'") inSingle = false;
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+    } else if (ch === "'") {
+      inSingle = true;
+    } else if (ch === '#') {
+      return rawLine.slice(0, idx);
+    }
+  }
+  return rawLine;
 }
 
 /**
@@ -96,7 +143,7 @@ export function parseCodexMcpServerNames(tomlText) {
   let inDirectServerTable = false;
 
   for (const rawLine of tomlText.split(/\r?\n/)) {
-    const line = rawLine.replace(/#.*$/, '').trim();
+    const line = stripTomlComment(rawLine).trim();
     if (!line) continue;
     if (line.startsWith('[') && line.endsWith(']')) {
       const header = line.slice(1, -1).trim();
@@ -122,13 +169,18 @@ export function parseCodexMcpServerNames(tomlText) {
     }
     if (inDirectServerTable && currentServer) {
       const enabledMatch = line.match(/^enabled\s*=\s*(true|false)\b/i);
-      if (enabledMatch && enabledMatch[1].toLowerCase() === 'false') {
-        servers.set(currentServer, false);
+      if (enabledMatch) {
+        servers.set(currentServer, enabledMatch[1].toLowerCase() !== 'false');
       }
     }
   }
 
   return [...servers.entries()].filter(([, enabled]) => enabled).map(([name]) => name);
+}
+
+function isPathInsideOrEqual(targetPath, basePath) {
+  const rel = relative(basePath, targetPath);
+  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
 }
 
 function collectJsonMcpServerNames(filePath, target, cwd) {
@@ -149,11 +201,7 @@ function collectJsonMcpServerNames(filePath, target, cwd) {
       if (!projectCfg || typeof projectCfg !== 'object') continue;
       try {
         const resolvedProject = resolve(projectPath);
-        if (
-          normalizedCwd === resolvedProject ||
-          normalizedCwd.startsWith(`${resolvedProject}/`) ||
-          normalizedCwd.startsWith(`${resolvedProject}\\`)
-        ) {
+        if (isPathInsideOrEqual(normalizedCwd, resolvedProject)) {
           addMap(projectCfg.mcpServers);
         }
       } catch {}
@@ -213,6 +261,220 @@ export function inspectCodexNativeContext(options = {}) {
     mcpServers: [...mcpServers],
     skillNames: [...skillNames],
   };
+}
+
+function probeCodexMcpListViaCli(binary, cwd, signal, timeoutMs) {
+  return new Promise((resolvePromise) => {
+    if (!binary || signal?.aborted) {
+      resolvePromise(null);
+      return;
+    }
+    let settled = false;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      resolvePromise(value);
+    };
+    try {
+      const child = execFile(
+        binary,
+        ['mcp', 'list', '--json'],
+        {
+          cwd: cwd && existsSync(cwd) ? cwd : undefined,
+          timeout: timeoutMs,
+          maxBuffer: 2 * 1024 * 1024,
+        },
+        (error, stdout) => {
+          if (error || !stdout) {
+            finish(null);
+            return;
+          }
+          try {
+            const parsed = JSON.parse(stdout);
+            if (!Array.isArray(parsed)) {
+              finish(null);
+              return;
+            }
+            const names = [];
+            for (const item of parsed) {
+              if (!item || typeof item.name !== 'string' || !item.name.trim()) continue;
+              if (item.enabled === false) continue;
+              names.push(item.name.trim());
+            }
+            finish(names);
+          } catch {
+            finish(null);
+          }
+        },
+      );
+      const onAbort = () => {
+        try { child.kill('SIGKILL'); } catch {}
+        finish(null);
+      };
+      if (signal) {
+        signal.addEventListener('abort', onAbort, { once: true });
+        child.once('exit', () => signal.removeEventListener('abort', onAbort));
+      }
+    } catch {
+      finish(null);
+    }
+  });
+}
+
+function probeCodexSkillsViaAppServer(binary, cwd, signal, timeoutMs) {
+  return new Promise((resolvePromise) => {
+    if (!binary || signal?.aborted) {
+      resolvePromise(null);
+      return;
+    }
+    let settled = false;
+    let child = null;
+    let timer = null;
+    let rl = null;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      if (rl) {
+        try { rl.close(); } catch {}
+      }
+      if (child) {
+        try { child.kill('SIGKILL'); } catch {}
+      }
+      resolvePromise(value);
+    };
+
+    try {
+      child = spawn(binary, ['app-server'], {
+        cwd: cwd && existsSync(cwd) ? cwd : undefined,
+        stdio: ['pipe', 'pipe', 'ignore'],
+      });
+    } catch {
+      finish(null);
+      return;
+    }
+
+    const onAbort = () => finish(null);
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+      child.once('exit', () => signal.removeEventListener('abort', onAbort));
+    }
+    timer = setTimeout(() => finish(null), timeoutMs);
+    child.once('error', () => finish(null));
+    child.once('exit', () => finish(null));
+
+    rl = createInterface({ input: child.stdout });
+    rl.on('line', (line) => {
+      if (!line || !line.trim()) return;
+      let msg;
+      try {
+        msg = JSON.parse(line);
+      } catch {
+        return;
+      }
+      if (msg.id === 1 && !msg.error) {
+        const targetCwd = cwd || process.cwd();
+        try {
+          child.stdin.write(
+            JSON.stringify({
+              id: 2,
+              method: 'skills/list',
+              params: { cwds: [targetCwd] },
+            }) + '\n',
+          );
+        } catch {
+          finish(null);
+        }
+        return;
+      }
+      if (msg.id === 2) {
+        if (msg.error || !Array.isArray(msg.result?.data)) {
+          finish(null);
+          return;
+        }
+        const names = new Set();
+        for (const group of msg.result.data) {
+          if (!Array.isArray(group?.skills)) continue;
+          for (const skill of group.skills) {
+            if (!skill || typeof skill.name !== 'string' || !skill.name.trim()) continue;
+            if (skill.enabled === false) continue;
+            names.add(skill.name.trim());
+          }
+        }
+        finish([...names]);
+      }
+    });
+
+    try {
+      child.stdin.write(
+        JSON.stringify({
+          id: 1,
+          method: 'initialize',
+          params: {
+            clientInfo: { name: 'dsh-external-agents', version: '0.2.0' },
+            capabilities: { experimentalApi: true },
+          },
+        }) + '\n',
+      );
+    } catch {
+      finish(null);
+    }
+  });
+}
+
+/**
+ * Query Codex CLI directly for active MCP servers (`codex mcp list --json`) and
+ * enabled skills (`codex app-server` `skills/list`), with short TTL caching and
+ * automatic fallback to local file inspection when the CLI probe fails.
+ *
+ * @param {{ binary?: string | null; cwd?: string; signal?: AbortSignal; homeDir?: string; codexHome?: string; timeoutMs?: number; cacheTtlMs?: number }} [options]
+ */
+export async function probeCodexNativeContext(options = {}) {
+  const binary = typeof options.binary === 'string' && options.binary.trim() ? options.binary.trim() : '';
+  const cwd = typeof options.cwd === 'string' ? options.cwd : '';
+  const ttlMs = typeof options.cacheTtlMs === 'number' ? options.cacheTtlMs : CODEX_PROBE_CACHE_TTL_MS;
+  const timeoutMs = typeof options.timeoutMs === 'number' ? options.timeoutMs : CODEX_PROBE_TIMEOUT_MS;
+  const cacheKey = `${binary}\0${cwd}`;
+
+  if (ttlMs > 0) {
+    const cached = codexProbeCache.get(cacheKey);
+    if (cached && Date.now() - cached.ts < ttlMs) {
+      return cached.value;
+    }
+  }
+
+  let cliMcpServers = null;
+  let cliSkillNames = null;
+  if (binary) {
+    [cliMcpServers, cliSkillNames] = await Promise.all([
+      probeCodexMcpListViaCli(binary, cwd, options.signal, timeoutMs),
+      probeCodexSkillsViaAppServer(binary, cwd, options.signal, timeoutMs),
+    ]);
+  }
+
+  const fallback =
+    cliMcpServers === null || cliSkillNames === null
+      ? inspectCodexNativeContext({
+          cwd,
+          homeDir: options.homeDir,
+          codexHome: options.codexHome,
+        })
+      : null;
+
+  const result = {
+    mcpServers: cliMcpServers ?? fallback?.mcpServers ?? [],
+    skillNames: cliSkillNames ?? fallback?.skillNames ?? [],
+  };
+
+  if (ttlMs > 0 && binary && (cliMcpServers !== null || cliSkillNames !== null)) {
+    if (codexProbeCache.size >= MAX_PROBE_CACHE_ENTRIES) {
+      const oldestKey = codexProbeCache.keys().next().value;
+      if (oldestKey !== undefined) codexProbeCache.delete(oldestKey);
+    }
+    codexProbeCache.set(cacheKey, { ts: Date.now(), value: result });
+  }
+
+  return result;
 }
 
 /**

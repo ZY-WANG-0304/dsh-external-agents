@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { realpathSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -20,6 +21,7 @@ import {
   inspectClaudeNativeContext,
   inspectCodexNativeContext,
   parseCodexMcpServerNames,
+  probeCodexNativeContext,
 } from '../packages/dsh-external-agent-providers/src/native-context.mjs';
 import { createAntigravitySessionImporter } from '../packages/dsh-external-agent-providers/src/importers/antigravity.mjs';
 import { createClaudeSessionImporter } from '../packages/dsh-external-agent-providers/src/importers/claude.mjs';
@@ -325,7 +327,7 @@ test('zero-@deepseek-ai driver modules and runtime-kit have no DSH core imports 
   }
 });
 
-test('native-context inspects Codex, Claude, and Antigravity MCP servers and skills without DSH imports', () => {
+test('native-context inspects Codex, Claude, and Antigravity MCP servers and skills without DSH imports', async () => {
   const tempRoot = mkdtempSync(join(tmpdir(), 'dsh-native-ctx-'));
   try {
     const homeDir = join(tempRoot, 'home');
@@ -337,6 +339,10 @@ test('native-context inspects Codex, Claude, and Antigravity MCP servers and ski
     mkdirSync(join(homeDir, '.gemini', 'config', 'skills', 'agy-only'), { recursive: true });
     mkdirSync(join(cwd, '.codex'), { recursive: true });
     mkdirSync(join(cwd, '.claude'), { recursive: true });
+    // Symlink loop inside hidden skills subdir must not recurse infinitely
+    try {
+      symlinkSync(join(homeDir, '.codex', 'skills'), join(homeDir, '.codex', 'skills', '.loop'));
+    } catch {}
 
     writeFileSync(
       join(homeDir, '.codex', 'skills', 'codex-only', 'SKILL.md'),
@@ -403,6 +409,87 @@ test('native-context inspects Codex, Claude, and Antigravity MCP servers and ski
     const agyCtx = inspectAntigravityNativeContext({ homeDir, geminiHome: join(homeDir, '.gemini'), cwd });
     assert.deepEqual(agyCtx.mcpServers.sort(), ['agy_mcp']);
     assert.deepEqual(agyCtx.skillNames.sort(), ['agy-only', 'shared-skill']);
+
+    // Codex CLI probe (mcp list --json + app-server skills/list) with caching
+    const fakeCodex = join(tempRoot, 'fake-codex-probe.mjs');
+    const probeCountFile = join(tempRoot, 'probe-count.txt');
+    writeFileSync(probeCountFile, '');
+    writeFileSync(
+      fakeCodex,
+      `#!${process.execPath}
+import { appendFileSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+const args = process.argv.slice(2);
+appendFileSync(${JSON.stringify(probeCountFile)}, args.join(' ') + '\\n');
+if (args[0] === 'mcp' && args[1] === 'list') {
+  process.stdout.write(JSON.stringify([
+    { name: 'everme', enabled: true },
+    { name: 'computer-use', enabled: false },
+    { name: 'trace-canvas', enabled: true },
+  ]));
+  process.exit(0);
+}
+if (args[0] === 'app-server') {
+  const rl = createInterface({ input: process.stdin });
+  rl.on('line', (line) => {
+    const msg = JSON.parse(line);
+    if (msg.method === 'initialize') {
+      process.stdout.write(JSON.stringify({ id: msg.id, result: {} }) + '\\n');
+    } else if (msg.method === 'skills/list') {
+      process.stdout.write(JSON.stringify({
+        id: msg.id,
+        result: {
+          data: [{
+            cwd: msg.params?.cwds?.[0],
+            skills: [
+              { name: 'plugin:skill-a', enabled: true },
+              { name: 'disabled-skill', enabled: false },
+              { name: 'shared-skill', enabled: true },
+            ],
+          }],
+        },
+      }) + '\\n');
+    }
+  });
+}
+`,
+    );
+    chmodSync(fakeCodex, 0o755);
+
+    const probed1 = await probeCodexNativeContext({
+      binary: fakeCodex,
+      cwd,
+      homeDir,
+      codexHome: join(homeDir, '.codex'),
+      cacheTtlMs: 30_000,
+    });
+    assert.deepEqual(probed1.mcpServers.sort(), ['everme', 'trace-canvas']);
+    assert.deepEqual(probed1.skillNames.sort(), ['plugin:skill-a', 'shared-skill']);
+
+    const invocationsAfterFirst = readFileSync(probeCountFile, 'utf8').trim().split('\n').length;
+    assert.equal(invocationsAfterFirst, 2);
+
+    // Second call within TTL hits cache without re-spawning CLI
+    const probed2 = await probeCodexNativeContext({
+      binary: fakeCodex,
+      cwd,
+      homeDir,
+      codexHome: join(homeDir, '.codex'),
+      cacheTtlMs: 30_000,
+    });
+    assert.deepEqual(probed2, probed1);
+    assert.equal(readFileSync(probeCountFile, 'utf8').trim().split('\n').length, 2);
+
+    // Fallback to file inspection when binary is unavailable
+    const fallback = await probeCodexNativeContext({
+      binary: null,
+      cwd,
+      homeDir,
+      codexHome: join(homeDir, '.codex'),
+      cacheTtlMs: 0,
+    });
+    assert.deepEqual(fallback.mcpServers.sort(), ['everme', 'local_codex_srv', 'trace-canvas']);
+    assert.deepEqual(fallback.skillNames.sort(), ['codex-frontmatter-name', 'imagegen', 'shared-skill']);
   } finally {
     rmSync(tempRoot, { recursive: true, force: true });
   }
