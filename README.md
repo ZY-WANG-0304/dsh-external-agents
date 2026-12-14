@@ -94,7 +94,7 @@ Open **Harness Bridge** in the composer to preview host context and choose which
 
 ## Pairing with T3 Inbox
 
-**Half the T3 Code experience.**
+**T3 Code experience (50%).**
 
 <p align="center">
   <img src="./docs/images/t3-inbox-new-session.png" alt="New session page: the sidebar lists sessions by attention, one waiting on approval, with Codex + Harness tools in the composer" width="920" />
