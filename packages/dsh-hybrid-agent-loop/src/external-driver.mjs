@@ -20,6 +20,7 @@ import {
   pluginRecordOf,
 } from '@deepseek-ai/dsh-session';
 import { AssistantStreamAttempt } from './assistant-stream.mjs';
+import { HISTORY_TOOL_NAME, buildBudgetedHandoff } from './handoff-budget.mjs';
 import { normalizeCapabilities } from './registry.mjs';
 
 /** Durable ignorable plugin record type for external CLI session bindings. */
@@ -279,61 +280,49 @@ export function extractPromptPayload(messages, ctx) {
  */
 export function buildHandoffSummary(session, options = {}) {
   const normalized = typeof options === 'number' ? { maxChars: options } : options;
-  const maxChars = normalized.maxChars ?? 6000;
-  const afterSeq = normalized.afterSeq;
-  const header =
-    normalized.header ??
-    'Prior conversation summary from this DSH session (previous provider/model):';
+  return buildBudgetedHandoff(session, normalized).text;
+}
 
-  const lines = [];
-  const pushMessage = (msg) => {
-    if (!msg || (msg.role !== 'user' && msg.role !== 'assistant')) return;
-    if (msg.source?.kind === 'runtime-context') return;
-    const text = (msg.content || [])
-      .filter((block) => block?.type === 'text' && typeof block.text === 'string')
-      .map((block) => block.text.trim())
-      .filter(Boolean)
-      .join('\n');
-    if (!text) return;
-    const roleLabel = msg.role === 'user' ? 'User' : 'Assistant';
-    lines.push(`${roleLabel}: ${text.slice(0, 1200)}`);
-  };
-
-  if (typeof afterSeq === 'number') {
-    const surfaceSeqs = session.surface?.nodes ?? [];
-    const derived = session.deriveMessages?.() ?? [];
-    if (surfaceSeqs.length === derived.length && surfaceSeqs.length > 0) {
-      for (let idx = 0; idx < derived.length; idx += 1) {
-        const seq = surfaceSeqs[idx];
-        if (typeof seq === 'number' && seq <= afterSeq) continue;
-        pushMessage(derived[idx]);
-      }
-    } else {
-      const events = session.snapshotEvents?.() ?? [];
-      for (const event of events) {
-        if (typeof event?.seq === 'number' && event.seq <= afterSeq) continue;
-        if (event?.type === 'user/message') {
-          pushMessage(event.data);
-        } else if (event?.type === 'assistant/message') {
-          pushMessage(event.data?.message);
-        }
-      }
+/**
+ * Determine whether an inherited binding from a parent DSH session is safe to
+ * pass to a tip-only native fork (`capabilities.fork && !capabilities.forkAtTurn`).
+ * Tip-only forks cannot truncate parent turns after the fork boundary, so we
+ * require the parent session to still be live (or readable) and have no turns
+ * recorded on that same external thread after `binding.syncedUpToSeq`.
+ *
+ * @param {any} ctx
+ * @param {any} binding
+ */
+function isSafeForTipOnlyNativeFork(ctx, binding) {
+  const parentSessionId = typeof binding?.dshSessionId === 'string' ? binding.dshSessionId : '';
+  if (!parentSessionId) return false;
+  const parentSession =
+    ctx.get?.('agents')?.get?.(parentSessionId)?.session ??
+    ctx.get?.('sessions')?.get?.(parentSessionId);
+  if (!parentSession || typeof parentSession.snapshotEvents !== 'function') {
+    return false;
+  }
+  const parentEvents = parentSession.snapshotEvents();
+  const syncedSeq = typeof binding.syncedUpToSeq === 'number' ? binding.syncedUpToSeq : -1;
+  const recordSeq = typeof binding.recordSeq === 'number' ? binding.recordSeq : -1;
+  const watermark = Math.max(syncedSeq, recordSeq);
+  if (watermark < 0) return false;
+  for (let idx = parentEvents.length - 1; idx >= 0; idx -= 1) {
+    const event = parentEvents[idx];
+    const seq = typeof event?.seq === 'number' ? event.seq : idx;
+    if (seq <= watermark) break;
+    const record = pluginRecordOf(event);
+    if (
+      record?.type === CLI_BINDING_RECORD_TYPE &&
+      record.data?.externalSessionId === binding.externalSessionId
+    ) {
+      return false;
     }
-  } else {
-    const derived = session.deriveMessages?.() ?? [];
-    for (const msg of derived) {
-      pushMessage(msg);
+    if (event?.type === 'turn/start' || event?.type === 'user/message') {
+      return false;
     }
   }
-  if (lines.length === 0) return '';
-  const joined = lines.join('\n\n');
-  const tail = joined.length > maxChars ? joined.slice(-maxChars) : joined;
-  return [
-    '<conversation-handoff>',
-    header,
-    tail,
-    '</conversation-handoff>',
-  ].join('\n');
+  return true;
 }
 
 function latestSessionSeq(session) {
@@ -482,64 +471,100 @@ export async function executeExternalCliTurn(params) {
   const matchesImportedBinding =
     Boolean(existingBinding?.imported) &&
     existingBinding.engine === engine;
-  const matchesRuntimeBinding =
-    existingBinding?.engine === engine &&
-    existingBinding.model === (modelArg || '') &&
-    existingBinding.reasoning === reasoningArg &&
-    existingBinding.permission === permission &&
-    Boolean(existingBinding.planMode) === planMode;
+  const matchesRuntimeBinding = existingBinding?.engine === engine;
   const canResumeBinding =
     supportsResume &&
     Boolean(existingBinding?.externalSessionId) &&
     !existingBinding.inheritedFromFork &&
     (matchesRuntimeBinding || matchesImportedBinding);
+  const canNativeForkAtTurn =
+    Boolean(existingBinding?.inheritedFromFork) &&
+    Boolean(existingBinding?.externalSessionId) &&
+    existingBinding.engine === engine &&
+    capabilities.fork &&
+    capabilities.forkAtTurn &&
+    Boolean(existingBinding.externalTurnId);
+  const canNativeForkAtTip =
+    Boolean(existingBinding?.inheritedFromFork) &&
+    Boolean(existingBinding?.externalSessionId) &&
+    existingBinding.engine === engine &&
+    capabilities.fork &&
+    !canNativeForkAtTurn &&
+    isSafeForTipOnlyNativeFork(ctx, existingBinding);
+  const canForkBinding = !canResumeBinding && (canNativeForkAtTurn || canNativeForkAtTip);
 
-  const resumeWatermarkSeq = canResumeBinding
-    ? resolveBindingWatermarkSeq(session, existingBinding)
-    : undefined;
-  const priorHandoff = !canResumeBinding
-    ? buildHandoffSummary(
-        session,
-        existingBinding?.inheritedFromFork
-          ? {
-              header:
-                'Conversation history from this rewound/forked DSH session (starting a fresh external CLI thread from the fork point):',
-            }
-          : undefined,
-      )
-    : typeof resumeWatermarkSeq === 'number'
-      ? buildHandoffSummary(session, {
-          afterSeq: resumeWatermarkSeq,
-          header:
-            'Incremental conversation update since your last turn in this DSH session (handled by another model / native DSH):',
-        })
-      : '';
+  const resumeWatermarkSeq =
+    canResumeBinding || canForkBinding
+      ? resolveBindingWatermarkSeq(session, existingBinding)
+      : undefined;
   const contributions = await externalAgents.prepareTurnContributions({
     sessionId: session.id,
     driver,
     permission,
     cwd,
     signal,
-    isResuming: canResumeBinding,
+    isResuming: canResumeBinding || canForkBinding,
     agentPresetId,
     planMode,
   });
 
   const combinedSystemPromptAppend = contributions.systemPromptAppends.join('\n\n');
-  const promptSections = [];
-  if (combinedSystemPromptAppend && !capabilities.systemPromptAppend) {
-    promptSections.push(combinedSystemPromptAppend);
-  }
-  if (contributions.promptPrefixes.length > 0) {
-    promptSections.push(contributions.promptPrefixes.join('\n\n'));
-  }
-  if (priorHandoff) {
-    promptSections.push(priorHandoff);
-  }
-  const effectivePrompt =
-    promptSections.length > 0
+  const historyToolAvailable = Boolean(
+    capabilities.mcpServers &&
+      contributions.mcpServers &&
+      Object.prototype.hasOwnProperty.call(contributions.mcpServers, 'dsh_host'),
+  );
+  const handoffBudgetBase = {
+    contextWindow: resolvedModel?.context?.contextWindow,
+    reservedChars:
+      userPrompt.length +
+      combinedSystemPromptAppend.length +
+      contributions.promptPrefixes.join('\n\n').length,
+    historyToolAvailable,
+    historyToolName: HISTORY_TOOL_NAME,
+  };
+  const buildEffectivePrompt = (mode) => {
+    const priorHandoff =
+      mode === 'fresh'
+        ? buildHandoffSummary(session, {
+            ...handoffBudgetBase,
+            ...(existingBinding?.inheritedFromFork
+              ? {
+                  header:
+                    'Conversation history from this rewound/forked DSH session (starting a fresh external CLI thread from the fork point):',
+                }
+              : {}),
+          })
+        : typeof resumeWatermarkSeq === 'number'
+          ? buildHandoffSummary(session, {
+              ...handoffBudgetBase,
+              afterSeq: resumeWatermarkSeq,
+              header:
+                mode === 'fork'
+                  ? 'Incremental conversation update between the forked external thread turn and the fork point (handled by another model / native DSH):'
+                  : 'Incremental conversation update since your last turn in this DSH session (handled by another model / native DSH):',
+            })
+          : '';
+    const promptSections = [];
+    if (combinedSystemPromptAppend && !capabilities.systemPromptAppend) {
+      promptSections.push(combinedSystemPromptAppend);
+    }
+    if (contributions.promptPrefixes.length > 0) {
+      promptSections.push(contributions.promptPrefixes.join('\n\n'));
+    }
+    if (priorHandoff) {
+      promptSections.push(priorHandoff);
+    }
+    return promptSections.length > 0
       ? `${promptSections.join('\n\n')}\n\nCurrent user request:\n${userPrompt}`
       : userPrompt;
+  };
+  const initialMode = canResumeBinding ? 'resume' : canForkBinding ? 'fork' : 'fresh';
+  const effectivePrompt = buildEffectivePrompt(initialMode);
+  const forkFromSessionId = canForkBinding ? existingBinding.externalSessionId : undefined;
+  const forkAtTurnId = canNativeForkAtTurn
+    ? existingBinding.externalTurnId
+    : undefined;
 
   let stepNumber = 1;
   let stepOpen = false;
@@ -553,6 +578,7 @@ export async function executeExternalCliTurn(params) {
   let toolRecovery = null;
   let stopRecovery = null;
   let boundSessionId = canResumeBinding ? existingBinding.externalSessionId : undefined;
+  let boundTurnId = undefined;
   let bindingPersistedThisTurn = false;
   let sessionBoundReceived = false;
   let hasAssistantOutput = false;
@@ -568,6 +594,7 @@ export async function executeExternalCliTurn(params) {
         permission,
         planMode,
         externalSessionId,
+        ...(boundTurnId ? { externalTurnId: boundTurnId } : {}),
         dshSessionId: session.id,
         syncedUpToTurn: turn,
         syncedUpToSeq: latestSessionSeq(session),
@@ -836,12 +863,21 @@ export async function executeExternalCliTurn(params) {
                 : typeof event.externalSessionId === 'string' && event.externalSessionId
                   ? event.externalSessionId
                   : '';
+            if (typeof event.turnId === 'string' && event.turnId) {
+              boundTurnId = event.turnId;
+            }
             if (!externalSessionId) return;
             sessionBoundReceived = true;
             const changed = externalSessionId !== boundSessionId;
             boundSessionId = externalSessionId;
             if (changed || (matchesImportedBinding && !bindingPersistedThisTurn)) {
               persistCliBinding(externalSessionId);
+            }
+            return;
+          }
+          case 'turn_bound': {
+            if (typeof event.turnId === 'string' && event.turnId) {
+              boundTurnId = event.turnId;
             }
             return;
           }
@@ -939,36 +975,69 @@ export async function executeExternalCliTurn(params) {
       },
     };
 
-    const turnHandle = driver.startTurn(
-      {
-        cwd,
-        model: modelArg,
-        reasoningEffort: reasoningArg || undefined,
-        permission,
-        planMode,
-        ...(capabilities.systemPromptAppend && combinedSystemPromptAppend
-          ? { systemPromptAppend: combinedSystemPromptAppend }
-          : {}),
-        prompt: effectivePrompt,
-        attachments: imageAttachments,
-        externalSessionId: canResumeBinding ? existingBinding.externalSessionId : undefined,
-        mcpServers: contributions.mcpServers,
-        env: contributions.env,
-        signal,
-      },
-      sink,
-    );
+    const runDriverTurn = async ({ promptText, externalSessionId, forkFromId, forkTurnId }) => {
+      const turnHandle = driver.startTurn(
+        {
+          cwd,
+          model: modelArg,
+          reasoningEffort: reasoningArg || undefined,
+          permission,
+          planMode,
+          ...(capabilities.systemPromptAppend && combinedSystemPromptAppend
+            ? { systemPromptAppend: combinedSystemPromptAppend }
+            : {}),
+          prompt: promptText,
+          attachments: imageAttachments,
+          externalSessionId,
+          ...(forkFromId ? { forkFromSessionId: forkFromId } : {}),
+          ...(forkTurnId ? { forkAtTurnId: forkTurnId } : {}),
+          mcpServers: contributions.mcpServers,
+          env: contributions.env,
+          signal,
+        },
+        sink,
+      );
 
-    if (turnHandle && typeof turnHandle.steer === 'function') {
-      onSteerReady?.(async (steerText, steerImagePaths) => {
-        const accepted = await turnHandle.steer(steerText, steerImagePaths);
-        if (accepted === false) {
-          throw new Error('Driver declined live steer');
-        }
+      if (turnHandle && typeof turnHandle.steer === 'function') {
+        onSteerReady?.(async (steerText, steerImagePaths) => {
+          const accepted = await turnHandle.steer(steerText, steerImagePaths);
+          if (accepted === false) {
+            throw new Error('Driver declined live steer');
+          }
+        });
+      } else {
+        onSteerReady?.(null);
+      }
+
+      await (turnHandle?.done ?? turnHandle);
+    };
+
+    try {
+      await runDriverTurn({
+        promptText: effectivePrompt,
+        externalSessionId: canResumeBinding ? existingBinding.externalSessionId : undefined,
+        forkFromId: forkFromSessionId,
+        forkTurnId: forkAtTurnId,
+      });
+    } catch (forkError) {
+      const canFallbackFromFork =
+        canForkBinding &&
+        !signal.aborted &&
+        !hasAssistantOutput &&
+        activeTools.size === 0;
+      if (!canFallbackFromFork) {
+        throw forkError;
+      }
+      boundSessionId = undefined;
+      boundTurnId = undefined;
+      sessionBoundReceived = false;
+      await runDriverTurn({
+        promptText: buildEffectivePrompt('fresh'),
+        externalSessionId: undefined,
+        forkFromId: undefined,
+        forkTurnId: undefined,
       });
     }
-
-    await (turnHandle?.done ?? turnHandle);
     turnClosed = true;
 
     for (const [activityId, entry] of activeTools.entries()) {
