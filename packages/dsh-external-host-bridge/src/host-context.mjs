@@ -69,7 +69,7 @@ function collectBridgedMcpServers(bridgedDshNames) {
   return servers;
 }
 
-function shouldSkipSection(name, bridgedDshNames, bridgedMcpServers, nativeMcpServers) {
+function shouldSkipSection(name, bridgedDshNames, bridgedMcpServers) {
   if (!name || SKIPPED_SECTION_NAMES.has(name)) return true;
   if (name === PERSONA_PREFIX_SECTION || name === PERSONA_SUFFIX_SECTION) return true;
   if (name === 'mcp-resource-servers') {
@@ -77,10 +77,7 @@ function shouldSkipSection(name, bridgedDshNames, bridgedMcpServers, nativeMcpSe
   }
   if (name.startsWith('mcp:')) {
     const serverKey = normalizeMcpServerName(name.slice('mcp:'.length));
-    if (!serverKey) return true;
-    if (nativeMcpServers.has(serverKey) && !bridgedMcpServers.has(serverKey)) return true;
-    if (bridgedMcpServers.size === 0 || !bridgedMcpServers.has(serverKey)) return true;
-    return false;
+    return !serverKey || !bridgedMcpServers.has(serverKey);
   }
   if (name.startsWith('tool:')) {
     const toolKey = name.slice('tool:'.length);
@@ -124,7 +121,7 @@ function truncateText(text, maxChars) {
  * @param {Set<string>} nativeMcpServers
  * @param {AbortSignal} signal
  */
-async function collectPresetAndPluginGuidance(hostCtx, parentAgent, toolSet, bridgedDshNames, nativeMcpServers, signal) {
+async function collectPresetAndPluginGuidance(hostCtx, parentAgent, toolSet, bridgedDshNames, signal) {
   const systemPrompt = hostCtx.get?.('systemPrompt');
   if (!systemPrompt || typeof systemPrompt.assemble !== 'function') {
     return { personaParts: [], extraSections: [] };
@@ -158,7 +155,7 @@ async function collectPresetAndPluginGuidance(hostCtx, parentAgent, toolSet, bri
         }
         continue;
       }
-      if (!shouldSkipSection(section.name, bridgedDshNames, bridgedMcpServers, nativeMcpServers)) {
+      if (!shouldSkipSection(section.name, bridgedDshNames, bridgedMcpServers)) {
         extraSections.push({
           name: section.name,
           text: truncateText(trimmed, 1200),
@@ -250,11 +247,6 @@ export async function buildDshHostEnvironmentBlock(params) {
   } catch {}
 
   const bridgedDshNames = mcpBridged ? new Set(dshToMcp.keys()) : new Set();
-  const nativeMcpServers = new Set();
-  for (const name of nativeContext?.mcpServers || []) {
-    const normalized = normalizeMcpServerName(name);
-    if (normalized) nativeMcpServers.add(normalized);
-  }
   const nativeSkillNames = new Set();
   for (const name of nativeContext?.skillNames || []) {
     const normalized = String(name || '').trim().toLowerCase();
@@ -266,7 +258,6 @@ export async function buildDshHostEnvironmentBlock(params) {
       parentAgent,
       toolSet,
       bridgedDshNames,
-      nativeMcpServers,
       turnContext.signal,
     ),
     bridgedDshNames.has('skill') || (!mcpBridged && dshToMcp.has('skill'))

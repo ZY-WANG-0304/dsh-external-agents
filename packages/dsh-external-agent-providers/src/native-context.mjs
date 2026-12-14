@@ -17,6 +17,7 @@ const CODEX_PROBE_CACHE_TTL_MS = 30_000;
 const CODEX_PROBE_TIMEOUT_MS = 2500;
 const MAX_PROBE_CACHE_ENTRIES = 64;
 const codexProbeCache = new Map();
+const codexProbeInFlight = new Map();
 
 function safeReadText(filePath) {
   if (!filePath || !existsSync(filePath)) return '';
@@ -39,7 +40,7 @@ function safeReadJson(filePath) {
 }
 
 function extractSkillNameFromFrontmatter(skillMdPath, fallbackName) {
-  const raw = safeReadText(skillMdPath);
+  const raw = safeReadText(skillMdPath).replace(/^\uFEFF/, '');
   if (!raw) return fallbackName;
   const match = raw.match(/^---\r?\n([\s\S]*?)\r?\n---/);
   if (match) {
@@ -183,29 +184,54 @@ function isPathInsideOrEqual(targetPath, basePath) {
   return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
 }
 
-function collectJsonMcpServerNames(filePath, target, cwd) {
+function collectJsonMcpServerNames(filePath, target, cwd, disabledNames = new Set()) {
   const parsed = safeReadJson(filePath);
   if (!parsed) return;
+  const addDisabledList = (list) => {
+    if (!Array.isArray(list)) return;
+    for (const item of list) {
+      if (typeof item === 'string' && item.trim()) {
+        disabledNames.add(item.trim());
+      }
+    }
+  };
   const addMap = (mapObj) => {
     if (!mapObj || typeof mapObj !== 'object' || Array.isArray(mapObj)) return;
     for (const [name, cfg] of Object.entries(mapObj)) {
-      if (!name || !name.trim()) continue;
-      if (cfg && typeof cfg === 'object' && cfg.disabled === true) continue;
-      target.add(name.trim());
+      const trimmed = typeof name === 'string' ? name.trim() : '';
+      if (!trimmed) continue;
+      if (cfg && typeof cfg === 'object' && (cfg.disabled === true || cfg.enabled === false)) {
+        disabledNames.add(trimmed);
+        target.delete(trimmed);
+        continue;
+      }
+      if (!disabledNames.has(trimmed)) {
+        target.add(trimmed);
+      }
     }
   };
+  addDisabledList(parsed.disabledMcpjsonServers);
   addMap(parsed.mcpServers);
   if (cwd && parsed.projects && typeof parsed.projects === 'object') {
     const normalizedCwd = resolve(cwd);
+    const matchedProjects = [];
     for (const [projectPath, projectCfg] of Object.entries(parsed.projects)) {
       if (!projectCfg || typeof projectCfg !== 'object') continue;
       try {
         const resolvedProject = resolve(projectPath);
         if (isPathInsideOrEqual(normalizedCwd, resolvedProject)) {
-          addMap(projectCfg.mcpServers);
+          matchedProjects.push([resolvedProject.length, projectCfg]);
         }
       } catch {}
     }
+    matchedProjects.sort((a, b) => a[0] - b[0]);
+    for (const [, projectCfg] of matchedProjects) {
+      addDisabledList(projectCfg.disabledMcpjsonServers);
+      addMap(projectCfg.mcpServers);
+    }
+  }
+  for (const disabled of disabledNames) {
+    target.delete(disabled);
   }
 }
 
@@ -270,13 +296,23 @@ function probeCodexMcpListViaCli(binary, cwd, signal, timeoutMs) {
       return;
     }
     let settled = false;
+    let child = null;
+    const onAbort = () => {
+      if (child) {
+        try { child.kill('SIGKILL'); } catch {}
+      }
+      finish(null);
+    };
     const finish = (value) => {
       if (settled) return;
       settled = true;
+      if (signal) {
+        signal.removeEventListener('abort', onAbort);
+      }
       resolvePromise(value);
     };
     try {
-      const child = execFile(
+      child = execFile(
         binary,
         ['mcp', 'list', '--json'],
         {
@@ -307,13 +343,8 @@ function probeCodexMcpListViaCli(binary, cwd, signal, timeoutMs) {
           }
         },
       );
-      const onAbort = () => {
-        try { child.kill('SIGKILL'); } catch {}
-        finish(null);
-      };
       if (signal) {
         signal.addEventListener('abort', onAbort, { once: true });
-        child.once('exit', () => signal.removeEventListener('abort', onAbort));
       }
     } catch {
       finish(null);
@@ -331,9 +362,13 @@ function probeCodexSkillsViaAppServer(binary, cwd, signal, timeoutMs) {
     let child = null;
     let timer = null;
     let rl = null;
+    const onAbort = () => finish(null);
     const finish = (value) => {
       if (settled) return;
       settled = true;
+      if (signal) {
+        signal.removeEventListener('abort', onAbort);
+      }
       if (timer) clearTimeout(timer);
       if (rl) {
         try { rl.close(); } catch {}
@@ -354,14 +389,13 @@ function probeCodexSkillsViaAppServer(binary, cwd, signal, timeoutMs) {
       return;
     }
 
-    const onAbort = () => finish(null);
     if (signal) {
       signal.addEventListener('abort', onAbort, { once: true });
-      child.once('exit', () => signal.removeEventListener('abort', onAbort));
     }
     timer = setTimeout(() => finish(null), timeoutMs);
     child.once('error', () => finish(null));
     child.once('exit', () => finish(null));
+    child.stdin?.on('error', () => {});
 
     rl = createInterface({ input: child.stdout });
     rl.on('line', (line) => {
@@ -372,7 +406,11 @@ function probeCodexSkillsViaAppServer(binary, cwd, signal, timeoutMs) {
       } catch {
         return;
       }
-      if (msg.id === 1 && !msg.error) {
+      if (msg.id === 1) {
+        if (msg.error) {
+          finish(null);
+          return;
+        }
         const targetCwd = cwd || process.cwd();
         try {
           child.stdin.write(
@@ -432,49 +470,73 @@ function probeCodexSkillsViaAppServer(binary, cwd, signal, timeoutMs) {
 export async function probeCodexNativeContext(options = {}) {
   const binary = typeof options.binary === 'string' && options.binary.trim() ? options.binary.trim() : '';
   const cwd = typeof options.cwd === 'string' ? options.cwd : '';
+  const codexHome = options.codexHome || process.env.CODEX_HOME || '';
   const ttlMs = typeof options.cacheTtlMs === 'number' ? options.cacheTtlMs : CODEX_PROBE_CACHE_TTL_MS;
   const timeoutMs = typeof options.timeoutMs === 'number' ? options.timeoutMs : CODEX_PROBE_TIMEOUT_MS;
-  const cacheKey = `${binary}\0${cwd}`;
+  const cacheKey = `${binary}\0${cwd}\0${codexHome}`;
 
   if (ttlMs > 0) {
     const cached = codexProbeCache.get(cacheKey);
     if (cached && Date.now() - cached.ts < ttlMs) {
       return cached.value;
     }
+    const existing = codexProbeInFlight.get(cacheKey);
+    if (existing) {
+      return existing;
+    }
   }
 
-  let cliMcpServers = null;
-  let cliSkillNames = null;
-  if (binary) {
-    [cliMcpServers, cliSkillNames] = await Promise.all([
-      probeCodexMcpListViaCli(binary, cwd, options.signal, timeoutMs),
-      probeCodexSkillsViaAppServer(binary, cwd, options.signal, timeoutMs),
-    ]);
-  }
+  const runProbe = async () => {
+    let cliMcpServers = null;
+    let cliSkillNames = null;
+    if (binary) {
+      [cliMcpServers, cliSkillNames] = await Promise.all([
+        probeCodexMcpListViaCli(binary, cwd, options.signal, timeoutMs),
+        probeCodexSkillsViaAppServer(binary, cwd, options.signal, timeoutMs),
+      ]);
+    }
 
-  const fallback =
-    cliMcpServers === null || cliSkillNames === null
-      ? inspectCodexNativeContext({
-          cwd,
-          homeDir: options.homeDir,
-          codexHome: options.codexHome,
-        })
-      : null;
+    const fallback =
+      cliMcpServers === null || cliSkillNames === null
+        ? inspectCodexNativeContext({
+            cwd,
+            homeDir: options.homeDir,
+            codexHome: options.codexHome,
+          })
+        : null;
 
-  const result = {
-    mcpServers: cliMcpServers ?? fallback?.mcpServers ?? [],
-    skillNames: cliSkillNames ?? fallback?.skillNames ?? [],
+    const result = {
+      mcpServers: cliMcpServers ?? fallback?.mcpServers ?? [],
+      skillNames: cliSkillNames ?? fallback?.skillNames ?? [],
+    };
+
+    if (
+      ttlMs > 0 &&
+      binary &&
+      !options.signal?.aborted &&
+      cliMcpServers !== null &&
+      cliSkillNames !== null
+    ) {
+      if (codexProbeCache.size >= MAX_PROBE_CACHE_ENTRIES) {
+        const oldestKey = codexProbeCache.keys().next().value;
+        if (oldestKey !== undefined) codexProbeCache.delete(oldestKey);
+      }
+      codexProbeCache.set(cacheKey, { ts: Date.now(), value: result });
+    }
+
+    return result;
   };
 
-  if (ttlMs > 0 && binary && (cliMcpServers !== null || cliSkillNames !== null)) {
-    if (codexProbeCache.size >= MAX_PROBE_CACHE_ENTRIES) {
-      const oldestKey = codexProbeCache.keys().next().value;
-      if (oldestKey !== undefined) codexProbeCache.delete(oldestKey);
-    }
-    codexProbeCache.set(cacheKey, { ts: Date.now(), value: result });
+  const promise = runProbe();
+  if (ttlMs > 0 && binary) {
+    codexProbeInFlight.set(cacheKey, promise);
+    promise.finally(() => {
+      if (codexProbeInFlight.get(cacheKey) === promise) {
+        codexProbeInFlight.delete(cacheKey);
+      }
+    });
   }
-
-  return result;
+  return promise;
 }
 
 /**
@@ -485,14 +547,18 @@ export function inspectClaudeNativeContext(options = {}) {
   const home = options.homeDir || homedir();
   const claudeHome = options.claudeHome || process.env.CLAUDE_CONFIG_DIR || join(home, '.claude');
   const mcpServers = new Set();
+  const disabledServers = new Set();
   const skillNames = new Set();
 
-  collectJsonMcpServerNames(join(home, '.claude.json'), mcpServers, options.cwd);
-  collectJsonMcpServerNames(join(claudeHome, 'settings.json'), mcpServers, options.cwd);
+  collectJsonMcpServerNames(join(home, '.claude.json'), mcpServers, options.cwd, disabledServers);
+  collectJsonMcpServerNames(join(claudeHome, 'settings.json'), mcpServers, options.cwd, disabledServers);
   for (const dir of walkAncestors(options.cwd)) {
-    collectJsonMcpServerNames(join(dir, '.mcp.json'), mcpServers, options.cwd);
-    collectJsonMcpServerNames(join(dir, '.claude', 'settings.json'), mcpServers, options.cwd);
-    collectJsonMcpServerNames(join(dir, '.claude', 'settings.local.json'), mcpServers, options.cwd);
+    collectJsonMcpServerNames(join(dir, '.mcp.json'), mcpServers, options.cwd, disabledServers);
+    collectJsonMcpServerNames(join(dir, '.claude', 'settings.json'), mcpServers, options.cwd, disabledServers);
+    collectJsonMcpServerNames(join(dir, '.claude', 'settings.local.json'), mcpServers, options.cwd, disabledServers);
+  }
+  for (const disabled of disabledServers) {
+    mcpServers.delete(disabled);
   }
 
   const skillDirs = [

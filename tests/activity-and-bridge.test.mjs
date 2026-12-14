@@ -346,7 +346,7 @@ test('native-context inspects Codex, Claude, and Antigravity MCP servers and ski
 
     writeFileSync(
       join(homeDir, '.codex', 'skills', 'codex-only', 'SKILL.md'),
-      '---\nname: codex-frontmatter-name\n---\n# body\n',
+      '\uFEFF---\nname: codex-frontmatter-name\n---\n# body\n',
     );
     writeFileSync(join(homeDir, '.codex', 'skills', '.system', 'imagegen', 'SKILL.md'), '# imagegen\n');
     writeFileSync(join(homeDir, '.agents', 'skills', 'shared-skill', 'SKILL.md'), '# shared\n');
@@ -386,17 +386,24 @@ test('native-context inspects Codex, Claude, and Antigravity MCP servers and ski
         mcpServers: {
           'trace-canvas': { command: 'tc' },
           off_srv: { command: 'off', disabled: true },
+          off_enabled_srv: { command: 'off2', enabled: false },
         },
         projects: {
           [join(tempRoot, 'workspace')]: {
             mcpServers: { proj_mcp: { command: 'proj' } },
+            disabledMcpjsonServers: ['disabled_cwd_mcp'],
           },
         },
       }),
     );
     writeFileSync(
       join(cwd, '.mcp.json'),
-      JSON.stringify({ mcpServers: { cwd_mcp: { command: 'cwd' } } }),
+      JSON.stringify({
+        mcpServers: {
+          cwd_mcp: { command: 'cwd' },
+          disabled_cwd_mcp: { command: 'disabled' },
+        },
+      }),
     );
     const claudeCtx = inspectClaudeNativeContext({ homeDir, claudeHome: join(homeDir, '.claude'), cwd });
     assert.deepEqual(claudeCtx.mcpServers.sort(), ['cwd_mcp', 'proj_mcp', 'trace-canvas']);
@@ -456,15 +463,25 @@ if (args[0] === 'app-server') {
     );
     chmodSync(fakeCodex, 0o755);
 
-    const probed1 = await probeCodexNativeContext({
-      binary: fakeCodex,
-      cwd,
-      homeDir,
-      codexHome: join(homeDir, '.codex'),
-      cacheTtlMs: 30_000,
-    });
+    const [probed1, probedConcurrent] = await Promise.all([
+      probeCodexNativeContext({
+        binary: fakeCodex,
+        cwd,
+        homeDir,
+        codexHome: join(homeDir, '.codex'),
+        cacheTtlMs: 30_000,
+      }),
+      probeCodexNativeContext({
+        binary: fakeCodex,
+        cwd,
+        homeDir,
+        codexHome: join(homeDir, '.codex'),
+        cacheTtlMs: 30_000,
+      }),
+    ]);
     assert.deepEqual(probed1.mcpServers.sort(), ['everme', 'trace-canvas']);
     assert.deepEqual(probed1.skillNames.sort(), ['plugin:skill-a', 'shared-skill']);
+    assert.deepEqual(probedConcurrent, probed1);
 
     const invocationsAfterFirst = readFileSync(probeCountFile, 'utf8').trim().split('\n').length;
     assert.equal(invocationsAfterFirst, 2);
