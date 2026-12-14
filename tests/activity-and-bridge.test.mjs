@@ -2792,7 +2792,26 @@ test('buildBudgetedHandoff preserves complete turns, tool activities, first inte
   const smallBudget = computeHandoffCharBudget({ contextWindow: 16000, reservedChars: 4000 });
   const largeBudget = computeHandoffCharBudget({ contextWindow: 200000, reservedChars: 1000 });
   assert.ok(smallBudget < largeBudget);
-  assert.match(truncateHeadTail('HEAD_' + 'm'.repeat(300) + '_TAIL', 120), /HEAD_[\s\S]*truncated[\s\S]*_TAIL/);
+  // Tiny contextWindow with large reservedText respects window instead of clamping up to 1024 tokens
+  const exhaustedBudget = computeHandoffCharBudget({ contextWindow: 4096, reservedText: '中'.repeat(4000) });
+  assert.equal(exhaustedBudget, 0);
+  const trimmed = truncateHeadTail('HEAD_' + 'm'.repeat(300) + '_TAIL', 120);
+  assert.ok(trimmed.length <= 120);
+  assert.match(trimmed, /HEAD_[\s\S]*truncated[\s\S]*_TAIL/);
+
+  // Incremental handoff (`afterSeq`) preserves global 1-based turn numbers aligned with `dsh_session_history`
+  const incremental = buildBudgetedHandoff(fakeSession, {
+    afterSeq: 6, // after Turn 2
+    maxChars: 1600,
+    historyToolAvailable: true,
+  });
+  assert.ok(incremental.omittedRanges.length > 0);
+  assert.ok(incremental.omittedRanges[0].fromTurn >= 3, 'omitted fromTurn must be global turn index (>= 3)');
+  const recalledFromOmitted = executeSessionHistoryTool(fakeSession, {
+    fromTurn: incremental.omittedRanges[0].fromTurn,
+    toTurn: incremental.omittedRanges[0].toTurn,
+  });
+  assert.match(recalledFromOmitted.content[0].text, new RegExp(`Middle turn ${incremental.omittedRanges[0].fromTurn} request`));
 
   // dsh_session_history reads omitted middle turns on demand
   const recalled = executeSessionHistoryTool(fakeSession, { fromTurn: 2, toTurn: 3, includeToolResults: true });
@@ -2917,6 +2936,12 @@ rl.on('line', (line) => {
       },
     }) + '\\n');
   } else if (msg.method === 'session/fork') {
+    // Replay historical session/update during fork; driver MUST suppress it via loadingHistory
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: { sessionId: 'agy-forked-77', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'STALE_REPLAY_SHOULD_NOT_EMIT' } } },
+    }) + '\\n');
     process.stdout.write(JSON.stringify({
       jsonrpc: '2.0',
       id: msg.id,
@@ -2953,6 +2978,7 @@ rl.on('line', (line) => {
     assert.ok(agyForkCall, 'Antigravity driver must call session/fork when forkFromSessionId is provided');
     assert.equal(agyForkCall.params.sessionId, 'agy-parent-1');
     assert.ok(agyEvents.some((e) => e.type === 'session_bound' && e.sessionId === 'agy-forked-77'));
+    assert.ok(!agyEvents.some((e) => e.type === 'text_delta' && String(e.text).includes('STALE_REPLAY_SHOULD_NOT_EMIT')));
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

@@ -64,11 +64,18 @@ export function truncateHeadTail(text, maxChars) {
   if (typeof text !== 'string') return '';
   if (maxChars <= 0 || text.length <= maxChars) return text;
   if (maxChars < 80) return text.slice(0, maxChars);
-  const omittedCount = text.length - maxChars;
-  const marker = `\n...[truncated ${omittedCount} chars]...\n`;
-  const budget = Math.max(16, maxChars - marker.length);
-  const headLen = Math.ceil(budget * 0.65);
-  const tailLen = Math.max(0, budget - headLen);
+  const approxMarkerLen = `\n...[truncated ${text.length} chars]...\n`.length;
+  if (maxChars <= approxMarkerLen + 16) return text.slice(0, maxChars);
+  const initialBudget = maxChars - approxMarkerLen;
+  let omittedCount = text.length - initialBudget;
+  let marker = `\n...[truncated ${omittedCount} chars]...\n`;
+  const budget = Math.max(0, maxChars - marker.length);
+  omittedCount = text.length - budget;
+  marker = `\n...[truncated ${omittedCount} chars]...\n`;
+  if (marker.length >= maxChars) return text.slice(0, maxChars);
+  const finalBudget = maxChars - marker.length;
+  const headLen = Math.ceil(finalBudget * 0.65);
+  const tailLen = Math.max(0, finalBudget - headLen);
   return `${text.slice(0, headLen)}${marker}${tailLen > 0 ? text.slice(-tailLen) : ''}`;
 }
 
@@ -97,14 +104,13 @@ export function computeHandoffCharBudget(options = {}) {
     typeof options.contextWindow === 'number' && Number.isFinite(options.contextWindow) && options.contextWindow > 0
       ? options.contextWindow
       : 200000;
-  const reservedTokens = estimateTokens(' '.repeat(Math.max(0, options.reservedChars || 0)));
+  const reservedTokens =
+    typeof options.reservedText === 'string' && options.reservedText.length > 0
+      ? estimateTokens(options.reservedText)
+      : Math.ceil(Math.max(0, options.reservedChars || 0) / 3);
   const availableWindowTokens = Math.max(0, contextWindow - reservedTokens - 2048);
   const windowShareTokens = Math.floor(availableWindowTokens * DEFAULT_CONTEXT_WINDOW_SHARE);
-  const effectiveTokens = clamp(
-    Math.min(tokenCap, Math.max(MIN_HANDOFF_TOKEN_CAP, windowShareTokens)),
-    MIN_HANDOFF_TOKEN_CAP,
-    tokenCap,
-  );
+  const effectiveTokens = Math.max(0, Math.min(tokenCap, windowShareTokens));
   return Math.floor(effectiveTokens * DEFAULT_CHARS_PER_TOKEN);
 }
 
@@ -381,9 +387,15 @@ export function buildBudgetedHandoff(session, options = {}) {
   const pinnedRecentTurns = Math.max(1, options.pinnedRecentTurns ?? DEFAULT_PINNED_RECENT_TURNS);
   const charBudget = computeHandoffCharBudget(options);
 
-  const items = collectSessionSurfaceItems(session, afterSeq);
-  const turns = groupItemsIntoTurns(items);
-  if (turns.length === 0) {
+  // Group the full session first so `turnIndex` always matches the global 1-based
+  // turn numbering used by `dsh_session_history`, then filter by `afterSeq`.
+  const allItems = collectSessionSurfaceItems(session, undefined);
+  const allTurns = groupItemsIntoTurns(allItems);
+  const turns =
+    typeof afterSeq === 'number'
+      ? allTurns.filter((turn) => turn.lastSeq > afterSeq)
+      : allTurns;
+  if (turns.length === 0 || charBudget <= 0) {
     return {
       text: '',
       totalTurns: 0,
@@ -413,8 +425,8 @@ export function buildBudgetedHandoff(session, options = {}) {
   let usedChars = 0;
   const sepCost = 2;
   // Reserve a small allowance for omission notice lines.
-  const omissionReserve = 320;
-  const selectionBudget = Math.max(256, charBudget - omissionReserve);
+  const omissionReserve = Math.min(320, Math.floor(charBudget * 0.25));
+  const selectionBudget = Math.max(80, charBudget - omissionReserve);
 
   const trySelect = (idx, forceTruncate = false) => {
     if (selected.has(idx) || idx < 0 || idx >= turns.length) return false;

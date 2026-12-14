@@ -354,15 +354,23 @@ export function createAntigravityDriver(options = {}) {
           if (!supportsFork) {
             throw new Error('Installed Antigravity CLI does not support session/fork');
           }
-          metadata = await proc.rpc('session/fork', { ...setup, sessionId: input.forkFromSessionId });
+          loadingHistory = true;
+          try {
+            metadata = await proc.rpc('session/fork', { ...setup, sessionId: input.forkFromSessionId });
+          } finally {
+            loadingHistory = false;
+          }
           sessionId = metadata.sessionId;
         } else if (sessionId) {
           if (!info?.agentCapabilities?.loadSession) {
             throw new Error('Installed Antigravity CLI does not support session/load');
           }
           loadingHistory = true;
-          metadata = await proc.rpc('session/load', { ...setup, sessionId });
-          loadingHistory = false;
+          try {
+            metadata = await proc.rpc('session/load', { ...setup, sessionId });
+          } finally {
+            loadingHistory = false;
+          }
         } else {
           metadata = await proc.rpc('session/new', setup);
           sessionId = metadata.sessionId;
