@@ -10,7 +10,8 @@
   },
   "scripts": {
     "test": "node --test tests/activity-and-bridge.test.mjs",
-    "test:dsh": "ELECTRON_RUN_AS_NODE=1 \"/Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness\" --import ./tests/register-dsh-loader.mjs --test --test-timeout=20000 tests/dsh-integration.test.mjs tests/bundle-boot.test.mjs"
+    "test:dsh": "node --import ./tests/register-dsh-loader.mjs --test --test-timeout=30000 tests/dsh-integration.test.mjs tests/bundle-boot.test.mjs tests/rc1.test.mjs",
+    "review:loop": "sh scripts/review-loop.sh"
   },
   "engines": {
     "node": ">=22"

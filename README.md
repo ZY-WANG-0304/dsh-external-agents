@@ -12,7 +12,7 @@ Ask a local CLI to edit code, switch agents in the same conversation, and review
 
 [![npm version](https://img.shields.io/npm/v/dsh-external-agents?color=4d6bfe&label=npm)](https://www.npmjs.com/package/dsh-external-agents)
 [![license](https://img.shields.io/github/license/ZY-WANG-0304/dsh-external-agents?color=22c55e)](./LICENSE)
-[![DSH](https://img.shields.io/badge/DeepSeek%20Harness-%3E%3D0.2.2--rc.3-111827)](https://github.com/deepseek-ai/deepseek-harness#run-from-npm)
+[![DSH](https://img.shields.io/badge/DeepSeek%20Harness-0.3.x-111827)](https://github.com/deepseek-ai/deepseek-harness#run-from-npm)
 [![Node.js](https://img.shields.io/badge/node-%3E%3D22-339933)](https://nodejs.org/)
 
 [In Action](#in-action) · [Quick Start](#quick-start) · [User Guide](./docs/usage.md) · [Build a Driver](./docs/build-a-driver.md)
@@ -75,7 +75,7 @@ Open **Harness Bridge** in the composer to preview host context and choose which
 
 ## Quick Start
 
-1. Install [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness#run-from-npm) `0.2.2-rc.3` or later and sign in to a local CLI (`codex`, `claude`, or `agy`).
+1. Install [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness#run-from-npm) `>=0.3.0-rc.1 <0.4.0` (tested on `0.3.0-rc.1`) and sign in to a local CLI (`codex`, `claude`, or `agy`).
 2. Install `dsh-external-agents` from **Plugins** and restart your profile.
 3. Open a workspace and choose an engine beside the model picker.
 

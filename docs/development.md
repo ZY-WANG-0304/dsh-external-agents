@@ -22,19 +22,36 @@ node scripts/link-profile.mjs "$HOME/.dsh/profiles/external-agents-test" --enabl
 
 ### Run the tests
 
-The integration tests expect the [rollback plugin](https://github.com/ZY-WANG-0304/dsh-turn-rollback) in a sibling checkout named `dsh-turn-rollback`. The command below uses the DSH desktop runtime on macOS.
+Use Node 24 or later and point `DSH_MODULES_DIR` at an isolated RC1 installation.
 
 ```bash
-# Pure Node unit tests
-node --test tests/activity-and-bridge.test.mjs
-
-# Full DSH runtime integration & app-boot tests
-ELECTRON_RUN_AS_NODE=1 "/Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness" \
-  --import ./tests/register-dsh-loader.mjs \
-  --test --test-timeout=30000 \
-  tests/dsh-integration.test.mjs \
-  tests/bundle-boot.test.mjs
+npm test
+DSH_HOME=$(mktemp -d) npm run test:dsh
 ```
+
+### Review an Agent Loop upgrade
+
+Edit `packages/dsh-hybrid-agent-loop/src/loop.mjs` directly. Keep the upstream
+baseline untouched until upgrading. Neither installation nor tests regenerate code.
+
+1. Run `npm run review:loop` to inspect local changes against the recorded base.
+2. Unpack a verified release of `@deepseek-ai/dsh-agent-loop`. Run
+   `npm run review:loop -- /path/to/package` with its package directory.
+3. In the printed temporary directory review `custom.diff`, `upstream.diff`,
+   `license.diff` and `candidate.mjs`. A conflict returns nonzero and leaves
+   three-way markers in the candidate. Resolve those manually. Compare the
+   candidate with the new upstream using `git diff --no-index` (on clean merges
+   this comparison is saved as `result.diff`).
+4. Check turn selection, pre-step rejection, permission failure versus cancellation,
+   stream framing, live input, registry startup and factory ownership even if Git
+   reports no conflict. Review external-driver.mjs and live-steer.mjs against any
+   changed Agent fields. The CLI owns a whole turn. The native loop still owns
+   turn boundaries, the Inbox and session recovery.
+5. Copy the reviewed candidate to `src/loop.mjs` in the hybrid package. Replace
+   `upstream/dsh-agent-loop/index.js` with the pristine new `lib/index.js`,
+   update the version and hash in its README and refresh `LICENSE.deepseek`.
+   Review the diff again, run both suites against the target runtime and inspect
+   `npm pack --dry-run` from the hybrid package before committing these together.
 
 ## Add a Session Importer
 

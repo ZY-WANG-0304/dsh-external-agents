@@ -5,7 +5,7 @@
 ## Install the bundle
 
 ### Prerequisites
-- **DeepSeek Harness** `>= 0.2.2-rc.3` (Node.js `>= 22`)
+- **DeepSeek Harness** `>=0.3.0-rc.1 <0.4.0` (Node.js `^22.13.0 || >=23.5.0`)
 - For session import on `main`, use Node.js `^22.13.0 || >=23.5.0` and install Git for automatic worktree detection.
 - At least one local CLI installed and signed in: `codex`, `claude`, or `agy`
 
@@ -16,7 +16,7 @@ Add `dsh-external-agents` to your DSH profile's `package.json` (or install direc
 ```json
 {
   "dependencies": {
-    "dsh-external-agents": "^0.1.2"
+    "dsh-external-agents": "^0.3.0"
   },
   "dsh": {
     "profile": {
@@ -61,7 +61,7 @@ Drivers without per-turn MCP support can receive host context only. Minimal mode
 
 ### PTC mode
 
-In the PTC preset, an external agent can call enabled tools such as `schedule_list` and `get_goal` directly through `dsh_host`.
+In the PTC preset, an external agent can call enabled tools such as `schedule_list` and `get_goal` by name through `dsh_host`. Harness executes each call through `run_code` with native policy checks.
 
 ![Claude Code calling DSH tools in PTC mode](images/ptc-host-bridge.png)
 

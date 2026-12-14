@@ -97,11 +97,11 @@ function truncateText(text, maxChars) {
  *
  * @param {any} hostCtx
  * @param {any} parentAgent
- * @param {any} toolSet
+ * @param {any} toolStep
  * @param {Set<string>} bridgedDshNames
  * @param {AbortSignal} signal
  */
-async function collectPresetAndPluginGuidance(hostCtx, parentAgent, toolSet, bridgedDshNames, signal) {
+async function collectPresetAndPluginGuidance(hostCtx, parentAgent, toolStep, bridgedDshNames, signal) {
   const systemPrompt = hostCtx.get?.('systemPrompt');
   if (!systemPrompt || typeof systemPrompt.assemble !== 'function') {
     return { personaParts: [], extraSections: [] };
@@ -114,7 +114,7 @@ async function collectPresetAndPluginGuidance(hostCtx, parentAgent, toolSet, bri
       session: parentAgent.session,
       signal,
       ...(modelSelection ? { modelSelection } : {}),
-      ...(toolSet ? { toolSet } : {}),
+      ...(toolStep ? { toolStep } : {}),
     });
     const personaParts = [];
     const extraSections = [];
@@ -179,7 +179,7 @@ async function collectVisibleSkills(hostCtx, parentAgent, cwd, signal) {
  *   hostCtx: any;
  *   parentAgent: any;
  *   turnContext: any;
- *   toolSet: any;
+ *   toolStep: any;
  *   bridgedTools: Array<{ name: string; description: string }>;
  *   mcpToDsh: Map<string, string>;
  *   dshToMcp: Map<string, string>;
@@ -193,7 +193,7 @@ export async function buildDshHostEnvironmentBlock(params) {
     hostCtx,
     parentAgent,
     turnContext,
-    toolSet,
+    toolStep,
     bridgedTools,
     dshToMcp,
     mcpServerName,
@@ -218,7 +218,7 @@ export async function buildDshHostEnvironmentBlock(params) {
 
   const bridgedDshNames = mcpBridged ? new Set(dshToMcp.keys()) : new Set();
   const [{ personaParts, extraSections }, skills] = await Promise.all([
-    collectPresetAndPluginGuidance(hostCtx, parentAgent, toolSet, bridgedDshNames, turnContext.signal),
+    collectPresetAndPluginGuidance(hostCtx, parentAgent, toolStep, bridgedDshNames, turnContext.signal),
     bridgedDshNames.has('skill') || (!mcpBridged && dshToMcp.has('skill'))
       ? collectVisibleSkills(hostCtx, parentAgent, turnContext.cwd, turnContext.signal)
       : Promise.resolve([]),

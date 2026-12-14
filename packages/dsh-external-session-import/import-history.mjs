@@ -54,7 +54,11 @@ async function publish(root, signal, action) {
 // separate backend until the complete artifact can be linked without overwrite.
 // Other backends retain DSH's single-append creation path.
 export async function stageImportHistory(persistence, session, historyLength, signal) {
-  if (persistence?.name !== 'session-persistence-jsonl') return;
+  if (!persistence?.config?.root) return;
+  const jsonl = await import('@deepseek-ai/dsh-session-persistence-jsonl').catch(error => {
+    if (error.code !== 'ERR_MODULE_NOT_FOUND') throw error;
+  });
+  if (!jsonl || !(persistence instanceof jsonl.JsonlSessionPersistence)) return;
   const events = session.snapshotEvents();
   const iterator = importBatches(events, historyLength, signal);
   const first = iterator.next().value;
@@ -78,7 +82,6 @@ export async function stageImportHistory(persistence, session, historyLength, si
   }
 
   const { Context } = await import('@deepseek-ai/cordis');
-  const jsonl = await import('@deepseek-ai/dsh-session-persistence-jsonl');
   const temp = await mkdtemp(join(staging, 'batch-'));
   try {
     const ctx = new Context();

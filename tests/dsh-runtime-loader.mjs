@@ -33,14 +33,14 @@ function resolvePackageEntry(pkgDir, subpath = '.') {
   return resolvePath(pkgDir, target);
 }
 
-export async function resolve(specifier, context, nextResolve) {
+export function resolve(specifier, context, nextResolve) {
   if (
     specifier.startsWith('@deepseek-ai/') ||
     specifier === 'zod' ||
     specifier.startsWith('zod/')
   ) {
     try {
-      return await nextResolve(specifier, context);
+      return nextResolve(specifier, context);
     } catch {
       const parts = specifier.split('/');
       const isScoped = specifier.startsWith('@');

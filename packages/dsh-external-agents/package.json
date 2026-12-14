@@ -1,6 +1,6 @@
 {
   "name": "dsh-external-agents",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "type": "module",
   "description": "DSH Native External Coding Agent Bundle: Codex, Claude Code, and Antigravity as first-class DeepSeek Harness coding agents with native approvals, incremental handoff, Plan mode passthrough, and dynamic DSH host tool bridge",
   "license": "MIT",
@@ -47,16 +47,16 @@
     "access": "public"
   },
   "dependencies": {
-    "dsh-external-agent-providers": "^0.2.0",
-    "dsh-external-host-bridge": "^0.2.0",
-    "dsh-external-session-import": "^0.2.0",
-    "dsh-hybrid-agent-loop": "^0.2.0"
+    "dsh-external-agent-providers": "^0.3.0",
+    "dsh-external-host-bridge": "^0.3.0",
+    "dsh-external-session-import": "^0.3.0",
+    "dsh-hybrid-agent-loop": "^0.3.0"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "^4.1.0"
   },
   "engines": {
     "node": ">=22",
-    "dsh": ">=0.2.2-rc.3"
+    "dsh": ">=0.3.0-rc.1 <0.4.0"
   }
 }

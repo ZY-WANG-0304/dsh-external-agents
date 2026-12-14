@@ -12,14 +12,15 @@ import {
   createSystemMessage,
   createToolResultMessage,
 } from '@deepseek-ai/dsh-llm';
+import { ToolCallRecovery } from '@deepseek-ai/dsh-session';
 import {
-  ToolCallRecovery,
   appendPluginRecord,
   canonicalHeader,
   headerEquals,
   pluginRecordOf,
-} from '@deepseek-ai/dsh-session';
-import { AssistantStreamAttempt } from './assistant-stream.mjs';
+} from '@deepseek-ai/dsh-session-store';
+import { discardSteers, finishSteers } from './live-steer.mjs';
+import { AssistantStreamAttempt } from './loop.mjs';
 import { normalizeCapabilities } from './registry.mjs';
 
 /** Durable ignorable plugin record type for external CLI session bindings. */
@@ -431,6 +432,56 @@ function logExternalRequestEnvelope(session, selection, requestHeaderLogged, con
     session.append('request/context', requestContext);
   }
   return true;
+}
+
+// Select once at the turn boundary. A CLI owns its entire tool/step loop.
+export function externalSelection(agent) {
+  const selection = agent.model.current();
+  if (!selection) return;
+  const provider = selection.provider;
+  if (agent.loopCtx.get('externalAgents')?.isExternalProvider(provider)) return selection;
+  if (!agent.loopCtx.llm.listProviders().some(item => item.id === provider)
+      && readCliBinding(agent.session)?.provider === provider) {
+    throw new Error(`External coding agent driver for "${provider}" is not installed or enabled. Switch models or re-enable the driver plugin.`);
+  }
+}
+
+export async function prepareExternalInput(agent, selection, turn, signal) {
+  const messages = agent.inbox.claim('next-turn', turn);
+  const decision = await agent.dispatch.waterfall('agent/pre-step', {
+    messages, turn, step: 1, signal, modelSelection: selection,
+  }, () => Promise.resolve({ kind: 'enter', messages }));
+  signal.throwIfAborted();
+  return decision;
+}
+
+export async function executeSelectedTurn(agent, selection, turn, signal, claimedMessages) {
+  const result = await executeExternalCliTurn({
+    ctx: agent.loopCtx,
+    agent,
+    session: agent.session,
+    dispatch: agent.dispatch,
+    turn,
+    selection,
+    claimedMessages,
+    signal,
+    nextAttempt: () => ++agent.assistantAttemptCounter,
+    nextRevision: () => ++agent.assistantStreamRevision,
+    onStepChange: (stepNumber) => {
+      if (agent.phase.kind === 'running') agent.phase.step = stepNumber;
+    },
+    requestHeaderLogged: agent.requestHeaderLogged,
+    onSteerReady: (handler) => {
+      agent.liveSteerHandler = handler;
+    },
+  });
+  agent.requestHeaderLogged = result.requestHeaderLogged;
+  agent.requestSurfaceGeneration = agent.session.surface.contentGeneration;
+  if (result.turnEndReason.kind === 'completed' && agent.inbox.nextStep.length === 0) {
+    await agent.dispatch.serial('agent/turn-stopping', { turn, signal });
+    signal.throwIfAborted();
+  }
+  return result.turnEndReason;
 }
 
 export async function executeExternalCliTurn(params) {
@@ -970,6 +1021,8 @@ export async function executeExternalCliTurn(params) {
 
     await (turnHandle?.done ?? turnHandle);
     turnClosed = true;
+    onSteerReady?.(null);
+    await finishSteers(signal);
 
     for (const [activityId, entry] of activeTools.entries()) {
       if (!entry.completed) {
@@ -1017,6 +1070,7 @@ export async function executeExternalCliTurn(params) {
     throw error;
   } finally {
     turnClosed = true;
+    discardSteers(signal);
     onSteerReady?.(null);
     await contributions.cleanup();
   }

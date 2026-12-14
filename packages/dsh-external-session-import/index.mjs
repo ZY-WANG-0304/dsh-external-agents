@@ -12,10 +12,13 @@ import {
   createToolResultMessage,
   createUserMessage,
 } from '@deepseek-ai/dsh-llm';
-import { Session, appendPluginRecord, pluginRecordOf } from '@deepseek-ai/dsh-session';
+import { Session, appendPluginRecord, pluginRecordOf } from '@deepseek-ai/dsh-session-store';
+import { stageImportHistory } from './import-history.mjs';
+import { buildSessionHeader, checkSessionLog } from '@deepseek-ai/dsh-session';
+import { ArraySessionData } from '@deepseek-ai/dsh-session-data';
 
 export const name = 'external-agent-session-import';
-export const inject = ['agents', 'externalAgents', 'sessionPersistence'];
+export const inject = ['agents', 'externalAgents', 'sessionPersistence', 'sessionData'];
 
 const API = '/api/dsh-external-agents/session-import';
 const SOURCE_RECORD = 'plugin:dsh-external-agents/session-import';
@@ -175,8 +178,9 @@ function buildAssistantStream(blocks) {
   return stream.snapshot();
 }
 
-function makeSeed(sessionId, source, snapshot, titleEnabled, driver, initialModelSelection, executionPath, historyDirectory) {
-  const session = Session.create(sessionId);
+function makeSeed(service, sessionId, source, snapshot, titleEnabled, driver, initialModelSelection, executionPath, historyDirectory) {
+  const log = checkSessionLog(sessionId, undefined, undefined, undefined, 'snapshot');
+  const session = Session.fromData(new ArraySessionData(log, service), { mode: 'create' });
   if (historyDirectory) {
     // The directory is gone, so set() cannot restore it. Replay the original
     // location as history, checking the host projection before publishing.
@@ -686,6 +690,7 @@ export function apply(ctx) {
       const directory = ctx.get('workingDirectory');
       if (executionPath && !directory?.set) throw new ImportError(503, 'Working directory service unavailable.');
       const { seed, historyLength } = makeSeed(
+        ctx.sessionData,
         target,
         source,
         snapshot,
@@ -695,11 +700,16 @@ export function apply(ctx) {
         executionPath,
         historyOnly ? directory : null,
       );
-      await ctx.agents.create({
-        sessionId: target,
-        seed,
-        importHistoryLength: historyLength,
-        meta: { cwd: workspacePath ?? cwd, ...(preset === undefined ? {} : { agentPreset: preset }) },
+      const meta = { cwd: workspacePath ?? cwd, ...(preset === undefined ? {} : { agentPreset: preset }) };
+      const staged = await stageImportHistory(ctx.sessionPersistence, {
+        header: buildSessionHeader(target, meta), inheritedEventCount: 0, snapshotEvents: () => seed,
+      }, historyLength, signal);
+      if (staged) await staged.handle.close();
+      const data = staged
+        ? await ctx.sessionData.open(target, { mode: 'write', signal })
+        : await ctx.sessionData.create(target, meta, { seed, signal });
+      await ctx.agents.createFromData(data, {
+        mode: 'create',
         agentOptions,
         signal,
         async setup(agentCtx, agent) {

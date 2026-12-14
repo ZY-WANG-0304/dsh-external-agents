@@ -69,7 +69,7 @@ dsh-external-agent-my-cli/
   },
   "engines": {
     "node": ">=22",
-    "dsh": ">=0.2.2-rc.3"
+    "dsh": ">=0.3.0-rc.1 <0.4.0"
   }
 }
 ```

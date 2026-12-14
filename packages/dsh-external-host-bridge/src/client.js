@@ -55,9 +55,9 @@ window.__ModuleLoader__.load({
         'status.cordis.label': '{engine} + 插件开发工具',
         'status.cordis.detail':
           '文件读写与终端由 {engine} 执行；同时可使用 Harness 的插件编写、运行时检查与宿主工具。',
-        'status.ptc.label': '{engine} + Harness 工具 · 不走 run_code',
+        'status.ptc.label': '{engine} + Harness 工具 · PTC',
         'status.ptc.detail':
-          '{engine} 直接调用自有工具与 Harness 工具，不经 run_code 执行；切回 Harness 时仍可正常使用 PTC。',
+          '{engine} 直接选择工具。Harness 通过 run_code 执行宿主工具，并沿用当前审批规则。',
         'status.minimal.label': '仅 {engine} 原生工具',
         'status.minimal.detail':
           '仅使用 {engine} 自带能力，不接入 Harness 插件、技能与环境上下文。',
@@ -120,9 +120,9 @@ window.__ModuleLoader__.load({
         'status.cordis.label': '{engine} + Plugin dev tools',
         'status.cordis.detail':
           'File editing and shell run natively in {engine}; Harness plugin authoring, runtime inspection, and host tools are also available.',
-        'status.ptc.label': '{engine} + Harness tools · no run_code',
+        'status.ptc.label': '{engine} + Harness tools · PTC',
         'status.ptc.detail':
-          '{engine} calls its own tools and Harness tools directly without run_code; switching back to Harness keeps PTC intact.',
+          '{engine} selects tools by name. Harness runs host tools through run_code using the current approval policy.',
         'status.minimal.label': '{engine} native tools only',
         'status.minimal.detail':
           'Uses only {engine} native tools without Harness plugins, skills, or host context.',

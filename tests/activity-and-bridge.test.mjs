@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import test from 'node:test';
-import { importBatches } from '../packages/dsh-hybrid-agent-loop/src/import-history.mjs';
+import { importBatches } from '../packages/dsh-external-session-import/import-history.mjs';
 import { fileURLToPath } from 'node:url';
 import {
   acpActivity,
