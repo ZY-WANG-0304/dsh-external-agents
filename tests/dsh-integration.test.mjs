@@ -1551,6 +1551,9 @@ test('Native fork routing: forkAtTurn truncates mid-session rewind, tip-only for
           });
           if (input.forkFromSessionId && failNextCodexFork) {
             failNextCodexFork = false;
+            // Emit session_bound before failing (simulating thread/fork ok -> turn/start fail)
+            // to verify no orphan binding is persisted before fallback.
+            sink.emit({ type: 'session_bound', sessionId: 'codex-orphan-failed-fork' });
             return { done: Promise.reject(new Error('Simulated missing external thread')) };
           }
           const sessionId = input.externalSessionId || `codex-th-${++codexThreadSeq}`;
@@ -1602,12 +1605,13 @@ test('Native fork routing: forkAtTurn truncates mid-session rewind, tip-only for
       codexParent.agent.followup(userTextMessage('Codex Turn 2 rolled back'));
       await codexParent.agent.whenIdle();
 
-      const codexCheckpoints = await ctx.turnRollback.listCheckpoints(codexParentId);
-      const codexRewindSeq = codexCheckpoints[0].rewindAtSeq;
+      const codexParentEvents = codexParent.agent.session.snapshotEvents();
+      const codexRewindSeq = codexParentEvents.find(ev => ev.type === 'turn/end' && ev.data?.turn === 1)?.seq;
+      assert.equal(typeof codexRewindSeq, 'number');
       const codexChildId = SessionId('native-fork-codex-child');
       const codexChild = await ctx.agents.create({
         sessionId: codexChildId,
-        seed: buildForkSeed(codexParent.agent.session.snapshotEvents(), codexRewindSeq),
+        seed: buildForkSeed(codexParentEvents, codexRewindSeq),
         inheritedEventCount: SessionLogOffset(codexRewindSeq + 1),
         meta: { cwd: workspaceDir, isSeeded: true },
         agentOptions: { provider: 'local-codex-fork', model: 'default' },
@@ -1642,6 +1646,14 @@ test('Native fork routing: forkAtTurn truncates mid-session rewind, tip-only for
       assert.match(codexCalls[4].prompt, /<conversation-handoff>/);
       assert.match(codexCalls[4].prompt, /Codex Turn 1 kept/);
       assert.doesNotMatch(codexCalls[4].prompt, /Codex Turn 2 rolled back/);
+      const fallbackBinding = readCliBinding(codexFallback.agent.session);
+      assert.notEqual(fallbackBinding?.externalSessionId, 'codex-orphan-failed-fork');
+      assert.ok(
+        !codexFallback.agent.session
+          .snapshotEvents()
+          .some((ev) => JSON.stringify(ev).includes('codex-orphan-failed-fork')),
+        'failed fork attempt must not persist an orphan cli-binding record',
+      );
 
       // --- Scenario C: Claude (`fork: true, forkAtTurn: false`) ---
       const claudeParentId = SessionId('native-fork-claude-parent');

@@ -791,20 +791,19 @@ export class ExternalAgentsService extends Service {
             if (!rawHandoff || typeof rawHandoff !== 'object' || Array.isArray(rawHandoff)) {
               return Response.json({ error: 'handoff must be an object' }, { status: 400 });
             }
-            if ('maxTokens' in rawHandoff) {
-              const parsed = Number(rawHandoff.maxTokens);
-              if (
-                !Number.isFinite(parsed) ||
-                parsed < MIN_HANDOFF_TOKEN_CAP ||
-                parsed > MAX_HANDOFF_TOKEN_CAP
-              ) {
-                return Response.json(
-                  {
-                    error: `handoff.maxTokens must be a number between ${MIN_HANDOFF_TOKEN_CAP} and ${MAX_HANDOFF_TOKEN_CAP}`,
-                  },
-                  { status: 400 },
-                );
-              }
+            if (
+              !('maxTokens' in rawHandoff) ||
+              typeof rawHandoff.maxTokens !== 'number' ||
+              !Number.isInteger(rawHandoff.maxTokens) ||
+              rawHandoff.maxTokens < MIN_HANDOFF_TOKEN_CAP ||
+              rawHandoff.maxTokens > MAX_HANDOFF_TOKEN_CAP
+            ) {
+              return Response.json(
+                {
+                  error: `handoff.maxTokens must be an integer between ${MIN_HANDOFF_TOKEN_CAP} and ${MAX_HANDOFF_TOKEN_CAP}`,
+                },
+                { status: 400 },
+              );
             }
             try {
               const handoff = this.updateHandoffSettings(rawHandoff);
@@ -1001,7 +1000,12 @@ export class ExternalAgentsService extends Service {
     const prevBinaryPath = record.configuredBinaryPath();
     const prevEnabled = record.isEnabled();
     const stored = this.configFilePath ? readPersistedConfig(this.configFilePath)
-      : { providers: this.providerOverrides, driverOrder: this.driverOrder };
+      : {
+          providers: this.providerOverrides,
+          driverOrder: this.driverOrder,
+          display: this.displaySettings,
+          handoff: this.handoffSettings,
+        };
     const current = patch.reset === true ? {} : { ...stored.providers[driverId] };
 
     if (patch.reset !== true) {

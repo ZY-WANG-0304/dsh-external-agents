@@ -517,10 +517,9 @@ export async function executeExternalCliTurn(params) {
   const handoffBudgetBase = {
     maxTokens: externalAgents.getHandoffSettings?.()?.maxTokens,
     contextWindow: resolvedModel?.context?.contextWindow,
-    reservedChars:
-      userPrompt.length +
-      combinedSystemPromptAppend.length +
-      contributions.promptPrefixes.join('\n\n').length,
+    reservedText: [userPrompt, combinedSystemPromptAppend, ...contributions.promptPrefixes]
+      .filter(Boolean)
+      .join('\n\n'),
     historyToolAvailable,
     historyToolName: HISTORY_TOOL_NAME,
   };
@@ -583,6 +582,7 @@ export async function executeExternalCliTurn(params) {
   let bindingPersistedThisTurn = false;
   let sessionBoundReceived = false;
   let hasAssistantOutput = false;
+  let deferBindingPersist = canForkBinding;
   const persistCliBinding = (externalSessionId) => {
     if (!externalSessionId) return;
     bindingPersistedThisTurn = true;
@@ -871,7 +871,7 @@ export async function executeExternalCliTurn(params) {
             sessionBoundReceived = true;
             const changed = externalSessionId !== boundSessionId;
             boundSessionId = externalSessionId;
-            if (changed || (matchesImportedBinding && !bindingPersistedThisTurn)) {
+            if (!deferBindingPersist && (changed || (matchesImportedBinding && !bindingPersistedThisTurn))) {
               persistCliBinding(externalSessionId);
             }
             return;
@@ -1025,13 +1025,16 @@ export async function executeExternalCliTurn(params) {
         canForkBinding &&
         !signal.aborted &&
         !hasAssistantOutput &&
+        !activeStream &&
         activeTools.size === 0;
       if (!canFallbackFromFork) {
         throw forkError;
       }
+      deferBindingPersist = false;
       boundSessionId = undefined;
       boundTurnId = undefined;
       sessionBoundReceived = false;
+      bindingPersistedThisTurn = false;
       await runDriverTurn({
         promptText: buildEffectivePrompt('fresh'),
         externalSessionId: undefined,
