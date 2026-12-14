@@ -2499,6 +2499,10 @@ test('registry display persistence reloads across restarts and survives driver c
       .replace(
         "from './runtime-kit.mjs';",
         `from ${JSON.stringify(new URL('../packages/dsh-hybrid-agent-loop/src/runtime-kit.mjs', import.meta.url).href)};`,
+      )
+      .replace(
+        "from './handoff-budget.mjs';",
+        `from ${JSON.stringify(new URL('../packages/dsh-hybrid-agent-loop/src/handoff-budget.mjs', import.meta.url).href)};`,
       );
     const modPath = join(tempRoot, 'registry-stubbed.mjs');
     writeFileSync(modPath, stubbedSrc, 'utf8');
@@ -2544,6 +2548,9 @@ test('registry display persistence reloads across restarts and survives driver c
       showNativeReplyBadge: true,
       useEngineRunningIcon: true,
     });
+    assert.deepEqual(svc1.getHandoffSettings(), { maxTokens: 16000 });
+    assert.deepEqual(svc1.updateHandoffSettings({ maxTokens: 32000 }), { maxTokens: 32000 });
+    assert.ok(ctx1.emitted.some((e) => e.event === 'external-agent/driver-changed' && e.payload?.action === 'handoff-updated'));
 
     const saved = svc1.updateDisplaySettings({
       replyBadgePlacement: 'assistant-actions',
@@ -2570,6 +2577,7 @@ test('registry display persistence reloads across restarts and survives driver c
       showNativeReplyBadge: false,
       useEngineRunningIcon: false,
     });
+    assert.deepEqual(svc2.getHandoffSettings(), { maxTokens: 32000 });
     assert.equal(svc2.getProviderOverrides().codex?.enabled, false);
     assert.deepEqual(svc2.driverOrder.slice(0, 2), ['claude', 'codex']);
   } finally {
@@ -2884,6 +2892,67 @@ rl.on('line', () => {
     assert.ok(resumeIdx >= 0 && claudeCaptured.argv[resumeIdx + 1] === 'claude-parent-1');
     assert.ok(claudeCaptured.argv.includes('--fork-session'));
     assert.ok(claudeEvents.some((e) => e.type === 'session_bound' && e.sessionId === 'claude-forked-88'));
+
+    // 3. Fake Antigravity ACP server verifying `session/fork`
+    const agyLogPath = join(root, 'agy-fork.json');
+    const fakeAgy = join(root, 'fake-agy-fork.mjs');
+    writeFileSync(
+      fakeAgy,
+      `#!${process.execPath}
+import { writeFileSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+const calls = [];
+const rl = createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  calls.push({ method: msg.method, params: msg.params });
+  if (msg.method === 'initialize') {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {
+        protocolVersion: 1,
+        agentCapabilities: { loadSession: true, sessionCapabilities: { fork: {} } },
+      },
+    }) + '\\n');
+  } else if (msg.method === 'session/fork') {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: { sessionId: 'agy-forked-77', modes: { availableModes: [{ id: 'default' }], currentModeId: 'default' } },
+    }) + '\\n');
+  } else if (msg.method === 'session/prompt') {
+    writeFileSync(${JSON.stringify(agyLogPath)}, JSON.stringify(calls));
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: { sessionId: 'agy-forked-77', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'agy forked ok' } } },
+    }) + '\\n');
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } }) + '\\n');
+  }
+});
+`,
+      { mode: 0o755 },
+    );
+    const agyDriver = createAntigravityDriver({ binaryPath: fakeAgy });
+    assert.equal(agyDriver.capabilities.fork, true);
+    assert.equal(agyDriver.capabilities.forkAtTurn, false);
+    const agyEvents = [];
+    await agyDriver.startTurn(
+      {
+        cwd: root,
+        permission: 'default',
+        prompt: 'Agy forked question',
+        forkFromSessionId: 'agy-parent-1',
+      },
+      { emit: (ev) => agyEvents.push(ev), request: async () => ({ supported: false }) },
+    ).done;
+    const agyCalls = JSON.parse(readFileSync(agyLogPath, 'utf8'));
+    const agyForkCall = agyCalls.find((c) => c.method === 'session/fork');
+    assert.ok(agyForkCall, 'Antigravity driver must call session/fork when forkFromSessionId is provided');
+    assert.equal(agyForkCall.params.sessionId, 'agy-parent-1');
+    assert.ok(agyEvents.some((e) => e.type === 'session_bound' && e.sessionId === 'agy-forked-77'));
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

@@ -211,6 +211,8 @@ export function createAntigravityDriver(options = {}) {
     },
     capabilities: {
       resume: true,
+      fork: true,
+      forkAtTurn: false,
       steer: false,
       mcpServers: true,
       reasoningEffort: true,
@@ -342,9 +344,19 @@ export function createAntigravityDriver(options = {}) {
             ? { _meta: { antigravity: { systemPrompt: { append: systemPromptAppend } } } }
             : {}),
         };
-        let sessionId = input.externalSessionId;
+        let sessionId = input.forkFromSessionId || input.externalSessionId;
         let metadata;
-        if (sessionId) {
+        if (input.forkFromSessionId) {
+          const supportsFork = Boolean(
+            info?.agentCapabilities?.sessionCapabilities?.fork ||
+              info?.agentCapabilities?.session_capabilities?.fork,
+          );
+          if (!supportsFork) {
+            throw new Error('Installed Antigravity CLI does not support session/fork');
+          }
+          metadata = await proc.rpc('session/fork', { ...setup, sessionId: input.forkFromSessionId });
+          sessionId = metadata.sessionId;
+        } else if (sessionId) {
           if (!info?.agentCapabilities?.loadSession) {
             throw new Error('Installed Antigravity CLI does not support session/load');
           }
@@ -410,7 +422,12 @@ export function createAntigravityDriver(options = {}) {
           }
         }
         const promptPrefixes = [];
-        if (systemPromptAppend && !supportsNativeSystemPromptAppend && !input.externalSessionId) {
+        if (
+          systemPromptAppend &&
+          !supportsNativeSystemPromptAppend &&
+          !input.externalSessionId &&
+          !input.forkFromSessionId
+        ) {
           promptPrefixes.push(systemPromptAppend);
         }
         if (isPlanMode && !usedNativePlanMode) {

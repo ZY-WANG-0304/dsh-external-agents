@@ -35,10 +35,16 @@ window.__ModuleLoader__.load({
       useEngineRunningIcon: true,
       showNativeReplyBadge: true,
     });
+    const MIN_HANDOFF_TOKENS = 1024;
+    const MAX_HANDOFF_TOKENS = 64000;
+    const DEFAULT_HANDOFF_SETTINGS = Object.freeze({
+      maxTokens: 16000,
+    });
     const EMPTY_DRIVERS_SNAPSHOT = Object.freeze({
       drivers: [],
       loaded: true,
       display: DEFAULT_DISPLAY_SETTINGS,
+      handoff: DEFAULT_HANDOFF_SETTINGS,
     });
     const LOCALE_NS = 'dsh-external-agent-providers';
     const DRIVERS_API_PATH = '/api/dsh-external-agents/drivers';
@@ -60,6 +66,15 @@ window.__ModuleLoader__.load({
           typeof raw?.showNativeReplyBadge === 'boolean'
             ? raw.showNativeReplyBadge
             : DEFAULT_DISPLAY_SETTINGS.showNativeReplyBadge,
+      };
+    }
+
+    function normalizeHandoffSettings(raw) {
+      const parsed = Number(raw?.maxTokens);
+      return {
+        maxTokens: Number.isFinite(parsed)
+          ? Math.max(MIN_HANDOFF_TOKENS, Math.min(MAX_HANDOFF_TOKENS, Math.round(parsed)))
+          : DEFAULT_HANDOFF_SETTINGS.maxTokens,
       };
     }
 
@@ -122,6 +137,10 @@ window.__ModuleLoader__.load({
         'settings.replyBadge.showNative.label': '含原生 Harness',
         'settings.replyBadge.preview.external': '外部智能体回复',
         'settings.replyBadge.preview.native': '原生 Harness 回复',
+        'settings.handoff.title': '上下文交接预算',
+        'settings.handoff.maxTokens.label': '最大 Token 上限',
+        'settings.handoff.maxTokens.hint': '跨引擎切换或无法原生分叉时，转交历史上下文的 Token 上限（1,024–64,000，默认 16,000）。',
+        'settings.handoff.invalid': '请输入 1024 到 64000 之间的整数',
       },
       en: {
         'engine.native': 'Harness',
@@ -181,6 +200,10 @@ window.__ModuleLoader__.load({
         'settings.replyBadge.showNative.label': 'Include Harness',
         'settings.replyBadge.preview.external': 'External agent reply',
         'settings.replyBadge.preview.native': 'Native Harness reply',
+        'settings.handoff.title': 'Context Handoff Budget',
+        'settings.handoff.maxTokens.label': 'Max token cap',
+        'settings.handoff.maxTokens.hint': 'Token budget for portable history handoff across engines or non-native forks (1,024–64,000, default 16,000).',
+        'settings.handoff.invalid': 'Enter an integer between 1024 and 64000',
       },
     };
 
@@ -396,16 +419,38 @@ window.__ModuleLoader__.load({
         });
     }
 
+    function updateHandoffSettingsRequest(handoffPatch) {
+      if (typeof window === 'undefined' || typeof window.fetch !== 'function') {
+        return Promise.reject(new Error('fetch unavailable'));
+      }
+      return window
+        .fetch(resolveApiUrl(DRIVERS_CONFIG_API_PATH), {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ handoff: handoffPatch }),
+        })
+        .then(async (res) => {
+          const payload = await res.json().catch(() => null);
+          if (!res.ok) {
+            throw new Error(payload?.error || `HTTP ${res.status}`);
+          }
+          return payload;
+        });
+    }
+
     function createDriversStore() {
       let snapshot = {
         drivers: [],
         loaded: false,
         refreshing: false,
         display: { ...DEFAULT_DISPLAY_SETTINGS },
+        handoff: { ...DEFAULT_HANDOFF_SETTINGS },
       };
       let inFlight = null;
       let pendingRefresh = false;
       let displayVersion = 0;
+      let handoffVersion = 0;
       const listeners = new Set();
 
       const notify = () => {
@@ -422,6 +467,7 @@ window.__ModuleLoader__.load({
               loaded: true,
               refreshing: false,
               display: snapshot.display || { ...DEFAULT_DISPLAY_SETTINGS },
+              handoff: snapshot.handoff || { ...DEFAULT_HANDOFF_SETTINGS },
             };
             notify();
           }
@@ -432,6 +478,7 @@ window.__ModuleLoader__.load({
           return inFlight;
         }
         const startedDisplayVersion = displayVersion;
+        const startedHandoffVersion = handoffVersion;
         inFlight = window
           .fetch(resolveApiUrl(DRIVERS_API_PATH), { method: 'GET', credentials: 'same-origin' })
           .then((res) => (res && res.ok ? res.json() : null))
@@ -445,7 +492,11 @@ window.__ModuleLoader__.load({
                 startedDisplayVersion === displayVersion && payload.display
                   ? normalizeDisplaySettings(payload.display)
                   : snapshot.display || { ...DEFAULT_DISPLAY_SETTINGS };
-              snapshot = { drivers: payload.drivers, loaded: true, registryKnown: true, refreshing, display };
+              const handoff =
+                startedHandoffVersion === handoffVersion && payload.handoff
+                  ? normalizeHandoffSettings(payload.handoff)
+                  : snapshot.handoff || { ...DEFAULT_HANDOFF_SETTINGS };
+              snapshot = { drivers: payload.drivers, loaded: true, registryKnown: true, refreshing, display, handoff };
               notify();
             } else if (!snapshot.loaded) {
               snapshot = {
@@ -453,6 +504,7 @@ window.__ModuleLoader__.load({
                 loaded: true,
                 refreshing: false,
                 display: snapshot.display || { ...DEFAULT_DISPLAY_SETTINGS },
+                handoff: snapshot.handoff || { ...DEFAULT_HANDOFF_SETTINGS },
               };
               notify();
             }
@@ -465,6 +517,7 @@ window.__ModuleLoader__.load({
                 loaded: true,
                 refreshing: false,
                 display: snapshot.display || { ...DEFAULT_DISPLAY_SETTINGS },
+                handoff: snapshot.handoff || { ...DEFAULT_HANDOFF_SETTINGS },
               };
               notify();
             }
@@ -491,6 +544,14 @@ window.__ModuleLoader__.load({
           snapshot = {
             ...snapshot,
             display: normalizeDisplaySettings(display),
+          };
+          notify();
+        },
+        setHandoff: (handoff) => {
+          handoffVersion += 1;
+          snapshot = {
+            ...snapshot,
+            handoff: normalizeHandoffSettings(handoff),
           };
           notify();
         },
@@ -1755,6 +1816,37 @@ window.__ModuleLoader__.load({
       const [savingDisplay, setSavingDisplay] = React.useState(false);
       const [displayError, setDisplayError] = React.useState('');
       const displaySettings = normalizeDisplaySettings(driversSnapshot.display);
+      const handoffSettings = normalizeHandoffSettings(driversSnapshot.handoff);
+      const [handoffInput, setHandoffInput] = React.useState(String(handoffSettings.maxTokens));
+      const [savingHandoff, setSavingHandoff] = React.useState(false);
+      const [handoffFeedback, setHandoffFeedback] = React.useState(null);
+      React.useEffect(() => {
+        setHandoffInput(String(handoffSettings.maxTokens));
+      }, [handoffSettings.maxTokens]);
+
+      const saveHandoffBudget = async (nextRaw) => {
+        if (savingHandoff) return;
+        const parsed = Number(nextRaw);
+        if (!Number.isInteger(parsed) || parsed < MIN_HANDOFF_TOKENS || parsed > MAX_HANDOFF_TOKENS) {
+          setHandoffFeedback({ kind: 'err', text: translate('settings.handoff.invalid') });
+          return;
+        }
+        setSavingHandoff(true);
+        setHandoffFeedback(null);
+        try {
+          const payload = await updateHandoffSettingsRequest({ maxTokens: parsed });
+          if (payload?.handoff && typeof driversStore?.setHandoff === 'function') {
+            driversStore.setHandoff(payload.handoff);
+          } else if (driversStore) {
+            await driversStore.refresh();
+          }
+          setHandoffFeedback({ kind: 'ok', text: translate('settings.saved') });
+        } catch (error) {
+          setHandoffFeedback({ kind: 'err', text: translate('settings.saveFailed', { reason: error.message }) });
+        } finally {
+          setSavingHandoff(false);
+        }
+      };
 
       const saveDisplayPatch = async (patch) => {
         if (savingDisplay) return;
@@ -2045,6 +2137,86 @@ window.__ModuleLoader__.load({
           ),
           displayError
             ? h('div', { className: 'dsh-ext-settings-feedback', 'data-kind': 'err', role: 'alert' }, displayError)
+            : null,
+        ),
+        h(
+          'div',
+          { className: 'dsh-ext-settings-prefs', 'data-dsh-external-agents-handoff-settings': 'true' },
+          h(
+            'div',
+            { className: 'dsh-ext-settings-prefs-bar' },
+            h('h3', { className: 'dsh-ext-settings-prefs-title' }, translate('settings.handoff.title')),
+            h(
+              'div',
+              { className: 'dsh-ext-settings-prefs-controls' },
+              h(
+                'label',
+                {
+                  htmlFor: `${uidRef.current}_handoff_tokens`,
+                  className: 'dsh-ext-settings-inline-toggle',
+                },
+                h('span', null, translate('settings.handoff.maxTokens.label')),
+                h('input', {
+                  id: `${uidRef.current}_handoff_tokens`,
+                  type: 'number',
+                  min: MIN_HANDOFF_TOKENS,
+                  max: MAX_HANDOFF_TOKENS,
+                  step: 1024,
+                  className: 'dsh-ext-settings-input',
+                  style: { width: '104px' },
+                  'data-dsh-handoff-max-tokens': 'true',
+                  value: handoffInput,
+                  disabled: savingHandoff,
+                  onChange: (event) => {
+                    setHandoffInput(event.target.value);
+                    if (handoffFeedback) setHandoffFeedback(null);
+                  },
+                  onKeyDown: (event) => {
+                    if (event.key === 'Enter') {
+                      event.preventDefault();
+                      void saveHandoffBudget(handoffInput);
+                    }
+                  },
+                }),
+              ),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'dsh-ext-settings-btn',
+                  'data-primary': 'true',
+                  'data-dsh-handoff-save': 'true',
+                  disabled: savingHandoff || String(handoffSettings.maxTokens) === handoffInput.trim(),
+                  onClick: () => void saveHandoffBudget(handoffInput),
+                },
+                savingHandoff ? translate('settings.saving') : translate('settings.save'),
+              ),
+              handoffSettings.maxTokens !== DEFAULT_HANDOFF_SETTINGS.maxTokens
+                ? h(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'dsh-ext-settings-btn',
+                      'data-dsh-handoff-reset': 'true',
+                      disabled: savingHandoff,
+                      onClick: () => void saveHandoffBudget(DEFAULT_HANDOFF_SETTINGS.maxTokens),
+                    },
+                    translate('settings.reset'),
+                  )
+                : null,
+            ),
+          ),
+          h('div', { className: 'dsh-ext-settings-hint' }, translate('settings.handoff.maxTokens.hint')),
+          handoffFeedback
+            ? h(
+                'div',
+                {
+                  className: 'dsh-ext-settings-feedback',
+                  'data-kind': handoffFeedback.kind,
+                  role: handoffFeedback.kind === 'err' ? 'alert' : 'status',
+                },
+                handoffFeedback.text,
+              )
             : null,
         ),
         !driversSnapshot.loaded

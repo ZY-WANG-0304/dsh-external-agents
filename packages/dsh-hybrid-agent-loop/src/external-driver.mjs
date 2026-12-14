@@ -554,6 +554,7 @@ export async function executeExternalCliTurn(params) {
       Object.prototype.hasOwnProperty.call(contributions.mcpServers, 'dsh_host'),
   );
   const handoffBudgetBase = {
+    maxTokens: externalAgents.getHandoffSettings?.()?.maxTokens,
     contextWindow: resolvedModel?.context?.contextWindow,
     reservedChars:
       userPrompt.length +
