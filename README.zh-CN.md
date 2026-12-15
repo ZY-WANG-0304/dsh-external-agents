@@ -75,7 +75,7 @@
 
 ## 快速开始
 
-1. 安装 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness#run-from-npm) `>=0.3.0-rc.1 <0.4.0`（已验证 `0.3.0-rc.1`），并登录本地命令行工具（`codex`、`claude` 或 `agy`）。
+1. 安装 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness#run-from-npm) `>=0.3.0-rc.1 <0.4.0`（已验证 `0.3.0-rc.2`），并登录本地命令行工具（`codex`、`claude` 或 `agy`）。
 2. 在**插件**中安装 `dsh-external-agents`，然后重启当前 Profile。
 3. 打开工作区，在模型选择器旁选择引擎。
 

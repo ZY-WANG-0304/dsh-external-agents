@@ -548,3 +548,33 @@ for (const timing of ['direct', 'wrapped', 'late', 'pending', 'next tick', 'no w
       .map(e => e.data.content[0].text), ['A', 'X', 'B']);
   });
 }
+
+test('deprecated agents config is accepted and warns only when non-empty', async t => {
+  for (const [label, agents, expectWarn] of [
+    ['empty array', [], false],
+    ['falsy null', null, false],
+    ['non-empty array', [{ id: 'legacy' }], true],
+    ['truthy object', { legacy: true }, true],
+  ]) {
+    const root = mkdtempSync(join(tmpdir(), 'hybrid-rc2-config-'));
+    const ctx = new Context();
+    const warnings = [];
+    ctx.logger = {
+      ...ctx.logger,
+      warn: (...args) => warnings.push(args.join(' ')),
+    };
+    try {
+      await ctx.plugin(Jsonl, { root: join(root, 'sessions') });
+      for (const service of [LlmRuntime, SessionStore, SessionData, Projections, SystemPrompt,
+        Tools, NativeRegistry, AgentRegistry]) await ctx.plugin(service, {});
+      await ctx.plugin(Hybrid, { agents });
+      assert.equal(warnings.length, expectWarn ? 1 : 0, `unexpected warning count for ${label}`);
+      if (expectWarn) {
+        assert.match(warnings[0], /agent-loop\.agents is deprecated and ignored/);
+      }
+    } finally {
+      await ctx.fiber.dispose();
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+});

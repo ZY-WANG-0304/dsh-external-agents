@@ -1246,6 +1246,10 @@ async function raceAbortCall(operation, signal, id, releaseAbandoned) {
 function assertAgentOptions(options) {
 	if (options.maxTokens !== void 0 && (!Number.isSafeInteger(options.maxTokens) || options.maxTokens <= 0)) throw new TypeError("agent maxTokens must be a positive safe integer");
 }
+const profileConfig = z.object({
+	maxParallelToolCalls: z.number().step(1).min(1).default(DEFAULT_MAX_PARALLEL_TOOL_CALLS).volatile(),
+	agents: z.any().description("Deprecated and ignored. Create and resume Agents through ctx.agents.")
+});
 /** Concrete agent driver service that registers its creation factory on `ctx.agents`. */
 var AgentLoop = class extends Service {
 	static inject = [
@@ -1257,11 +1261,8 @@ var AgentLoop = class extends Service {
 		"sessionProjections",
 		"sessionData"
 	];
-	/** Runtime schema for the loop's parallel-call budget. */
-	static Config = z.object({
-		maxParallelToolCalls: z.number().step(1).min(1).default(DEFAULT_MAX_PARALLEL_TOOL_CALLS).volatile(),
-		agents: z.never().description("Removed. Create and resume Agents through ctx.agents.")
-	});
+	/** Runtime schema for the parallel-call budget and the deprecated startup configuration. */
+	static Config = profileConfig;
 	/** Validated configuration owned by the agent-loop service. */
 	config;
 	ownership;
@@ -1275,9 +1276,10 @@ var AgentLoop = class extends Service {
 	};
 	modelProjectionHandle;
 	inboxProjectionHandle;
-	constructor(ctx, config) {
+	constructor(ctx, { agents, maxParallelToolCalls }) {
 		super(ctx, "agentLoop");
-		this.config = { maxParallelToolCalls: config.maxParallelToolCalls };
+		if (agents && (!Array.isArray(agents) || agents.length > 0)) ctx.logger.warn("agent-loop.agents is deprecated and ignored. Create and resume Agents through ctx.agents.");
+		this.config = { maxParallelToolCalls };
 		this.ownership = new FactoryOwnership(ctx.fiber);
 		this.runtime = { ctx };
 	}

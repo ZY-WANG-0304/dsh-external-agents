@@ -1,5 +1,5 @@
 /**
- * Full DSH 0.3.0-rc.1 Cordis runtime integration & Session Format V4 persistence tests.
+ * Full DSH 0.3.0 Cordis runtime integration & Session Format V4 persistence tests.
  *
  * Boots real DSH core services (`sessions`, `sessionProjections`, `sessionPersistence`
  * JSONL backend, `llm`, `tools`, `systemPrompt`, `agents`, `sandboxPolicy`, `approval`)
