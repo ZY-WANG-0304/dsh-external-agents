@@ -1,6 +1,5 @@
 // Adapted from @deepseek-ai/dsh-agent-loop (MIT, see LICENSE.deepseek).
-import { externalSelection, prepareExternalInput, executeSelectedTurn, extractPromptPayload } from "./external-driver.mjs";
-import { steerExternal } from "./live-steer.mjs";
+import { isExternalSelection, executeSelectedTurn } from "./external-driver.mjs";
 import { ExternalAgentsService } from "./registry.mjs";
 export { ReactLoopAgent as HybridLoopAgent, ReactLoopInbox as HybridLoopInbox, inboxProjectionDefinition, AssistantStreamAttempt };
 import { Service } from "@deepseek-ai/cordis";
@@ -29,6 +28,7 @@ const inboxProjectionSchema = z$1.object({
 }).readonly();
 /** Claims for an unopened step: the current batch, and the batch an interrupted turn left behind. */
 const inboxClaimSchema = z$1.object({
+	liveStart: z$1.number().int().nonnegative().optional(),
 	pending: messages,
 	interrupted: messages
 }).readonly();
@@ -72,7 +72,8 @@ function foldInboxSplice(state, event) {
 		if (outcome !== "canceled") return {
 			queues,
 			claim: {
-				...claim,
+				interrupted: claim.interrupted,
+				...splice.live === true ? { liveStart: start } : {},
 				pending: [...claim.pending, ...removed]
 			}
 		};
@@ -82,6 +83,7 @@ function foldInboxSplice(state, event) {
 		return {
 			queues,
 			claim: {
+				...claim,
 				pending: claim.pending.filter(keep),
 				interrupted: claim.interrupted.filter(keep)
 			}
@@ -111,6 +113,12 @@ const inboxProjectionDefinition = {
 	apply(state, event) {
 		switch (event.type) {
 			case "agent/inbox/spliced": return foldInboxSplice(state, event);
+			case "user/message": {
+				// Live input is acknowledged inside an already open step.
+				const { pending } = state.claim;
+				if (!pending.some(message => message.id === event.data.id)) return state;
+				return { ...state, claim: { interrupted: state.claim.interrupted, pending: pending.filter(message => message.id !== event.data.id) } };
+			}
 			case "step/start":
 				if (state.claim.pending.length === 0) return state;
 				return {
@@ -126,6 +134,7 @@ const inboxProjectionDefinition = {
 				return {
 					...state,
 					claim: {
+						...state.claim,
 						pending: [],
 						interrupted: event.data.reason.kind === "interrupted" ? pending : []
 					}
@@ -190,13 +199,15 @@ var ReactLoopInbox = class {
 	restoreInterrupted() {
 		this.returnClaim("interrupted");
 	}
-	/** Prepend one claim list in order, skipping any occurrence already queued. */
+	/** Restore one claim list in order, skipping any occurrence already queued. */
 	returnClaim(source) {
 		const state = this.readState();
 		const claims = state.claim[source];
 		if (claims.length === 0) return;
 		const queued = new Set([...state.queues["next-turn"], ...state.queues["next-step"]].map((message) => message.id));
-		this.splice("next-turn", 0, 0, claims.filter((message) => !queued.has(message.id)));
+		// A prepend may have moved an in-flight input before its ACK.
+		const { liveStart } = state.claim;
+		this.splice(liveStart === undefined ? "next-turn" : "next-step", liveStart ?? 0, 0, claims.filter((message) => !queued.has(message.id)));
 	}
 	/** Whether either pending-message list contains work. */
 	get hasPending() {
@@ -224,6 +235,16 @@ var ReactLoopInbox = class {
 			turn
 		});
 		return claimed;
+	}
+	/** Settle the exact occurrence accepted during an already open step. */
+	acknowledgeLive(message, turn) {
+		const start = this.nextStep.indexOf(message);
+		if (start < 0) return;
+		this.session.append([
+			["agent/inbox/spliced", { target: "next-step", start, removedCount: 1, inserted: [], live: true }],
+			["user/message", message, { surfaceOp: "append" }]
+		]);
+		this.dispatch.emit("agent/inbox/claimed", { message, turn });
 	}
 	/**
 	* Append one message to a pending list.
@@ -287,7 +308,7 @@ var ReactLoopInbox = class {
 		}
 	}
 	/** Commit one normalized mutation and publish its live events. */
-	mutate(target, start, deleteCount, inserted, discardRemoved) {
+	mutate(target, start, deleteCount, inserted, discardRemoved, onInsert) {
 		const { queues } = this.readState();
 		const inbox = queues[target];
 		const truncatedStart = Math.trunc(start);
@@ -306,6 +327,7 @@ var ReactLoopInbox = class {
 		};
 		const { removed } = spliceQueue(queues, splice, actualDeleteCount);
 		const event = this.session.append("agent/inbox/spliced", splice);
+		onInsert?.(event.data.inserted[0]);
 		if (discardRemoved) for (const message of removed) this.dispatch.emit("agent/inbox/discarded", { message });
 		for (const message of event.data.inserted) this.dispatch.emit("agent/inbox/inserted", { message });
 		return removed;
@@ -602,10 +624,10 @@ var ReactLoopAgent = class {
 		if (status !== previousStatus) this.dispatch.emit("agent/status", { status });
 	}
 	send(message, target, wakeup) {
-		if (target === "next-step" && wakeup && steerExternal(this, message, extractPromptPayload)) return;
 		const wakingAfterAbort = wakeup && this.phase.kind !== "idle" && this.phase.abort.signal.aborted;
 		const resolvedTarget = wakingAfterAbort ? "next-turn" : target;
-		this.inbox.splice(resolvedTarget, Infinity, 0, [message]);
+		const live = resolvedTarget === "next-step" && wakeup ? this.liveSteerHandler : undefined;
+		this.inbox.mutate(resolvedTarget, Infinity, 0, [message], true, live);
 		if (wakeup) this.wakeDriver(wakingAfterAbort);
 	}
 	followup(input) {
@@ -715,8 +737,9 @@ var ReactLoopAgent = class {
 		const claimed = this.inbox.claim(target, position.turn);
 		const selection = this.model.current();
 		if (selection === void 0) throw new Error(`agent "${this.id}" has no provider/model: set AgentOptions.provider and AgentOptions.model or record a model selection`);
-		const toolStep = ToolStep.capture(this.loopCtx.tools, this);
-		const assembly = await this.loopCtx.systemPrompt.assemble({
+		const external = isExternalSelection(this, selection);
+		const toolStep = external ? undefined : ToolStep.capture(this.loopCtx.tools, this);
+		const assembly = external ? undefined : await this.loopCtx.systemPrompt.assemble({
 			...assembleContextFor(this, signal),
 			modelSelection: selection,
 			toolStep
@@ -728,6 +751,7 @@ var ReactLoopAgent = class {
 			signal,
 			modelSelection: selection
 		}, () => {
+			if (external) return Promise.resolve({ kind: "enter", messages: claimed });
 			const sections = renderContextSections(assembly);
 			const context = this.runtimeContext.project(sections);
 			return Promise.resolve({
@@ -739,6 +763,7 @@ var ReactLoopAgent = class {
 		if (decision.kind === "reject") return decision;
 		return {
 			...decision,
+			external,
 			assembly,
 			selection,
 			toolStep
@@ -761,16 +786,7 @@ var ReactLoopAgent = class {
 		let target = "next-turn";
 		let externalDispatch = false;
 		try {
-			const selection = externalSelection(this);
-			if (selection) {
-				const input = await prepareExternalInput(this, selection, turn, signal);
-				if (input.kind === "reject" || !input.messages.length) {
-					turnEnds = { kind: input.kind === "reject" ? "blocked" : "completed" };
-					return false;
-				}
-				externalDispatch = true;
-				turnEnds = await executeSelectedTurn(this, selection, turn, signal, input.messages);
-			} else while (true) {
+			while (true) {
 				signal.throwIfAborted();
 				const step = phase.step + 1;
 				const decision = await this.preStep(target, {
@@ -787,35 +803,12 @@ var ReactLoopAgent = class {
 					return false;
 				}
 				signal.throwIfAborted();
-				this.session.append("step/start", {
-					turn,
-					step
-				});
-				phase.step = step;
-				const toolRecovery = new ToolCallRecovery();
-				const stopRecovery = this.ctx.on("session/event", (session, event) => {
-					if (session === this.session) toolRecovery.observe(event);
-				});
-				try {
-					const stepEnd = await this.step(decision);
-					if (turnEnds === null || turnEnds.kind !== "max-tokens") turnEnds = stepEnd;
-				} catch (error) {
-					try {
-						for (const event of toolRecovery.results()) this.session.append("tool/result", event.data, {
-							surfaceOp: "append",
-							...event.sourceEventSeqs === void 0 ? {} : { sourceEventSeqs: event.sourceEventSeqs }
-						});
-					} catch (recoveryError) {
-						throw new AggregateError([error, recoveryError], "Step failed and its pending tool results could not be recorded", { cause: error });
-					}
-					throw error;
-				} finally {
-					stopRecovery();
-					this.session.append("step/end", {
-						turn,
-						step
-					});
-				}
+				externalDispatch = decision.external;
+				const stepEnd = decision.external
+					? await executeSelectedTurn(this, decision.selection, turn, signal, decision.messages, step)
+					: await this.nativeStep(decision, phase, turn, step);
+				externalDispatch = false;
+				if (turnEnds === null || turnEnds.kind !== "max-tokens") turnEnds = stepEnd;
 				signal.throwIfAborted();
 				if (turnEnds && this.inbox.nextStep.length === 0) {
 					await this.dispatch.serial("agent/turn-stopping", {
@@ -857,11 +850,41 @@ var ReactLoopAgent = class {
 				this.throwError(error);
 			}
 		}
-		if (!this.inbox.hasPending) return false;
+		if (signal.aborted || !this.inbox.hasPending) return false;
 		phase.abort = new AbortController();
 		phase.wakeRequested = false;
 		phase.step = 0;
 		return true;
+	}
+	async nativeStep(decision, phase, turn, step) {
+		this.session.append("step/start", {
+			turn,
+			step
+		});
+		phase.step = step;
+		const toolRecovery = new ToolCallRecovery();
+		const stopRecovery = this.ctx.on("session/event", (session, event) => {
+			if (session === this.session) toolRecovery.observe(event);
+		});
+		try {
+			return await this.step(decision);
+		} catch (error) {
+			try {
+				for (const event of toolRecovery.results()) this.session.append("tool/result", event.data, {
+					surfaceOp: "append",
+					...event.sourceEventSeqs === void 0 ? {} : { sourceEventSeqs: event.sourceEventSeqs }
+				});
+			} catch (recoveryError) {
+				throw new AggregateError([error, recoveryError], "Step failed and its pending tool results could not be recorded", { cause: error });
+			}
+			throw error;
+		} finally {
+			stopRecovery();
+			this.session.append("step/end", {
+				turn,
+				step
+			});
+		}
 	}
 	async step(decision) {
 		/* v8 ignore next -- private callers establish the running phase before executing a step */
@@ -1277,7 +1300,8 @@ var AgentLoop = class extends Service {
 	/** Runtime schema for the loop's parallel-call budget. */
 	static Config = z.object({
 		maxParallelToolCalls: z.number().step(1).min(1).default(DEFAULT_MAX_PARALLEL_TOOL_CALLS).volatile(),
-		agents: z.array(z.never()).max(0).default([])
+		agents: z.array(z.never()).max(0).default([]),
+		driverOrder: z.array(z.string()).default([])
 	});
 	/** Validated configuration owned by the agent-loop service. */
 	config;
@@ -1294,13 +1318,13 @@ var AgentLoop = class extends Service {
 	inboxProjectionHandle;
 	constructor(ctx, config) {
 		super(ctx, "agentLoop");
-		this.config = { maxParallelToolCalls: config.maxParallelToolCalls };
+		this.config = { maxParallelToolCalls: config.maxParallelToolCalls, driverOrder: config.driverOrder };
 		this.ownership = new FactoryOwnership(ctx.fiber);
 		this.runtime = { ctx };
 	}
 	async [Service.init]() {
 		const ctx = this.runtime.ctx;
-		if (!ctx.get("externalAgents")) await ctx.plugin(ExternalAgentsService).await();
+		if (!ctx.get("externalAgents")) await ctx.plugin(ExternalAgentsService, { driverOrder: this.config.driverOrder }).await();
 		const ownership = this.ownership;
 		ctx.effect(() => () => ownership.dispose(), "agentLoop.transactions()");
 		this.modelProjectionHandle = await ctx.sessionProjections.register(modelSelectionProjectionDefinition);

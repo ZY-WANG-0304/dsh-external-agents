@@ -18,7 +18,7 @@ import Hybrid from '../packages/dsh-hybrid-agent-loop/src/index.mjs';
 
 const user = text => createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } });
 
-async function harness(t, startTurn) {
+async function harness(t, startTurn, steer = true) {
   const root = mkdtempSync(join(tmpdir(), 'hybrid-rc1-'));
   const ctx = new Context();
   t.after(async () => {
@@ -34,7 +34,7 @@ async function harness(t, startTurn) {
     provider: { id: 'probe', displayName: 'Probe' },
     ui: { shortLabel: 'Probe', iconKey: 'probe', order: 1 },
     initialModels: [{ id: 'default', name: 'Default' }],
-    capabilities: { resume: true, steer: true, permissions: ['default'] },
+    capabilities: { resume: true, steer, permissions: ['default'] },
     isAvailable: () => true,
     startTurn,
   });
@@ -48,18 +48,19 @@ for (const outcome of ['accept', 'decline', 'cancel']) {
   test('late steer acknowledgement after driver completion: ' + outcome, async t => {
     const done = Promise.withResolvers();
     const ready = Promise.withResolvers();
-    const ack = Promise.withResolvers();
+    const ack = Promise.withResolvers(), offered = Promise.withResolvers();
     const calls = [];
     const { ctx, handle, agent } = await harness(t, (input, sink) => {
       calls.push(input.prompt);
       sink.emit({ type: 'session_bound', sessionId: 'thread' });
       sink.emit({ type: 'text_delta', text: 'answer' });
       ready.resolve();
-      return { done: done.promise, steer: () => ack.promise };
+      return { done: done.promise, steer() { offered.resolve(); return ack.promise; } };
     });
     agent.followup(user('first'));
     await ready.promise;
     agent.steer(user('delayed'));
+    await offered.promise;
     if (outcome !== 'cancel') agent.followup(user('next'));
     done.resolve();
     await tick();
@@ -76,9 +77,13 @@ for (const outcome of ['accept', 'decline', 'cancel']) {
     assert.equal(messages.length, outcome === 'cancel' ? 0 : 1);
     const end = log.find(e => e.type === 'turn/end');
     assert.equal(end.data.reason.kind, outcome === 'cancel' ? 'aborted' : 'completed');
-    if (outcome !== 'cancel') assert.equal(messages[0].seq < end.seq, outcome === 'accept');
+    if (outcome !== 'cancel') {
+      assert.ok(messages[0].seq < end.seq);
+      const steps = log.filter(e => e.type === 'step/start' && e.data.turn === 1);
+      assert.equal(steps.length, outcome === 'accept' ? 1 : 2);
+    }
     assert.deepEqual(calls, outcome === 'accept' ? ['first', 'next']
-      : outcome === 'decline' ? ['first', 'next', 'delayed'] : ['first']);
+      : outcome === 'decline' ? ['first', 'delayed', 'next'] : ['first']);
     await handle.dispose();
     const restored = await ctx.agents.resume({ resumeSessionId: 'probe-session' });
     assert.equal(restored.agent.inbox.hasPending, false);
@@ -138,11 +143,11 @@ test('external turn-stopping skips failed turns and defers to queued next-step i
   ctx.on('agent/turn-stopping', ({ turn }) => { stopped.push(turn); });
   agent.followup(user('first'));
   await agent.whenIdle();
-  assert.deepEqual(stopped, [2]);
+  assert.deepEqual(stopped, [1]);
   agent.followup(user('fail'));
   await agent.whenIdle();
   assert.equal(agent.session.snapshotEvents().at(-1).data.reason.kind, 'error');
-  assert.deepEqual(stopped, [2]);
+  assert.deepEqual(stopped, [1]);
 });
 
 test('keepInbox cancellation and a crash before step/start both restore the claim once', async t => {
@@ -170,3 +175,289 @@ test('keepInbox cancellation and a crash before step/start both restore the clai
   assert.deepEqual(restored.agent.inbox.nextTurn.map(m => m.id), [message.id]);
   await restored.dispose();
 });
+
+for (const mode of ['failure', 'keep', 'clear']) {
+  test('pending steer stays in the native inbox on ' + mode, async t => {
+    const done = Promise.withResolvers();
+    const ack = Promise.withResolvers();
+    const ready = Promise.withResolvers();
+    const started = Promise.withResolvers();
+    const { agent } = await harness(t, () => {
+      started.resolve();
+      return { done: done.promise, steer() { ready.resolve(); return ack.promise; } };
+    });
+    agent.followup(user('first'));
+    await started.promise;
+    agent.steer(user('second'));
+    await ready.promise;
+    if (mode === 'failure') done.reject(new Error('driver failed'));
+    else {
+      agent.cancel({ kind: 'user' }, { keepInbox: mode === 'keep' });
+      done.resolve();
+    }
+    await agent.whenIdle();
+    ack.resolve(false);
+    await tick();
+    assert.deepEqual(agent.inbox.nextStep.map(m => m.content[0].text), mode === 'clear' ? [] : ['second']);
+    assert.equal(agent.session.snapshotEvents().at(-1).data.reason.kind, mode === 'failure' ? 'error' : 'aborted');
+  });
+}
+
+for (const queued of [false, true]) {
+  test('driver resolves after cancellation, pending input ' + queued, async t => {
+    const done = Promise.withResolvers();
+    const started = Promise.withResolvers();
+    const { ctx, agent } = await harness(t, () => { started.resolve(); return { done: done.promise }; });
+    let stops = 0;
+    ctx.on('agent/turn-stopping', () => { stops++; });
+    agent.followup(user('first'));
+    await started.promise;
+    if (queued) agent.inject(user('pending'));
+    agent.cancel({ kind: 'user' }, { keepInbox: true });
+    done.resolve();
+    await agent.whenIdle();
+    assert.equal(stops, 0);
+    assert.equal(agent.inbox.nextStep.length, Number(queued));
+    assert.equal(agent.session.snapshotEvents().at(-1).data.reason.kind, 'aborted');
+  });
+}
+
+test('cancel during preparation returns the claim without starting a driver', async t => {
+  let starts = 0, cleanups = 0;
+  const ready = Promise.withResolvers(), release = Promise.withResolvers();
+  const { ctx, agent } = await harness(t, () => { starts++; return { done: Promise.resolve() }; });
+  ctx.externalAgents.registerTurnContributor({ async prepare() {
+    ready.resolve();
+    await release.promise;
+    return () => { cleanups++; };
+  } });
+  agent.followup(user('first'));
+  await ready.promise;
+  agent.cancel({ kind: 'user' }, { keepInbox: true });
+  release.resolve();
+  await agent.whenIdle();
+  assert.equal(starts, 0);
+  assert.equal(cleanups, 1);
+  assert.equal(agent.inbox.nextTurn[0].content[0].text, 'first');
+  assert.ok(!agent.session.snapshotEvents().some(e => ['step/start', 'user/message'].includes(e.type)));
+});
+
+test('live ACK settles just the queued occurrence and survives replay of each log prefix', async t => {
+  const done = Promise.withResolvers(), ready = Promise.withResolvers();
+  const ack = Promise.withResolvers(), offered = Promise.withResolvers();
+  const claimed = [], sent = [];
+  const settled = Promise.withResolvers();
+  const { ctx, agent } = await harness(t, () => {
+    ready.resolve();
+    return { done: done.promise, steer(text) {
+      sent.push(text);
+      offered.resolve();
+      return text === 'old' ? ack.promise : true;
+    } };
+  });
+  ctx.on('agent/inbox/claimed', ({ message }) => {
+    claimed.push(message.content[0].text);
+    if (message.content[0].text === 'current') settled.resolve();
+  });
+  agent.followup(user('start'));
+  await ready.promise;
+  agent.steer(user('old'));
+  await offered.promise;
+  agent.inbox.clear();
+  const current = user('current');
+  agent.steer(current);
+  ack.resolve(true);
+  await settled.promise;
+  const events = agent.session.snapshotEvents();
+  done.resolve();
+  await agent.whenIdle();
+  assert.deepEqual(sent, ['old', 'current']);
+  assert.deepEqual(claimed, ['start', 'current']);
+  assert.equal(events.at(-1).type, 'user/message');
+  assert.equal(events.at(-1).data.id, current.id);
+  for (const cut of [2, 1, 0]) {
+    const id = 'prefix-' + cut;
+    const seed = events.slice(0, events.length - cut);
+    const data = await ctx.sessionData.create(id, { cwd: process.cwd() }, { seed });
+    await data.flush();
+    await data.close();
+    const restored = await ctx.agents.resume({ resumeSessionId: id });
+    const inbox = restored.agent.inbox;
+    assert.deepEqual([...inbox.nextStep, ...inbox.nextTurn].map(m => m.id), cut ? [current.id] : []);
+    await restored.dispose();
+  }
+});
+
+for (const mode of ['unsupported', 'timeout', 'edited']) {
+  test('native next-step owns steering when ' + mode, async t => {
+    const done = Promise.withResolvers(), ready = Promise.withResolvers(), ack = Promise.withResolvers();
+    const calls = [];
+    let offers = 0;
+    const { agent } = await harness(t, (input, sink) => {
+      calls.push(input.prompt);
+      sink.emit({ type: 'session_bound', sessionId: 'thread' });
+      sink.emit({ type: 'text_delta', text: 'answer' });
+      ready.resolve();
+      return { done: done.promise, steer() { offers++; return ack.promise; } };
+    }, mode !== 'unsupported');
+    agent.followup(user('first'));
+    await ready.promise;
+    const pending = user('second');
+    agent.steer(pending);
+    await tick();
+    if (mode === 'edited') {
+      agent.inbox.replace(pending.id, { ...user('edited'), id: pending.id });
+      ack.resolve(true);
+    }
+    agent.followup(user('last'));
+    done.resolve();
+    await agent.whenIdle();
+    ack.resolve(true);
+    await tick();
+    assert.equal(offers, mode === 'unsupported' ? 0 : 1);
+    assert.deepEqual(calls, ['first', mode === 'edited' ? 'edited' : 'second', 'last']);
+    assert.deepEqual(agent.session.snapshotEvents().filter(e => e.type === 'turn/end').map(e => e.data.reason.kind),
+      ['completed', 'completed']);
+    assert.equal(agent.inbox.hasPending, false);
+  });
+}
+
+test('optional stop callback runs once, with approval and output closed after abort', async t => {
+  const done = Promise.withResolvers(), started = Promise.withResolvers();
+  let aborts = 0;
+  const { agent } = await harness(t, (input, sink) => {
+    started.resolve(sink);
+    return { done: done.promise, abort() { aborts++; done.resolve(); } };
+  });
+  agent.followup(user('first'));
+  const sink = await started.promise;
+  agent.cancel({ kind: 'user' });
+  sink.emit({ type: 'text_delta', text: 'late' });
+  assert.equal((await sink.request({ kind: 'approval', toolName: 'probe' })).allow, false);
+  await agent.whenIdle();
+  assert.equal(aborts, 1);
+  assert.ok(!agent.session.snapshotEvents().some(e => e.type === 'assistant/message'));
+});
+
+for (const mode of ['edit', 'done', 'prefix', 'prepend', 'normal', 'inject', 'unblock']) {
+  test('live FIFO uses only the native queue: ' + mode, async t => {
+    const ready = Promise.withResolvers(), ack = Promise.withResolvers(), done = Promise.withResolvers();
+    const sent = [], calls = [];
+    const drained = Promise.withResolvers();
+    const { ctx, agent } = await harness(t, (input, sink) => {
+      calls.push(input.prompt);
+      sink.emit({ type: 'session_bound', sessionId: 'thread' });
+      sink.emit({ type: 'text_delta', text: 'ok' });
+      ready.resolve();
+      return { done: done.promise, steer(text) {
+        sent.push(text);
+        return text === 'X' ? ack.promise : true;
+      } };
+    });
+    ctx.on('agent/inbox/claimed', ({ message }) => {
+      if (message.content[0].text === 'Z') drained.resolve();
+    });
+    agent.followup(user('A'));
+    await ready.promise;
+    const y = user('Y');
+    agent.steer(user('X'));
+    if (mode === 'inject') agent.inject(user('context'));
+    agent.steer(y);
+    agent.steer(user('Z'));
+    await tick();
+    assert.deepEqual(sent, ['X']);
+    if (mode === 'prepend') agent.inbox.prepend('next-step', user('P'));
+    if (mode === 'edit' || mode === 'unblock') agent.inbox.replace(y.id, { ...user('E'), id: y.id });
+    if (mode === 'done') { done.resolve(); await tick(); }
+    ack.resolve(true);
+    if (mode === 'unblock') {
+      await tick();
+      assert.deepEqual(sent, ['X']);
+      agent.inbox.remove(y.id);
+      await tick();
+    }
+    if (mode === 'normal') await drained.promise;
+    await tick();
+    const events = agent.session.snapshotEvents();
+    done.resolve();
+    await agent.whenIdle();
+    if (mode === 'prefix' || mode === 'prepend') {
+      const cut = events.findIndex(e => e.type === 'user/message' && e.data.content[0].text === 'X');
+      assert.equal(events[cut - 1].type, 'agent/inbox/spliced');
+      const data = await ctx.sessionData.create('cut', { cwd: process.cwd() }, { seed: events.slice(0, cut) });
+      await data.flush();
+      await data.close();
+      calls.length = 0;
+      const restored = await ctx.agents.resume({ resumeSessionId: 'cut' });
+      try {
+        restored.agent.followup(user('B'));
+        await restored.agent.whenIdle();
+        const expected = mode === 'prepend' ? ['P','X','Y','Z','B'] : ['X','Y','Z','B'];
+        assert.deepEqual(calls.map(p => p.split('Current user request:\n').at(-1).split('\n\n')), [expected]);
+      } finally { await restored.dispose(); }
+    } else if (mode === 'unblock') {
+      assert.deepEqual(sent, ['X', 'Z']);
+      assert.deepEqual(calls, ['A']);
+    } else if (mode === 'normal') {
+      assert.deepEqual(sent, ['X','Y','Z']);
+      assert.deepEqual(calls, ['A']);
+    } else {
+      assert.deepEqual(sent, ['X']);
+      assert.deepEqual(calls, ['A', mode === 'edit' ? 'E\n\nZ' : mode === 'inject' ? 'context\n\nY\n\nZ' : 'Y\n\nZ']);
+    }
+  });
+}
+
+test('synchronous stop on turn/end leaves followup queued', async t => {
+  const calls = [];
+  const { ctx, agent } = await harness(t, (input, sink) => {
+    calls.push(input.prompt);
+    sink.emit({ type: 'text_delta', text: 'ok' });
+    return { done: Promise.resolve() };
+  });
+  ctx.on('session/event', (_, e) => {
+    if (e.type === 'turn/end') agent.cancel({ kind: 'user' }, { keepInbox: true });
+  });
+  agent.followup(user('A'));
+  agent.followup(user('B'));
+  await agent.whenIdle();
+  assert.deepEqual(calls, ['A']);
+  assert.equal(agent.inbox.nextTurn[0].content[0].text, 'B');
+});
+
+for (const timing of ['same stack', 'ACK microtask']) {
+  test('no new live delivery after done resolves: ' + timing, async t => {
+    const ready = Promise.withResolvers(), done = Promise.withResolvers();
+    const ack = Promise.withResolvers(), offered = Promise.withResolvers();
+    const calls = [], sent = [];
+    let ended = false;
+    const end = () => { ended = true; done.resolve(); };
+    const { agent } = await harness(t, (input, sink) => {
+      calls.push(input.prompt);
+      sink.emit({ type: 'session_bound', sessionId: 'thread' });
+      sink.emit({ type: 'text_delta', text: 'ok' });
+      ready.resolve();
+      return { done: done.promise, steer(text) {
+        sent.push({ text, ended });
+        offered.resolve();
+        return ended ? true : ack.promise;
+      } };
+    });
+    agent.followup(user('A'));
+    await ready.promise;
+    agent.steer(user('X'));
+    if (timing === 'same stack') {
+      end();
+    } else {
+      agent.steer(user('Y'));
+      await offered.promise;
+      ack.resolve(true);
+      queueMicrotask(() => queueMicrotask(end));
+    }
+    await agent.whenIdle();
+    assert.deepEqual(sent, timing === 'same stack' ? [] : [{ text: 'X', ended: false }]);
+    assert.deepEqual(calls, ['A', timing === 'same stack' ? 'X' : 'Y']);
+    assert.deepEqual(agent.session.snapshotEvents().filter(e => e.type === 'user/message')
+      .map(e => e.data.content[0].text), timing === 'same stack' ? ['A','X'] : ['A','X','Y']);
+  });
+}

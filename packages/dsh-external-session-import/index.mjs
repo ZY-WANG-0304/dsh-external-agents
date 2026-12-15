@@ -13,12 +13,12 @@ import {
   createUserMessage,
 } from '@deepseek-ai/dsh-llm';
 import { Session, appendPluginRecord, pluginRecordOf } from '@deepseek-ai/dsh-session-store';
-import { stageImportHistory } from './import-history.mjs';
+import { stageImportHistory, withImportLock } from './import-history.mjs';
 import { buildSessionHeader, checkSessionLog } from '@deepseek-ai/dsh-session';
 import { ArraySessionData } from '@deepseek-ai/dsh-session-data';
 
 export const name = 'external-agent-session-import';
-export const inject = ['agents', 'externalAgents', 'sessionPersistence', 'sessionData'];
+export const inject = ['agents', 'externalAgents', 'sessionPersistence', 'sessionData', 'sessions'];
 
 const API = '/api/dsh-external-agents/session-import';
 const SOURCE_RECORD = 'plugin:dsh-external-agents/session-import';
@@ -178,12 +178,12 @@ function buildAssistantStream(blocks) {
   return stream.snapshot();
 }
 
-function makeSeed(service, sessionId, source, snapshot, titleEnabled, driver, initialModelSelection, executionPath, historyDirectory) {
+function makeSeed(service, sessionId, source, snapshot, titleEnabled, driver, initialModelSelection, executionPath, historyDirectory, historyOnly) {
   const log = checkSessionLog(sessionId, undefined, undefined, undefined, 'snapshot');
   const session = Session.fromData(new ArraySessionData(log, service), { mode: 'create' });
-  if (historyDirectory) {
-    // The directory is gone, so set() cannot restore it. Replay the original
-    // location as history, checking the host projection before publishing.
+  if (historyOnly) {
+    // Missing history has no executable checkout. Keep the unavailable root
+    // so the native directory fallback cannot run it in the parent project.
     session.append('workspace-root/change', { cwd: executionPath });
     if (historyDirectory.get(session) !== executionPath) {
       session.append('working-directory/change', { cwd: executionPath });
@@ -389,35 +389,39 @@ function makeSeed(service, sessionId, source, snapshot, titleEnabled, driver, in
     });
   }
   const historyLength = session.snapshotEvents().length;
-  appendPluginRecord(session, SOURCE_RECORD, {
-    dshSessionId: sessionId,
-    providerId: source.providerId,
-    sourceId: source.sourceId,
-    externalSessionId: snapshot.externalSessionId,
-    sourceSessionId: snapshot.id,
-    revision: snapshot.revision,
-    ...(executionPath && { executionPath }),
-  });
-  if (driver?.id && snapshot.externalSessionId && driver.capabilities?.resume !== false) {
-    const syncedUpToSeq = historyLength;
-    appendPluginRecord(session, CLI_BINDING_RECORD, {
-      engine: driver.id,
-      provider: source.providerId,
-      model: snapshot.model === 'default' ? '' : snapshot.model,
-      reasoning: '',
-      permission: 'default',
-      planMode: false,
-      externalSessionId: snapshot.externalSessionId,
+  function finishImport(session) {
+    if (initialModelSelection) {
+      session.append('model/selection', initialModelSelection);
+    }
+    if (driver?.id && snapshot.externalSessionId && driver.capabilities?.resume !== false) {
+      const syncedUpToSeq = historyLength;
+      appendPluginRecord(session, CLI_BINDING_RECORD, {
+        engine: driver.id,
+        provider: source.providerId,
+        model: snapshot.model === 'default' ? '' : snapshot.model,
+        reasoning: '',
+        permission: 'default',
+        planMode: false,
+        externalSessionId: snapshot.externalSessionId,
+        dshSessionId: sessionId,
+        syncedUpToTurn: turn,
+        syncedUpToSeq,
+        imported: true,
+      });
+    }
+    appendPluginRecord(session, SOURCE_RECORD, {
       dshSessionId: sessionId,
-      syncedUpToTurn: turn,
-      syncedUpToSeq,
-      imported: true,
+      providerId: source.providerId,
+      sourceId: source.sourceId,
+      externalSessionId: snapshot.externalSessionId,
+      sourceSessionId: snapshot.id,
+      revision: snapshot.revision,
+      ...(executionPath && { executionPath }),
     });
   }
-  if (initialModelSelection) {
-    session.append('model/selection', initialModelSelection);
-  }
-  return { seed: session.snapshotEvents(), historyLength };
+  // Only the final source record commits the import. RC1 plugin records
+  // require appendPluginRecord, so every earlier prefix must be safe to replay.
+  return { seed: session.snapshotEvents(), historyLength, finishImport };
 }
 
 async function resolveImportedModelSelection(ctx, providerId, preferredModel) {
@@ -433,14 +437,16 @@ async function resolveImportedModelSelection(ctx, providerId, preferredModel) {
   return fallback?.id ? { provider: providerId, model: fallback.id } : undefined;
 }
 
+function hasImportSource(events, sessionId) {
+  return events.some(event => event.type === SOURCE_RECORD &&
+    pluginRecordOf(event)?.data?.dshSessionId === sessionId);
+}
+
 async function existingImport(ctx, sessionId) {
   const handle = await ctx.sessionPersistence.open(sessionId, 'read');
   try {
     const { events } = await handle.read(0);
-    return events.some((event) => {
-      const record = pluginRecordOf(event);
-      return record?.type === SOURCE_RECORD && record.data?.dshSessionId === sessionId;
-    });
+    return hasImportSource(events, sessionId);
   } finally {
     await handle.close();
   }
@@ -452,6 +458,8 @@ function extractRecordKeys(sessionId, event) {
   const data = record.data;
   const keys = [];
   if (record.type === CLI_BINDING_RECORD) {
+    // The source record indexes both IDs. A staged binding is not a commit.
+    if (data.imported === true) return [];
     if (typeof data.dshSessionId === 'string' && data.dshSessionId !== sessionId) return [];
     if (typeof data.provider === 'string' && data.provider && typeof data.externalSessionId === 'string' && data.externalSessionId) {
       keys.push(externalKey(data.provider, data.externalSessionId));
@@ -471,7 +479,7 @@ function extractRecordKeys(sessionId, event) {
 }
 
 function createSessionIndex(ctx, indexSignal) {
-  /** @type {Map<string, { revision: unknown, keys: Set<string>, imports: Set<string> }>} */
+  /** @type {Map<string, { revision: unknown, nativeId?: string, keys: Set<string>, imports: Set<string> }>} */
   const bySession = new Map();
   /** @type {Map<string, Set<string>>} */
   const byExternal = new Map();
@@ -498,7 +506,10 @@ function createSessionIndex(ctx, indexSignal) {
     bySession.delete(sessionId);
   }
 
-  function recordEvent(sessionId, event) {
+  function recordEvent(sessionId, event, stored = false) {
+    // Live bindings prevent importing an active native thread. Only persisted
+    // source records can prove that an import completed.
+    if (!stored && event.type === SOURCE_RECORD) return;
     const keys = extractRecordKeys(sessionId, event);
     if (!keys.length) return;
     let entry = bySession.get(sessionId);
@@ -506,7 +517,8 @@ function createSessionIndex(ctx, indexSignal) {
       entry = { revision: undefined, keys: new Set(), imports: new Set() };
       bySession.set(sessionId, entry);
     }
-    const imported = pluginRecordOf(event)?.type === SOURCE_RECORD;
+    const imported = event.type === SOURCE_RECORD;
+    if (imported) entry.nativeId = event.data.externalSessionId;
     for (const key of keys) {
       if (imported) entry.imports.add(key);
       entry.keys.add(key);
@@ -514,56 +526,71 @@ function createSessionIndex(ctx, indexSignal) {
     }
   }
 
-  async function indexStoredSession(sessionId, revision, signal) {
-    const handle = await ctx.sessionPersistence.open(sessionId, 'read').catch(() => null);
-    if (!handle) return;
+  async function indexStoredSession(sessionId, revision, signal, strict) {
+    let handle;
+    try {
+      handle = await ctx.sessionPersistence.open(sessionId, 'read');
+    } catch (error) {
+      // Browsing is best-effort. A lock-protected duplicate check must be complete.
+      if (strict) throw error;
+      return;
+    }
     try {
       const { events } = await handle.read(0);
       signal?.throwIfAborted();
       removeSession(sessionId);
       bySession.set(sessionId, { revision, keys:new Set(), imports:new Set() });
-      for (const event of events) recordEvent(sessionId, event);
+      for (const event of events) recordEvent(sessionId, event, true);
     } finally {
       await handle.close();
     }
   }
 
-  async function sync(signal) {
+  async function refresh(strict) {
+    const listed = await ctx.sessionPersistence.list({ signal: indexSignal });
+    const seen = new Set();
+    for (const item of listed) {
+      indexSignal?.throwIfAborted();
+      const id = item?.header?.id;
+      if (typeof id !== 'string' || !id) continue;
+      seen.add(id);
+      const existing = bySession.get(id);
+      if (existing && existing.revision !== undefined && existing.revision === item.revision) continue;
+      await indexStoredSession(id, item.revision, indexSignal, strict);
+    }
+    for (const live of ctx.sessions.list()) {
+      const id = live?.id;
+      if (typeof id !== 'string' || !id) continue;
+      seen.add(id);
+      if (typeof live.snapshotEvents !== 'function') continue;
+      for (const event of live.snapshotEvents()) {
+        recordEvent(id, event);
+      }
+    }
+    for (const id of [...bySession.keys()]) {
+      if (!seen.has(id)) removeSession(id);
+    }
+  }
+
+  async function sync(signal, strict = false) {
     if (typeof ctx.sessionPersistence.list !== 'function') return;
     signal?.throwIfAborted();
-    if (syncing) {
-      await syncing;
+    while (syncing) {
+      const current = syncing;
+      try {
+        await current.promise;
+      } catch (error) {
+        // Browsing can retry a failed strict scan with its own read policy.
+        if (strict || !current.strict) throw error;
+        signal?.throwIfAborted();
+        continue;
+      }
       signal?.throwIfAborted();
-      return;
+      if (!strict) return;
     }
-    syncing = (async () => {
-      const listed = await ctx.sessionPersistence.list({ signal: indexSignal });
-      const liveSessions = ctx.get('sessions')?.list?.() ?? [];
-      const seen = new Set();
-      for (const item of listed) {
-        indexSignal?.throwIfAborted();
-        const id = item?.header?.id;
-        if (typeof id !== 'string' || !id) continue;
-        seen.add(id);
-        const existing = bySession.get(id);
-        if (existing && existing.revision !== undefined && existing.revision === item.revision) continue;
-        await indexStoredSession(id, item.revision, indexSignal);
-      }
-      for (const live of liveSessions) {
-        const id = live?.id;
-        if (typeof id !== 'string' || !id) continue;
-        seen.add(id);
-        if (typeof live.snapshotEvents !== 'function') continue;
-        for (const event of live.snapshotEvents()) {
-          recordEvent(id, event);
-        }
-      }
-      for (const id of [...bySession.keys()]) {
-        if (!seen.has(id)) removeSession(id);
-      }
-    })();
+    syncing = { strict, promise: refresh(strict) };
     try {
-      await syncing;
+      await syncing.promise;
     } finally {
       syncing = null;
     }
@@ -586,7 +613,7 @@ function createSessionIndex(ctx, indexSignal) {
     if (typeof sessionId === 'string' && sessionId) recordEvent(sessionId, event);
   });
 
-  return { sync, findSessionId, recordEvent };
+  return { sync, findSessionId, removeSession, nativeId: id => bySession.get(id)?.nativeId };
 }
 
 export function apply(ctx) {
@@ -594,6 +621,16 @@ export function apply(ctx) {
   const lifetime = new AbortController();
   const index = createSessionIndex(ctx, lifetime.signal);
   ctx.effect(() => () => lifetime.abort(), 'external-session-import requests');
+
+  // Failed imports can leave append-only history behind. Refuse activation
+  // before queued work runs, including direct resume of older partial logs.
+  ctx.on('agent/created', ({ agent }) => {
+    const { session } = agent;
+    if (/^session-import-[0-9a-f]{64}(?:-\d+)?$/.test(session.id) &&
+        !hasImportSource(session.snapshotEvents(), session.id)) {
+      throw new Error('Incomplete import. Retry the original import before continuing.');
+    }
+  });
 
   // DSH normally recovers a missing directory by moving to the header cwd.
   // A grouping decision must never authorize that move for an external session.
@@ -641,9 +678,6 @@ export function apply(ctx) {
 
   async function ensureSession(source, sessionId, workspacePath, signal, origin) {
     const baseId = `session-import-${digest([source.providerId, source.sourceId, sessionId])}`;
-    await index.sync(signal);
-    const existingById = index.findSessionId(source.providerId, [sessionId]);
-    if (existingById) return { sessionId: existingById, existing: true };
     const previous = pending.get(baseId);
     if (previous) {
       const outcome = await previous;
@@ -651,6 +685,28 @@ export function apply(ctx) {
     }
 
     const operation = (async () => {
+      await index.sync(signal);
+      const known = index.findSessionId(source.providerId, [sessionId]);
+      const snapshot = known ? null : await readSnapshot(source, sessionId, signal);
+      const nativeId = snapshot?.externalSessionId ?? index.nativeId(known) ?? sessionId;
+      const key = digest([source.providerId, nativeId]);
+      return withImportLock(ctx.sessionPersistence, key, signal, async () => {
+        // A different process may have finished while this request waited.
+        await index.sync(signal, true);
+        const existing = index.findSessionId(source.providerId, [sessionId, nativeId]);
+        if (existing) return { sessionId: existing, existing: true };
+        if (!snapshot) throw new ImportError(409, 'The original session changed. Retry the import.');
+        return createImported(snapshot);
+      });
+    })();
+    pending.set(baseId, operation);
+    try {
+      return await operation;
+    } finally {
+      pending.delete(baseId);
+    }
+
+    async function createImported(snapshot) {
       // DSH storage is append-only. Never overwrite or attach a failed partial log.
       let target = baseId;
       for (let attempt = 1; await ctx.sessionPersistence.stat(target); attempt++) {
@@ -658,10 +714,6 @@ export function apply(ctx) {
         if (await existingImport(ctx, target)) return { sessionId: target, existing: true };
         target = `${baseId}-${attempt}`;
       }
-      const snapshot = await readSnapshot(source, sessionId, signal);
-      await index.sync(signal);
-      const existingByExternal = index.findSessionId(source.providerId, [snapshot.externalSessionId, snapshot.id]);
-      if (existingByExternal) return { sessionId: existingByExternal, existing: true };
       if (!snapshot.messages.length) throw new ImportError(400, 'This session has no text messages to import.', 'empty-session');
       const currentPath = await localDirectory(snapshot.cwd);
       const sourcePath = origin?.path;
@@ -684,12 +736,12 @@ export function apply(ctx) {
       } : {};
       const presets = ctx.get('agentPresets');
       const preset = presets ? (await presets.resolve(undefined)).id : undefined;
-      const driver = ctx.externalAgents.getDriverByProvider?.(source.providerId);
+      const driver = ctx.externalAgents.listDrivers().find(item => item.providerId === source.providerId);
       const initialModelSelection = await resolveImportedModelSelection(ctx, source.providerId, snapshot.model);
       const executionPath = workspacePath && cwd !== workspacePath ? cwd : undefined;
       const directory = ctx.get('workingDirectory');
       if (executionPath && !directory?.set) throw new ImportError(503, 'Working directory service unavailable.');
-      const { seed, historyLength } = makeSeed(
+      const { seed, historyLength, finishImport } = makeSeed(
         ctx.sessionData,
         target,
         source,
@@ -698,7 +750,8 @@ export function apply(ctx) {
         driver,
         initialModelSelection,
         executionPath,
-        historyOnly ? directory : null,
+        directory,
+        historyOnly,
       );
       const meta = { cwd: workspacePath ?? cwd, ...(preset === undefined ? {} : { agentPreset: preset }) };
       const staged = await stageImportHistory(ctx.sessionPersistence, {
@@ -708,24 +761,38 @@ export function apply(ctx) {
       const data = staged
         ? await ctx.sessionData.open(target, { mode: 'write', signal })
         : await ctx.sessionData.create(target, meta, { seed, signal });
-      await ctx.agents.createFromData(data, {
+      const handle = await ctx.agents.createFromData(data, {
         mode: 'create',
         agentOptions,
         signal,
         async setup(agentCtx, agent) {
           installModelSelection(agentCtx);
           if (presets) await presets.mount(agentCtx, preset);
-          if (executionPath && !historyOnly) await directory.set(agent, executionPath, signal);
+          if (executionPath && !historyOnly) {
+            await directory.set(agent, executionPath, signal);
+            signal.throwIfAborted();
+            if (directory.get(agent.session) !== executionPath) throw new ImportError(409, 'Working directory mismatch.');
+          }
+          signal.throwIfAborted();
+          return { commit: () => finishImport(agent.session) };
         },
       });
-      for (const event of seed) index.recordEvent(target, event);
-      return { sessionId: target, existing: false };
-    })();
-    pending.set(baseId, operation);
-    try {
-      return await operation;
-    } finally {
-      pending.delete(baseId);
+      try {
+        // setup.commit appends live events after the factory flushes the seed.
+        // Only the active session writer can confirm this suffix is durable.
+        if (!await ctx.sessions.flush(handle.agent.session)) {
+          throw new Error('No session persistence listener confirmed the import.');
+        }
+        return { sessionId: target, existing: false };
+      } catch (error) {
+        try {
+          await handle.dispose();
+        } catch (cleanupError) {
+          ctx.logger?.warn('Failed to close import after a write error', cleanupError);
+        }
+        index.removeSession(target);
+        throw error;
+      }
     }
   }
 

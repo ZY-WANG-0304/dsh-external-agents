@@ -219,7 +219,7 @@ function registerMockBuiltinDrivers(ctx, onTurn) {
   };
 }
 
-async function bootTestHarness(workspaceDir, sessionsDir, { loadBuiltinSubpathPlugins = false } = {}) {
+async function bootTestHarness(workspaceDir, sessionsDir, { withRegistry = true, nativeLoop = false, loadBuiltinSubpathPlugins = false } = {}) {
   const ctx = new Context();
   const fibers = [
     ctx.plugin(SessionStore),
@@ -228,14 +228,14 @@ async function bootTestHarness(workspaceDir, sessionsDir, { loadBuiltinSubpathPl
     ctx.plugin(LlmRuntime),
     ctx.plugin(SystemPromptRegistry, { personaPrefix: 'Test Harness' }),
     ctx.plugin(ToolRegistry),
-    ctx.plugin(NativeRegistry),
+    ...(withRegistry ? [ctx.plugin(NativeRegistry)] : []),
     ctx.plugin(PersistedSessionData),
     ctx.plugin(AgentRegistry),
     ctx.plugin(SandboxPolicyService, { mode: 'workspace-write', workspaceRoot: workspaceDir }),
     ctx.plugin(ApprovalService, { policy: 'ask' }),
     ctx.plugin(ExternalHostBridgeService, { enabled: true }),
-    ctx.plugin(HybridAgentLoop, { agents: [] }),
-    ctx.plugin(ExternalAgentUiPlugin),
+    nativeLoop ? ctx.plugin((await import("../upstream/dsh-agent-loop/index.js")).default, {}) : ctx.plugin(HybridAgentLoop, { agents: [] }),
+    ...(!nativeLoop ? [ctx.plugin(ExternalAgentUiPlugin)] : []),
     ...(TurnRollbackService ? [ctx.plugin(TurnRollbackService, { enabled: true })] : []),
   ];
   if (loadBuiltinSubpathPlugins) {
@@ -2009,4 +2009,53 @@ test('refreshDriverModels enforces cooldown & in-flight dedup, supports force, a
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('independent driver follows the upstream turn and step boundaries', async t => {
+  async function trace(nativeLoop) {
+    const root = mkdtempSync(join(tmpdir(), 'turn-trace-'));
+    const { ctx } = await bootTestHarness(root, join(root, 'sessions'), { nativeLoop });
+    t.after(async () => { await ctx.fiber.dispose(); rmSync(root, { recursive: true, force: true }); });
+    const prompts = [];
+    if (!nativeLoop) ctx.externalAgents.registerDriver(createMockDriver({
+      id: 'independent', providerId: 'independent', displayName: 'Independent',
+      capabilities: { mcpServers: false },
+      onTurn({ bind, text }) { prompts.push(text.split('Current user request:\n').at(-1)); bind('thread'); return { text: 'ok' }; },
+    }));
+    const { agent } = await ctx.agents.create({
+      sessionId: SessionId('boundary'), meta: { cwd: root },
+      agentOptions: nativeLoop ? { provider: 'mock-native', model: 'mock-native-1' } : { provider: 'independent', model: 'default' },
+    });
+    let stops = 0;
+    ctx.on('agent/turn-stopping', () => { if (++stops === 1) agent.steer(userTextMessage('A2')); });
+    agent.followup(userTextMessage('A'));
+    agent.followup(userTextMessage('B'));
+    await agent.whenIdle();
+    if (!nativeLoop) assert.deepEqual(prompts, ['A', 'A2', 'B']);
+    return agent.session.snapshotEvents().filter(e => ['turn/start', 'step/start', 'step/end', 'turn/end'].includes(e.type))
+      .map(({type, data}) => [type, data.turn, data.step, data.reason?.kind]);
+  }
+  const native = await trace(true);
+  assert.deepEqual(native.filter(e => e[0] === 'step/start').map(e => e.slice(1,3)), [[1,1],[1,2],[2,1]]);
+  assert.deepEqual(await trace(false), native);
+});
+
+test('missing root disables MCP only, including inspection', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'registry-gap-'));
+  const { ctx } = await bootTestHarness(root, join(root, 'sessions'), { withRegistry: false });
+  t.after(async () => { await ctx.fiber.dispose(); rmSync(root, { recursive: true, force: true }); });
+  const servers = [];
+  ctx.externalAgents.registerDriver(createMockDriver({
+    id: 'standalone', providerId: 'standalone', displayName: 'Standalone',
+    onTurn(input) { servers.push(input.mcpServers); return { text: 'ok' }; },
+  }));
+  const { agent } = await ctx.agents.create({
+    sessionId: SessionId('registry-gap'), meta: { cwd: root },
+    agentOptions: { provider: 'standalone', model: 'default' },
+  });
+  agent.followup(userTextMessage('first'));
+  await agent.whenIdle();
+  assert.equal(servers.length, 1);
+  assert.equal(servers[0].dsh_host, undefined);
+  assert.deepEqual((await ctx.externalHostBridge.inspectSessionTools(agent.session.id)).tools, []);
 });

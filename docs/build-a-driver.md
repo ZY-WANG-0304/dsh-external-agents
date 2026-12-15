@@ -127,7 +127,7 @@ Avoid shipping extra npm dependencies by using the helpers already exposed on `c
 
 - `searchPaths(env?)` — returns deduplicated absolute search dirs (`PATH`, `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin`).
 - `findBinaryExecutable(binaryName, explicitPath?, env?)` — resolves an executable file path or returns `undefined`.
-- `spawnJsonLineProcess({ command, args, cwd, env, signal, onMessage, onStderr, onExit })` — spawns a line-delimited JSON / JSON-RPC child process with ordered async message delivery and AbortSignal teardown.
+- `spawnJsonLineProcess({ binary, args, cwd, env, signal, onMessage })` — spawns a line-delimited JSON / JSON-RPC child process with ordered async message delivery and AbortSignal teardown.
 - `stopProcess(child)` — cross-platform process-group termination.
 
 ---
@@ -176,7 +176,7 @@ interface ExternalAgentDriver {
   // Required: execute one turn
   startTurn: (input: TurnInput, sink: TurnSink) => {
     done: Promise<void>;
-    steer?: (text: string, attachments?: Attachment[]) => Promise<void> | void;
+    steer?: (text: string, attachments?: Attachment[]) => Promise<boolean | void> | boolean | void;
     abort?: () => void;
   };
 }
@@ -200,22 +200,38 @@ interface DriverModelEntry {
 
 - `prompt: string` — User prompt (includes incremental handoff context when switching engines mid-session).
 - `cwd: string` — Workspace directory.
-- `model: string` — Selected model ID (`'default'` if using the fallback model).
+- `model?: string` — Selected model ID, or `undefined` for the CLI default.
 - `reasoningEffort?: string` — Selected reasoning effort, if any.
 - `permission: 'readOnly' | 'default' | 'full'` — Effective DSH permission level:
   - `'readOnly'`: read-only sandbox + ask approval before mutations.
   - `'default'`: workspace-write + ask approval outside workspace.
   - `'full'`: full access, no approval prompts.
 - `planMode: boolean` — Orthogonal DSH Plan Mode toggle. When `true`, disallow mutating workspace tools and instruct the CLI to produce a plan only.
-- `resumeSessionId?: string` — Previous CLI thread/session ID emitted via `session_bound`.
+- `externalSessionId?: string` — Previous CLI thread/session ID emitted via `session_bound`.
 - `attachments?: Array<{ path: string; mediaType?: string; name?: string }>` — Attached images/files.
 - `mcpServers?: Record<string, { command: string; args: string[]; env?: Record<string, string> }>` — Ephemeral MCP servers contributed by DSH (including `dsh_host`).
 - `env?: Record<string, string>` — Extra environment variables from TurnContributors.
 - `systemPromptAppend?: string` — Host environment block (e.g. `<dsh-host-environment>`) when `capabilities.systemPromptAppend === true`.
 - `signal: AbortSignal` — Aborted when the user stops the turn or the session disposes.
-- `requestApproval?: (req: { toolName: string; title?: string; description?: string; arguments?: unknown }) => Promise<{ decision: 'allow' | 'deny' }>` — Bridges CLI approval prompts into DSH's native approval card.
+### Input, control and approval
 
-> **Tip (`dsh_host` single approval):** If your CLI asks for approval before calling MCP tools on server `dsh_host` (or tool names prefixed with `mcp__dsh_host__`), auto-allow them at the outer CLI layer so DSH's inner native tool pipeline shows a single approval card instead of prompting twice.
+DSH owns the Inbox and turn boundaries. One `startTurn` call runs a CLI request.
+The same DSH turn can call the driver again for pending next-step input, before
+a separately queued followup. Settle `done` only once output and tool events are
+complete. Reject it on failure. Stop the process on `input.signal` cancellation
+and settle `done` even on cancellation. An optional handle `abort()` must be idempotent.
+
+Declare `capabilities.steer` and return `steer` only for live delivery. A resolved
+`true` or `undefined` acknowledges acceptance. A rejected promise or `false` leaves
+the input in the native Inbox. Only an eligible queue head can be sent, with
+one request in flight. After `done`, DSH sends no more input to that handle,
+waits up to ten seconds for the outstanding acknowledgement and ignores later replies. A lost acknowledgement cannot prove whether a remote CLI
+consumed its input.
+
+Use `await sink.request({ kind: 'approval', toolName, reason, detail, rawInput })`
+and proceed only on `allow === true`. Translate protocol-specific permissions,
+activities, approval responses and cancellation inside the driver. A tool name
+alone does not establish that a call targets the authenticated host bridge.
 
 ### `sink.emit(event)`
 
@@ -225,10 +241,10 @@ Emit structured events as the CLI streams output:
 | --- | --- | --- |
 | `session_bound` | `{ type: 'session_bound', sessionId: string }` | Persist the CLI's native thread ID for subsequent `--resume` turns (`externalSessionId` alias also accepted). |
 | `text_delta` | `{ type: 'text_delta', text: string }` | Stream assistant text. |
-| `thinking_delta` | `{ type: 'thinking_delta', text: string }` | Stream reasoning / thought text. |
-| `activity` | `{ type: 'activity', id: string, kind: 'tool' \| 'command' \| 'file' \| 'search' \| 'mcp' \| 'other', title: string, status: 'running' \| 'completed' \| 'failed', detail?: string, input?: unknown, output?: string }` | Render native DSH tool/activity cards. |
+| `reasoning_delta` | `{ type: 'reasoning_delta', text: string }` | Stream reasoning / thought text. |
+| `activity` | `{ type: 'activity', id: string, kind: 'tool' \| 'command' \| 'file' \| 'search' \| 'mcp' \| 'other', toolName?: string, activityStatus: 'running' \| 'completed' \| 'failed' \| 'declined' \| 'interrupted', detail?: string, arguments?: unknown, isError?: boolean }` | Render native DSH tool/activity cards. |
 | `usage` | `{ type: 'usage', inputTokens?: number, outputTokens?: number, cacheReadTokens?: number, cacheWriteTokens?: number }` | Report token usage for the turn. |
-| `error` | `{ type: 'error', message: string }` | Report a turn error. |
+| `notice` | `{ type: 'notice', text: string }` | Show a progress notice. |
 
 ---
 

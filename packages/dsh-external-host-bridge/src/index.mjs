@@ -155,6 +155,15 @@ function sha256(text) {
 // RC1 exposes only run_code on a PTC root. Its scope-filtered registrations
 // supply schema hints only. The program runtime authorizes and resolves every
 // call against the actual step's SDK. Never expose the program entry over MCP.
+function captureTools(tools, agent, logger) {
+  if (!tools) return;
+  try {
+    return ToolStep.capture(tools, agent);
+  } catch (error) {
+    logger?.warn('Tool registry unavailable. MCP bridge disabled for this turn.', error);
+  }
+}
+
 function bridgeSchemas(tools, step, logger) {
   if (!step) return [];
   const entries = step.declarations;
@@ -372,7 +381,7 @@ export class ExternalHostBridgeService extends Service {
       return { tools: [], presetId, planMode, hostContextSupported, hostContextPreview: '' };
     }
 
-    const toolStep = ToolStep.capture(toolsService, parentAgent);
+    const toolStep = captureTools(toolsService, parentAgent, this.hostCtx.logger);
     const schemas = bridgeSchemas(toolsService, toolStep, this.hostCtx.logger);
     const catalog = buildBridgedToolCatalog(schemas, {
       ...this.config,
@@ -664,7 +673,7 @@ export class ExternalHostBridgeService extends Service {
 
     const toolsService = this.resolveToolsService(parentAgent);
     // Pin the Agent's selected root. Program-only tools are never direct MCP tools.
-    const toolStep = toolsService && ToolStep.capture(toolsService, parentAgent);
+    const toolStep = captureTools(toolsService, parentAgent, this.hostCtx.logger);
     const schemas = bridgeSchemas(toolsService, toolStep, this.hostCtx.logger);
     let bridgeHandle;
     try {

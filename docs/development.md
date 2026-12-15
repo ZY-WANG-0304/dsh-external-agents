@@ -27,6 +27,8 @@ Use Node 24 or later and point `DSH_MODULES_DIR` at an isolated RC1 installation
 ```bash
 npm test
 DSH_HOME=$(mktemp -d) npm run test:dsh
+# Pack all five plugins and boot a temporary profile with the RC1 resolver only
+npm run test:packed
 ```
 
 ### Review an Agent Loop upgrade
@@ -45,8 +47,10 @@ baseline untouched until upgrading. Neither installation nor tests regenerate co
 4. Check turn selection, pre-step rejection, permission failure versus cancellation,
    stream framing, live input, registry startup and factory ownership even if Git
    reports no conflict. Review external-driver.mjs and live-steer.mjs against any
-   changed Agent fields. The CLI owns a whole turn. The native loop still owns
-   turn boundaries, the Inbox and session recovery.
+   changed Agent fields. One CLI call may log several tool steps.
+   The native loop owns turn boundaries, the Inbox and session recovery.
+   Check replay between the live claim splice and its user message. A live
+   claim returns to its next-step position, an ordinary claim to the next-turn head.
 5. Copy the reviewed candidate to `src/loop.mjs` in the hybrid package. Replace
    `upstream/dsh-agent-loop/index.js` with the pristine new `lib/index.js`,
    update the version and hash in its README and refresh `LICENSE.deepseek`.
@@ -82,6 +86,8 @@ ctx.externalAgents.registerSessionImporter({
 ```
 
 Use a stable `sourceId` for each provider installation or account. Project IDs, session IDs, and pagination cursors are opaque strings. Deduplication checks both `id` and `externalSessionId` under the same `providerId`, regardless of `sourceId`. Keep both identifiers unique across all sources for that provider. A collision can make a different session appear already imported.
+
+Import history is staged before Agent setup. Only the final source record commits an import, after preset setup and any required directory authorization. A binding marked `imported` cannot establish completion by itself. Retrying skips incomplete logs, and the import plugin rejects direct activation of those logs.
 
 Use the original absolute working directory for both project `path` and session `cwd`, even when several directories share a destination. If `id` encodes a lookup key, return the native thread ID as `externalSessionId` in both summaries and snapshots for deduplication and resume. It defaults to `id` in the snapshot.
 

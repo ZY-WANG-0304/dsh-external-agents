@@ -19,7 +19,7 @@ import {
   headerEquals,
   pluginRecordOf,
 } from '@deepseek-ai/dsh-session-store';
-import { discardSteers, finishSteers } from './live-steer.mjs';
+import { liveSteering } from './live-steer.mjs';
 import { AssistantStreamAttempt } from './loop.mjs';
 import { normalizeCapabilities } from './registry.mjs';
 
@@ -434,28 +434,17 @@ function logExternalRequestEnvelope(session, selection, requestHeaderLogged, con
   return true;
 }
 
-// Select once at the turn boundary. A CLI owns its entire tool/step loop.
-export function externalSelection(agent) {
-  const selection = agent.model.current();
-  if (!selection) return;
+export function isExternalSelection(agent, selection) {
   const provider = selection.provider;
-  if (agent.loopCtx.get('externalAgents')?.isExternalProvider(provider)) return selection;
+  if (agent.loopCtx.get('externalAgents')?.isExternalProvider(provider)) return true;
   if (!agent.loopCtx.llm.listProviders().some(item => item.id === provider)
       && readCliBinding(agent.session)?.provider === provider) {
     throw new Error(`External coding agent driver for "${provider}" is not installed or enabled. Switch models or re-enable the driver plugin.`);
   }
+  return false;
 }
 
-export async function prepareExternalInput(agent, selection, turn, signal) {
-  const messages = agent.inbox.claim('next-turn', turn);
-  const decision = await agent.dispatch.waterfall('agent/pre-step', {
-    messages, turn, step: 1, signal, modelSelection: selection,
-  }, () => Promise.resolve({ kind: 'enter', messages }));
-  signal.throwIfAborted();
-  return decision;
-}
-
-export async function executeSelectedTurn(agent, selection, turn, signal, claimedMessages) {
+export async function executeSelectedTurn(agent, selection, turn, signal, claimedMessages, step) {
   const result = await executeExternalCliTurn({
     ctx: agent.loopCtx,
     agent,
@@ -464,6 +453,7 @@ export async function executeSelectedTurn(agent, selection, turn, signal, claime
     turn,
     selection,
     claimedMessages,
+    step,
     signal,
     nextAttempt: () => ++agent.assistantAttemptCounter,
     nextRevision: () => ++agent.assistantStreamRevision,
@@ -477,10 +467,6 @@ export async function executeSelectedTurn(agent, selection, turn, signal, claime
   });
   agent.requestHeaderLogged = result.requestHeaderLogged;
   agent.requestSurfaceGeneration = agent.session.surface.contentGeneration;
-  if (result.turnEndReason.kind === 'completed' && agent.inbox.nextStep.length === 0) {
-    await agent.dispatch.serial('agent/turn-stopping', { turn, signal });
-    signal.throwIfAborted();
-  }
   return result.turnEndReason;
 }
 
@@ -592,7 +578,8 @@ export async function executeExternalCliTurn(params) {
       ? `${promptSections.join('\n\n')}\n\nCurrent user request:\n${userPrompt}`
       : userPrompt;
 
-  let stepNumber = 1;
+  let stepNumber = params.step ?? 1;
+  let live;
   let stepOpen = false;
   let turnClosed = false;
   let requestHeaderLogged = params.requestHeaderLogged;
@@ -861,6 +848,7 @@ export async function executeExternalCliTurn(params) {
   };
 
   try {
+    signal.throwIfAborted();
     openStep();
     // Reserve surface head node 0 as a protected `system/message` (empty when external CLI owns
     // the first turn) so later turns switching to a native DSH LLM can safely update system prompt
@@ -878,7 +866,7 @@ export async function executeExternalCliTurn(params) {
 
     const sink = {
       emit(event) {
-        if (turnClosed || !event || typeof event !== 'object') return;
+        if (turnClosed || signal.aborted || !event || typeof event !== 'object') return;
         switch (event.type) {
           case 'session_bound': {
             const externalSessionId =
@@ -967,7 +955,7 @@ export async function executeExternalCliTurn(params) {
         if (!req || typeof req !== 'object' || req.kind !== 'approval') {
           return { supported: false };
         }
-        if (turnClosed) {
+        if (turnClosed || signal.aborted) {
           return { kind: 'approval', allow: false, message: 'Turn is already closed' };
         }
         const approvalService = ctx.get?.('approval');
@@ -980,7 +968,7 @@ export async function executeExternalCliTurn(params) {
           reason: formatApprovalReason(req),
           signal,
         });
-        const allow = outcome === 'allowed-once';
+        const allow = !turnClosed && !signal.aborted && outcome === 'allowed-once';
         return {
           kind: 'approval',
           allow,
@@ -990,6 +978,7 @@ export async function executeExternalCliTurn(params) {
       },
     };
 
+    signal.throwIfAborted();
     const turnHandle = driver.startTurn(
       {
         cwd,
@@ -1010,19 +999,30 @@ export async function executeExternalCliTurn(params) {
       sink,
     );
 
-    if (turnHandle && typeof turnHandle.steer === 'function') {
-      onSteerReady?.(async (steerText, steerImagePaths) => {
-        const accepted = await turnHandle.steer(steerText, steerImagePaths);
-        if (accepted === false) {
-          throw new Error('Driver declined live steer');
-        }
-      });
+    if (capabilities.steer && typeof turnHandle?.steer === 'function') {
+      live = liveSteering(agent, turnHandle, signal, turn, extractPromptPayload);
+      onSteerReady?.(live.offer);
     }
 
-    await (turnHandle?.done ?? turnHandle);
+    // The signal is authoritative. Some v1 handles also expose a stop callback.
+    const abort = () => {
+      try { turnHandle.abort(); } catch (error) { ctx.logger?.warn('Driver abort failed', error); }
+    };
+    const canAbort = typeof turnHandle?.abort === 'function';
+    if (canAbort) {
+      if (signal.aborted) abort();
+      else signal.addEventListener('abort', abort, { once: true });
+    }
+    try {
+      await (turnHandle?.done ?? turnHandle);
+    } finally {
+      if (canAbort) signal.removeEventListener('abort', abort);
+    }
     turnClosed = true;
     onSteerReady?.(null);
-    await finishSteers(signal);
+    signal.throwIfAborted();
+    await live?.finish();
+    signal.throwIfAborted();
 
     for (const [activityId, entry] of activeTools.entries()) {
       if (!entry.completed) {
@@ -1070,7 +1070,7 @@ export async function executeExternalCliTurn(params) {
     throw error;
   } finally {
     turnClosed = true;
-    discardSteers(signal);
+    live?.close();
     onSteerReady?.(null);
     await contributions.cleanup();
   }

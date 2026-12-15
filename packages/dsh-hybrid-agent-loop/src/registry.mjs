@@ -66,7 +66,6 @@ function normalizeProviderOverride(raw) {
   return entry;
 }
 
-const bundledDriverIds = ['codex', 'claude', 'antigravity'];
 const VALID_REPLY_BADGE_PLACEMENTS = new Set(['turn-tail', 'turn-tail-top', 'assistant-actions', 'hidden']);
 export const DEFAULT_DISPLAY_SETTINGS = Object.freeze({
   replyBadgePlacement: 'turn-tail-top',
@@ -85,10 +84,10 @@ function normalizeDisplaySettings(raw) {
   return { replyBadgePlacement, showNativeReplyBadge };
 }
 
-function readPersistedConfig(filePath) {
+function readPersistedConfig(filePath, defaultOrder = []) {
   const defaults = {
     providers: {},
-    driverOrder: bundledDriverIds,
+    driverOrder: defaultOrder,
     display: { ...DEFAULT_DISPLAY_SETTINGS },
   };
   if (!filePath || !existsSync(filePath)) return defaults;
@@ -104,12 +103,12 @@ function readPersistedConfig(filePath) {
         providers[driverId.trim()] = normalized;
       }
     }
-    let driverOrder = bundledDriverIds;
+    let driverOrder = defaultOrder;
     if (Array.isArray(parsed.driverOrder)) {
       driverOrder = parsed.driverOrder.filter(id => typeof id === 'string' && id.trim());
     } else if (Object.values(rawProviders).some(entry => Number.isSafeInteger(entry?.order))) {
       // Preserve preferences from the numeric-order settings format.
-      const oldDefaults = { codex: 10, claude: 20, antigravity: 30, 'yi-agent': 40 };
+      const oldDefaults = Object.fromEntries(defaultOrder.map((id, i) => [id, (i + 1) * 10]));
       const rank = id => Number.isSafeInteger(rawProviders[id]?.order)
         ? rawProviders[id].order : (oldDefaults[id] ?? 100);
       driverOrder = [...new Set([...Object.keys(oldDefaults), ...Object.keys(rawProviders)])]
@@ -551,8 +550,9 @@ export class ExternalAgentsService extends Service {
   static name = 'externalAgents';
   static inject = ['llm'];
 
-  constructor(ctx) {
+  constructor(ctx, configOptions = {}) {
     super(ctx, 'externalAgents');
+    this.defaultOrder = configOptions.driverOrder ?? [];
     this.contractVersion = EXTERNAL_AGENTS_CONTRACT_VERSION;
     this.supportedContractVersions = SUPPORTED_CONTRACT_VERSIONS;
     this.runtimeKit = EXTERNAL_AGENTS_RUNTIME_KIT;
@@ -575,7 +575,7 @@ export class ExternalAgentsService extends Service {
     this.refreshCooldownMs = DEFAULT_REFRESH_COOLDOWN_MS;
     this.configFilePath = this._resolveConfigFilePath(ctx);
     /** @type {Record<string, { enabled?: boolean; binaryPath?: string; exposeUnavailable?: boolean }>} */
-    const config = readPersistedConfig(this.configFilePath);
+    const config = readPersistedConfig(this.configFilePath, this.defaultOrder);
     this.providerOverrides = config.providers;
     this.displaySettings = config.display;
     // Provider settings historically live under DSH home. Keep card moves in
@@ -883,7 +883,7 @@ export class ExternalAgentsService extends Service {
       ...patch,
     });
     const stored = this.configFilePath
-      ? readPersistedConfig(this.configFilePath)
+      ? readPersistedConfig(this.configFilePath, this.defaultOrder)
       : { providers: this.providerOverrides, driverOrder: this.driverOrder, display: this.displaySettings };
     writePersistedConfig(this.configFilePath, { ...stored, display: next });
     this.displaySettings = next;
@@ -907,7 +907,7 @@ export class ExternalAgentsService extends Service {
     }
     const prevBinaryPath = record.configuredBinaryPath();
     const prevEnabled = record.isEnabled();
-    const stored = this.configFilePath ? readPersistedConfig(this.configFilePath)
+    const stored = this.configFilePath ? readPersistedConfig(this.configFilePath, this.defaultOrder)
       : { providers: this.providerOverrides, driverOrder: this.driverOrder };
     const current = patch.reset === true ? {} : { ...stored.providers[driverId] };
 
@@ -1306,6 +1306,7 @@ export class ExternalAgentsService extends Service {
 
     try {
       for (const contributor of [...this.contributors]) {
+        info.signal?.throwIfAborted();
         const cleanup = await contributor.prepare(turnContext);
         if (typeof cleanup === 'function') {
           cleanups.push(cleanup);
@@ -1365,7 +1366,8 @@ export class ExternalAgentsService extends Service {
   /** @param {string | undefined} providerId */
   getDriverByProvider(providerId) {
     if (!providerId) return undefined;
-    return this.driversByProvider.get(providerId)?.driver;
+    const record = this.driversByProvider.get(providerId);
+    return record?.isEnabled() ? record.driver : undefined;
   }
 
   /** @param {string | undefined} providerId */
