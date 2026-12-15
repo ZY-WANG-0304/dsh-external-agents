@@ -1,5 +1,5 @@
 // Adapted from @deepseek-ai/dsh-agent-loop (MIT, see LICENSE.deepseek).
-import { isExternalSelection, executeSelectedTurn } from "./external-driver.mjs";
+import { CliPermissionError, isExternalSelection, executeSelectedTurn } from "./external-driver.mjs";
 import { ExternalAgentsService } from "./registry.mjs";
 export { ReactLoopAgent as HybridLoopAgent, ReactLoopInbox as HybridLoopInbox, inboxProjectionDefinition, AssistantStreamAttempt };
 import { Service } from "@deepseek-ai/cordis";
@@ -834,7 +834,7 @@ var ReactLoopAgent = class {
 			};
 			try {
 				// Do not replay rejected CLI input after a permission change.
-				if (!externalDispatch || signal.aborted) this.inbox.returnClaims();
+				if (!externalDispatch || (signal.aborted && !(error instanceof CliPermissionError))) this.inbox.returnClaims();
 			} catch (returnError) {
 				this.throwError(returnError);
 			}

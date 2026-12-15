@@ -66,6 +66,8 @@ export function readCliBinding(session) {
   return undefined;
 }
 
+export class CliPermissionError extends Error {}
+
 /**
  * Resolve effective CLI permission tier (`readOnly` | `default` | `full`) from
  * DSH's native `ctx.sandboxPolicy` and `ctx.approval` services.
@@ -97,7 +99,7 @@ export function resolveCliExecutionPolicy(ctx, session) {
     currentPreset === 'auto' ||
     (sandboxMode === 'danger-full-access' && effectiveApproval !== 'never')
   ) {
-    throw new Error(
+    throw new CliPermissionError(
       '外部智能体暂不支持「自动审查（auto）」权限模式，请切换到「仅可查看」「工作区内修改」或「完全权限」。（External coding agents do not support the experimental "auto" review permission preset yet.）',
     );
   }
@@ -505,7 +507,7 @@ export async function executeExternalCliTurn(params) {
   const capabilities = normalizeCapabilities(driver.capabilities);
   const supportedPermissions = capabilities.permissions;
   if (!supportedPermissions.includes(permission)) {
-    throw new Error(
+    throw new CliPermissionError(
       `External coding agent "${driver.provider.displayName}" does not support permission mode "${permission}" (supported: ${supportedPermissions.join(', ')}).`,
     );
   }
@@ -1013,15 +1015,16 @@ export async function executeExternalCliTurn(params) {
       if (signal.aborted) abort();
       else signal.addEventListener('abort', abort, { once: true });
     }
+    let completed = false;
     try {
       await (turnHandle?.done ?? turnHandle);
+      completed = true;
     } finally {
+      turnClosed = true;
+      onSteerReady?.(null);
       if (canAbort) signal.removeEventListener('abort', abort);
+      if (live) await live.finish(completed);
     }
-    turnClosed = true;
-    onSteerReady?.(null);
-    signal.throwIfAborted();
-    await live?.finish();
     signal.throwIfAborted();
 
     for (const [activityId, entry] of activeTools.entries()) {

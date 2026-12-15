@@ -34,7 +34,9 @@ export function liveSteering(agent, handle, signal, turn, extract) {
       if (await handle.steer(text, imageAttachments) === false) return;
     } catch { return; }
 
-    if (active()) agent.inbox.acknowledgeLive(message, turn);
+    // Cancellation stops new offers. The Inbox still owns the exact occurrence
+    // and ignores ACKs for cleared, removed or edited messages.
+    if (!closed && !agent.lifetimeSignal.aborted) agent.inbox.acknowledgeLive(message, turn);
   }
 
   function pump() {
@@ -58,9 +60,16 @@ export function liveSteering(agent, handle, signal, turn, extract) {
       schedule();
     },
     close() { stopOffering(); closed = true; },
-    async finish() {
+    async finish(completed) {
       stopOffering();
       if (!flight) return;
+      if (!completed || signal.aborted) {
+        // Drain ACK reactions already queued by the driver without waiting
+        // for an outstanding RPC on a failed or cancelled handle.
+        await new Promise(resolve => setImmediate(resolve));
+        closed = true;
+        return;
+      }
       const stop = Promise.withResolvers();
       const timer = setTimeout(stop.resolve, 10_000);
       signal.addEventListener('abort', stop.resolve, { once: true });

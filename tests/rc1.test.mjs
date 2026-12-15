@@ -461,3 +461,39 @@ for (const timing of ['same stack', 'ACK microtask']) {
       .map(e => e.data.content[0].text), timing === 'same stack' ? ['A','X'] : ['A','X','Y']);
   });
 }
+
+for (const mode of ['failure', 'keep', 'clear', 'edited']) {
+  test('same-stack successful steer ACK on ' + mode, async t => {
+    const done = Promise.withResolvers(), ack = Promise.withResolvers();
+    const ready = Promise.withResolvers(), offered = Promise.withResolvers();
+    const calls = [];
+    const { agent } = await harness(t, (input, sink) => {
+      calls.push(input.prompt.split('Current user request:\n').at(-1));
+      sink.emit({ type: 'session_bound', sessionId: 'thread' });
+      sink.emit({ type: 'text_delta', text: 'answer' });
+      ready.resolve();
+      if (calls.length > 1) return { done: Promise.resolve() };
+      return { done: done.promise, steer() { offered.resolve(); return ack.promise; } };
+    });
+    agent.followup(user('A'));
+    await ready.promise;
+    const pending = user('X');
+    agent.steer(pending);
+    await offered.promise;
+    if (mode === 'edited') agent.inbox.replace(pending.id, { ...user('E'), id: pending.id });
+    if (mode === 'failure') done.reject(new Error('driver failed'));
+    else {
+      agent.cancel({ kind: 'user' }, { keepInbox: mode !== 'clear' });
+      done.resolve();
+    }
+    ack.resolve(true);
+    await agent.whenIdle();
+    assert.equal(agent.session.snapshotEvents().at(-1).data.reason.kind, mode === 'failure' ? 'error' : 'aborted');
+    agent.followup(user('B'));
+    await agent.whenIdle();
+    assert.deepEqual(calls, ['A', mode === 'edited' ? 'E\n\nB' : 'B']);
+    const history = agent.session.snapshotEvents().filter(e => e.type === 'user/message')
+      .map(e => e.data.content[0].text);
+    assert.deepEqual(history, mode === 'clear' ? ['A', 'B'] : ['A', mode === 'edited' ? 'E' : 'X', 'B']);
+  });
+}

@@ -1495,8 +1495,12 @@ test('External CLI rejects experimental auto permission preset and strictly gate
     const { ctx } = await bootTestHarness(workspaceDir, sessionsDir);
     try {
       let fakePreset = 'workspace-write';
+      let cancelOnCheck = false;
       ctx.provide('permissionPresets', {
-        current: () => fakePreset,
+        current: () => {
+          if (cancelOnCheck) queueMicrotask(() => handle.agent.cancel({ kind: 'user' }, { keepInbox: true }));
+          return fakePreset;
+        },
       });
 
       const seenCalls = [];
@@ -1546,6 +1550,14 @@ test('External CLI rejects experimental auto permission preset and strictly gate
       await handle.agent.whenIdle();
       assert.equal(seenCalls.length, 0, 'CLI must NOT run when permissionPresets reports auto');
       assert.equal(errors.length, 3);
+
+      // Cancel after the policy refusal but before the turn catches it.
+      cancelOnCheck = true;
+      handle.agent.followup(userTextMessage('Attempt under auto during cancellation'));
+      await handle.agent.whenIdle();
+      cancelOnCheck = false;
+      assert.equal(handle.agent.session.snapshotEvents().at(-1).data.reason.kind, 'aborted');
+      assert.equal(handle.agent.inbox.hasPending, false);
 
       // 4. danger-full-access + never (non-auto): maps cleanly to `full`
       fakePreset = 'full-access';
