@@ -224,9 +224,20 @@ and settle `done` even on cancellation. An optional handle `abort()` must be ide
 Declare `capabilities.steer` and return `steer` only for live delivery. A resolved
 `true` or `undefined` acknowledges acceptance. A rejected promise or `false` leaves
 the input in the native Inbox. Only an eligible queue head can be sent, with
-one request in flight. After `done`, DSH sends no more input to that handle,
-waits up to ten seconds for the outstanding acknowledgement and ignores later replies. A lost acknowledgement cannot prove whether a remote CLI
-consumed its input.
+one request in flight. `done` ends the driver turn and stops new offers. Only
+the result returned by `steer()` determines acceptance.
+
+On normal completion DSH waits up to ten seconds for an in-flight ACK.
+On failure or cancellation DSH cuts off the ACK when it observes the turn
+ending. Cancellation also ends a normal completion wait immediately.
+Settle the returned promise for accepted input before reporting failure.
+An async wrapper can delay settlement past the cutoff even if the underlying
+RPC succeeded. DSH ignores late replies and keeps unconfirmed input in the
+Inbox, respecting edits, removals and clears. A lost ACK can cause a remote
+CLI to receive the input twice.
+
+A new wake request during failure cleanup starts another run. Pending input
+alone does not trigger an automatic retry after failure.
 
 Use `await sink.request({ kind: 'approval', toolName, reason, detail, rawInput })`
 and proceed only on `allow === true`. Translate protocol-specific permissions,

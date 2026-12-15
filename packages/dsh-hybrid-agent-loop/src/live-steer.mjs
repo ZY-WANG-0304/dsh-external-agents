@@ -27,11 +27,14 @@ export function liveSteering(agent, handle, signal, turn, extract) {
     scheduled = undefined;
   }
 
-  async function deliver(message) {
+  async function deliver(message, cutoff) {
     const { text, imageAttachments } = extract([message], agent.loopCtx);
     if (!text && !imageAttachments.length) return;
     try {
-      if (await handle.steer(text, imageAttachments) === false) return;
+      // Race the actual driver result, without an async wrapper that could
+      // move an already settled ACK past the end of the turn.
+      const ack = handle.steer(text, imageAttachments);
+      if (await Promise.race([ack, cutoff]) === false) return;
     } catch { return; }
 
     // Cancellation stops new offers. The Inbox still owns the exact occurrence
@@ -45,13 +48,15 @@ export function liveSteering(agent, handle, signal, turn, extract) {
     const head = agent.inbox.nextStep[0];
     if (!eligible.delete(head)) return;
     // A refused head remains in place, blocking all later live delivery.
-    flight = deliver(head).catch(error => {
+    const cutoff = Promise.withResolvers();
+    const settled = deliver(head, cutoff.promise).catch(error => {
       closed = true;
       agent.dispatch.emit('agent/error', { turn, step: agent.phase.step, error });
     }).finally(() => {
       flight = undefined;
       schedule();
     });
+    flight = { settled, stop: () => cutoff.resolve(false) };
   }
 
   return {
@@ -63,22 +68,20 @@ export function liveSteering(agent, handle, signal, turn, extract) {
     async finish(completed) {
       stopOffering();
       if (!flight) return;
+      // Resolve the cutoff immediately. Await only the winner's Inbox commit,
+      // never a pending driver RPC after failure or cancellation.
+      const { settled, stop } = flight;
       if (!completed || signal.aborted) {
-        // Drain ACK reactions already queued by the driver without waiting
-        // for an outstanding RPC on a failed or cancelled handle.
-        await new Promise(resolve => setImmediate(resolve));
-        closed = true;
-        return;
+        stop();
+        return settled;
       }
-      const stop = Promise.withResolvers();
-      const timer = setTimeout(stop.resolve, 10_000);
-      signal.addEventListener('abort', stop.resolve, { once: true });
+      const timer = setTimeout(stop, 10_000);
+      signal.addEventListener('abort', stop, { once: true });
       try {
-        await Promise.race([flight, stop.promise]);
+        await settled;
       } finally {
-        closed = true;
         clearTimeout(timer);
-        signal.removeEventListener('abort', stop.resolve);
+        signal.removeEventListener('abort', stop);
       }
     },
   };

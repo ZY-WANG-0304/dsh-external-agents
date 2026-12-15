@@ -497,3 +497,54 @@ for (const mode of ['failure', 'keep', 'clear', 'edited']) {
     assert.deepEqual(history, mode === 'clear' ? ['A', 'B'] : ['A', mode === 'edited' ? 'E' : 'X', 'B']);
   });
 }
+
+for (const timing of ['direct', 'wrapped', 'late', 'pending', 'next tick', 'no wake', 'cancel late', 'cancel waiting']) {
+  test('steer cutoff and independent wake: ' + timing, async t => {
+    const done = Promise.withResolvers(), ack = Promise.withResolvers();
+    const ready = Promise.withResolvers(), offered = Promise.withResolvers();
+    const calls = [];
+    const { agent } = await harness(t, (input, sink) => {
+      calls.push(input.prompt.split('Current user request:\n').at(-1));
+      sink.emit({ type: 'session_bound', sessionId: 'thread' });
+      sink.emit({ type: 'text_delta', text: 'answer' });
+      ready.resolve();
+      if (calls.length > 1) return { done: Promise.resolve() };
+      return { done: done.promise, steer() {
+        offered.resolve();
+        return timing === 'wrapped' ? ack.promise.then(value => value) : ack.promise;
+      } };
+    });
+    agent.followup(user('A'));
+    await ready.promise;
+    agent.steer(user('X'));
+    await offered.promise;
+    const cancel = () => agent.cancel({ kind: 'user' }, { keepInbox: true });
+    if (timing === 'cancel waiting') {
+      done.resolve();
+      await tick();
+      cancel();
+    } else if (timing === 'cancel late') {
+      cancel();
+      done.resolve();
+    } else {
+      done.reject(new Error('driver failed'));
+    }
+    const accepted = timing === 'direct' || timing === 'next tick';
+    if (accepted || timing === 'wrapped') ack.resolve(true);
+    // Enqueue after the host observes done, before asynchronous cleanup finishes.
+    if (timing === 'next tick') await tick();
+    else await Promise.resolve();
+    if (timing === 'late' || timing.startsWith('cancel')) ack.resolve(true);
+    if (timing === 'no wake' || timing.startsWith('cancel')) {
+      await agent.whenIdle();
+      assert.deepEqual(calls, ['A']);
+      assert.deepEqual(agent.inbox.nextStep.map(m => m.content[0].text), ['X']);
+    }
+    agent.followup(user('B'));
+    await agent.whenIdle();
+    assert.deepEqual(calls, ['A', accepted ? 'B' : 'X\n\nB']);
+    assert.equal(agent.inbox.hasPending, false);
+    assert.deepEqual(agent.session.snapshotEvents().filter(e => e.type === 'user/message')
+      .map(e => e.data.content[0].text), ['A', 'X', 'B']);
+  });
+}

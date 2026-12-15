@@ -674,8 +674,8 @@ var ReactLoopAgent = class {
 		})();
 	}
 	/**
-	* Start one driver, or latch its wake behind maintenance or an aborted
-	* activity. A wake sent while idle always opens its turn boundary, even
+	* Start one driver, or latch its wake behind maintenance, cancellation
+	* or external failure cleanup. A wake sent while idle always opens its turn boundary, even
 	* when its message was cleared; only a latched replay is suppressed when
 	* the queue no longer holds the wake.
 	* @param wakeAfterAbort - the {@link send} classification, captured before
@@ -684,7 +684,7 @@ var ReactLoopAgent = class {
 	wakeDriver(wakeAfterAbort = false) {
 		if (this.lifetimeSignal.aborted) return;
 		if (this.phase.kind !== "idle") {
-			if (abortedCancelCause(this.phase.abort.signal)?.kind !== "disposed" && (this.phase.kind === "maintenance" || wakeAfterAbort)) this.phase.wakeRequested = true;
+			if (abortedCancelCause(this.phase.abort.signal)?.kind !== "disposed" && (this.phase.kind === "maintenance" || wakeAfterAbort || this.phase.externalFailed)) this.phase.wakeRequested = true;
 			return;
 		}
 		const driver = Promise.withResolvers();

@@ -1020,6 +1020,9 @@ export async function executeExternalCliTurn(params) {
       await (turnHandle?.done ?? turnHandle);
       completed = true;
     } finally {
+      // Failed turns skip the normal pending-input check. Only a new send
+      // during teardown may request another run.
+      if (!completed) agent.phase.externalFailed = true;
       turnClosed = true;
       onSteerReady?.(null);
       if (canAbort) signal.removeEventListener('abort', abort);
