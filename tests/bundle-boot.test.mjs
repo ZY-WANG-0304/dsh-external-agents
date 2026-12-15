@@ -22,6 +22,8 @@ import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { pathToFileURL } from 'node:url';
 import test from 'node:test';
+import { createRequire, registerHooks } from 'node:module';
+
 import {
   boot,
   createRuntimeResolution,
@@ -34,6 +36,20 @@ import {
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import { SessionId } from '@deepseek-ai/dsh-session';
 import { linkSuiteIntoProfile } from '../scripts/link-profile.mjs';
+
+// Node's standalone loader resolves bare entry names from its install directory.
+// Restrict the test hook to this suite and resolve through the temporary profile links.
+function resolveLinkedSuite(profileDir) {
+  const profileRequire = createRequire(join(profileDir, 'package.json'));
+  return registerHooks({
+    resolve(name, context, next) {
+      if (!Array.from(context.conditions).includes('require') && /^dsh-(external-|hybrid-agent-loop)/.test(name)) {
+        return { shortCircuit: true, url: pathToFileURL(profileRequire.resolve(name)).href };
+      }
+      return next(name, context);
+    },
+  });
+}
 
 async function queryMcpHost(hostMcp, call = null) {
   const child = spawn(hostMcp.command, hostMcp.args, {
@@ -93,10 +109,19 @@ test('DSH app-boot loads dsh-external-agents over @deepseek-ai/dsh-base without 
   mkdirSync(workspaceDir, { recursive: true });
   mkdirSync(profileDir, { recursive: true });
   process.env.DSH_HOME = home;
+  const packed = process.env.DSH_PACKED_SUITE;
+  const linked = packed ? null : resolveLinkedSuite(profileDir);
 
   try {
-    initProfile(profileDir, ['@deepseek-ai/dsh-base']);
-    linkSuiteIntoProfile(profileDir, { enableBundle: true });
+    initProfile(profileDir, packed ? ['@deepseek-ai/dsh-base', 'dsh-external-agents'] : ['@deepseek-ai/dsh-base']);
+    if (packed) {
+      const archives = readdirSync(packed).filter(name => name.endsWith('.tgz'));
+      assert.equal(archives.length, 5);
+      execFileSync('npm', ['install', '--offline', '--ignore-scripts', '--legacy-peer-deps',
+        '--no-audit', '--no-fund', ...archives.map(name => join(packed, name))], { cwd: profileDir });
+    } else {
+      linkSuiteIntoProfile(profileDir, { enableBundle: true });
+    }
 
     const baseYml = join(profileDir, 'cordis.yml');
     writeFileSync(baseYml, '[]\n');
@@ -110,6 +135,7 @@ test('DSH app-boot loads dsh-external-agents over @deepseek-ai/dsh-base without 
       startedBundles: ['@deepseek-ai/dsh-base', 'dsh-external-agents'],
       managedBundles: [],
       telemetryDisabledEnv: '1',
+      overlayPaths: [join(profileDir, 'test-overlays.json')],
       overlays: [
         { id: 'session-telemetry-otel', disabled: true },
         { id: 'hmr', disabled: true },
@@ -120,6 +146,7 @@ test('DSH app-boot loads dsh-external-agents over @deepseek-ai/dsh-base without 
       ],
     };
 
+    writeFileSync(profile.overlayPaths[0], JSON.stringify(profile.overlays));
     const loaded = loadProfileDirectory('external-agents-bundle-test', profileDir, DSH_INSTALL_ANCHOR);
     const resolution = await createRuntimeResolution({
       installAnchor: DSH_INSTALL_ANCHOR,
@@ -261,7 +288,7 @@ test('DSH app-boot loads dsh-external-agents over @deepseek-ai/dsh-base without 
       );
       await parentHandle.dispose();
 
-      // 2. Real `ptc` preset session: direct `dsh_host` tool call must succeed despite PtcExecutor,
+      // 2. Real `ptc` preset session: verify the preset metadata and MCP ping here,
       // and PTC-only prompt sections (`tools:ptc-only` / `tools:sdk`) must not leak into `<dsh-host-environment>`.
       const ptcHandle = await ctx.agents.create({
         sessionId: SessionId('bundle-ptc-1'),
@@ -299,10 +326,12 @@ test('DSH app-boot loads dsh-external-agents over @deepseek-ai/dsh-base without 
 
       disposePingTool();
       disposeMockParent();
+      if (packed) writeFileSync(join(packed, 'boot-ok'), 'ok');
     } finally {
       await ctx.fiber.dispose();
     }
   } finally {
+    linked?.deregister();
     if (prevHome === undefined) delete process.env.DSH_HOME;
     else process.env.DSH_HOME = prevHome;
     rmSync(tempRoot, { recursive: true, force: true });
@@ -365,6 +394,7 @@ test('ExternalAgentsService persists provider config overrides and hot-toggles L
     // Disable provider -> route removed immediately and persisted to disk
     const disabled = ext1.updateDriverConfig('mock-cli', { enabled: false });
     assert.equal(disabled.enabled, false);
+    assert.equal(ext1.getDriverByProvider('local-mock-cli'), undefined);
     assert.equal(llm1.listProviders().some((p) => p.id === 'local-mock-cli'), false);
     assert.equal(existsSync(configPath), true);
 
@@ -375,6 +405,7 @@ test('ExternalAgentsService persists provider config overrides and hot-toggles L
       exposeUnavailable: true,
     });
     assert.equal(updated.enabled, true);
+    assert.equal(ext1.getDriverByProvider('local-mock-cli').id, 'mock-cli');
     assert.equal(updated.configuredBinaryPath, '/opt/custom/mock-cli');
     assert.equal(updated.binaryPath, '/opt/custom/mock-cli');
     assert.equal(updated.exposeUnavailable, true);
@@ -495,6 +526,7 @@ test('DSH web-app bridges PTC tools and imports provider history through the bun
   mkdirSync(workspaceDir, { recursive: true });
   mkdirSync(profileDir, { recursive: true });
   process.env.DSH_HOME = home;
+  const linked = resolveLinkedSuite(profileDir);
 
   try {
     initProfile(profileDir, ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app', '@deepseek-ai/dsh-experimental-forge-bundle']);
@@ -512,6 +544,7 @@ test('DSH web-app bridges PTC tools and imports provider history through the bun
       startedBundles: ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app', '@deepseek-ai/dsh-experimental-forge-bundle', 'dsh-external-agents'],
       managedBundles: [],
       telemetryDisabledEnv: '1',
+      overlayPaths: [join(profileDir, 'test-overlays.json')],
       overlays: [
         { id: 'session-telemetry-otel', disabled: true },
         { id: 'hmr', disabled: true },
@@ -525,6 +558,7 @@ test('DSH web-app bridges PTC tools and imports provider history through the bun
       ],
     };
 
+    writeFileSync(profile.overlayPaths[0], JSON.stringify(profile.overlays));
     const loaded = loadProfileDirectory('web-ptc-test', profileDir, DSH_INSTALL_ANCHOR);
     const resolution = await createRuntimeResolution({
       installAnchor: DSH_INSTALL_ANCHOR,
@@ -574,12 +608,16 @@ test('DSH web-app bridges PTC tools and imports provider history through the bun
               const hostMcp = input.mcpServers?.dsh_host;
               assert.ok(hostMcp, 'dsh_host MCP server should be attached in real ptc preset');
               const sched = await queryMcpHost(hostMcp, { name: 'schedule_list', args: {} });
+              const ping = emittedTurn === 1
+                ? await queryMcpHost(hostMcp, { name: 'boot_host_ping', args: { msg: 'ptc-ok' } })
+                : undefined;
               const goal = await queryMcpHost(hostMcp, { name: 'get_goal', args: {} });
               captured = {
                 cwd: input.cwd,
                 prompt: input.prompt,
                 externalSessionId: input.externalSessionId,
                 tools: sched.tools,
+                pingResult: ping?.callResult,
                 scheduleResult: sched.callResult,
                 goalResult: goal.callResult,
               };
@@ -603,7 +641,15 @@ test('DSH web-app bridges PTC tools and imports provider history through the bun
       const agent = ctx.agents.get(created.sessionId);
       assert.equal(ctx.get('agentPresets')?.composedPreset(agent.ctx), 'ptc');
 
-      // Confirm the real PtcExecutor is active on this preset and rejects direct schedule_list calls
+      agent.ctx.tools.register({
+        name: 'boot_host_ping',
+        description: 'Exercise a scoped program binding',
+        parameters: { type: 'object', properties: { msg: { type: 'string' } }, required: ['msg'] },
+        output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
+        execute: async ({ msg }) => 'pong:' + msg,
+      });
+
+      // Confirm the real PTC registry is active on this preset and rejects direct schedule_list calls
       const bridge = ctx.get('externalHostBridge');
       const toolsService = bridge.resolveToolsService(agent);
       const ptcDirectCheck = await toolsService.execute({
@@ -614,22 +660,20 @@ test('DSH web-app bridges PTC tools and imports provider history through the bun
       assert.equal(ptcDirectCheck.results?.[0]?.result?.isError, true);
       assert.match(
         ptcDirectCheck.results?.[0]?.result?.error?.message || '',
-        /only `run_code` is callable directly/,
+        /tools you can call directly: run_code/,
       );
-      assert.ok(
-        bridge.getDirectPipeline(agent, toolsService),
-        'getDirectPipeline must unwrap Cordis service proxies and return a direct pipeline',
-      );
+      assert.equal(bridge.getDirectPipeline, undefined);
 
       agent.followup(
         createUserMessage({
-          content: [{ type: 'text', text: 'Verify direct dsh_host call in real ptc preset' }],
+          content: [{ type: 'text', text: 'Verify program-mediated dsh_host call in real ptc preset' }],
           source: { kind: 'user' },
         }),
       );
       await agent.whenIdle();
 
       assert.ok(captured, 'mock driver should have queried dsh_host');
+      assert.match(captured.pingResult?.content?.[0]?.text ?? '', /pong:ptc-ok/);
       assert.equal(captured.tools.includes('schedule_list'), true);
       assert.equal(captured.tools.includes('skill'), true);
       assert.equal(captured.tools.includes('run_code'), false);
@@ -639,7 +683,9 @@ test('DSH web-app bridges PTC tools and imports provider history through the bun
       assert.match(captured.goalResult?.content?.[0]?.text || '', /"goal":null/);
 
       const localUrl = `http://127.0.0.1:${ctx.webServer.port}/`;
-      const authorized = await fetch(ctx.connection.authenticatedUrl(localUrl), { redirect: 'manual' });
+      const entries = [];
+      ctx.emit('webserver/entry-url', localUrl, entries);
+      const authorized = await fetch(entries.find(entry => entry.open).url, { redirect: 'manual' });
       const cookie = authorized.headers.getSetCookie().map((line) => line.split(';', 1)[0]).join('; ');
       async function importApi(path, query, body) {
         const url = new URL(`/api/dsh-external-agents/session-import/${path}`, localUrl);
@@ -1023,7 +1069,84 @@ test('DSH web-app bridges PTC tools and imports provider history through the bun
       assert.equal(view.data.chosen, 1);
       assert.equal(view.data.destinations, 1);
       const treeBody = { source:treeSource, key, sessionId:tree, projectId:tree, target:main };
+      // Same-root imports must pass setup too, even without a directory change.
+      const sameRoot = { source: treeSource, sessionId: main, workspaceId: atlas.id };
+      for (const [service, method] of [[ctx.sessionData, 'open'], [ctx.agentPresets, 'mount']]) {
+        const original = service[method];
+        let attempts = 0;
+        try {
+          service[method] = function (...args) {
+            if (method === 'open' && args[1]?.mode !== 'write') return original.apply(this, args);
+            attempts++;
+            throw new Error('same-root failure: ' + method);
+          };
+          for (let i = 0; i < 2; i++) {
+            const failed = await importApi('import', null, sameRoot);
+            assert.equal(failed.status, 502, method + ' must be retried');
+          }
+          assert.equal(attempts, 2);
+        } finally { service[method] = original; }
+      }
+      const beforeDenial = new Set(await importIds());
+      const originalOpen = ctx.sessionData.open;
+      let faults = 0;
+      try {
+        ctx.sessionData.open = async function (id, options) {
+          const data = await originalOpen.call(this, id, options);
+          if (options?.mode === 'write' && id.startsWith('session-import-')) {
+            const append = data.append;
+            data.append = function (events, ...args) {
+              if (events.some(e => e.type === 'plugin:dsh-external-agents/session-import')) {
+                faults++;
+                throw new Error('source record failed');
+              }
+              return append.call(this, events, ...args);
+            };
+          }
+          return data;
+        };
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const failed = await importApi('import', null, treeBody);
+          assert.equal(failed.status, 502, 'a binding alone cannot complete the import');
+        }
+        assert.equal(faults, 2);
+      } finally { ctx.sessionData.open = originalOpen; }
+      const incomplete = (await importIds()).filter(id => !beforeDenial.has(id));
+      assert.equal(incomplete.length, 2);
+      let denials = 0;
+      const denyTree = ctx.on('working-directory/access', async ({ path }, next) => {
+        if (path !== tree) return next();
+        denials++;
+        throw new Error('denied checkout');
+      });
+      try {
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const denied = await importApi('import', null, treeBody);
+          assert.equal(denied.status, 502, 'retry must not bypass directory authorization');
+        }
+        assert.equal(denials, 2);
+        const failedIds = (await importIds()).filter(id => !beforeDenial.has(id));
+        for (const id of failedIds) {
+          assert.ok(!atlas.sessionIds.includes(id));
+          await assert.rejects(ctx.agents.resume({ resumeSessionId: id }), /incomplete import/i);
+          assert.equal(ctx.agents.get(id), undefined);
+        }
+      } finally { denyTree(); }
+      try {
+        ctx.sessionData.open = function (id, options) {
+          if (options?.mode === 'write' && id.startsWith('session-import-')) throw new Error('probe reopen failure');
+          return originalOpen.call(this, id, options);
+        };
+        const failed = await importApi('import', null, treeBody);
+        assert.equal(failed.status, 502);
+      } finally {
+        ctx.sessionData.open = originalOpen;
+      }
+      const driverId = 'mock-web-ptc-claude';
+      ctx.externalAgents.updateDriverConfig(driverId, { enabled: false });
       const merged = await importApi('import', null, treeBody);
+      ctx.externalAgents.updateDriverConfig(driverId, { enabled: true });
+      assert.equal(merged.data.existing, false);
       assert.equal(merged.status, 200, JSON.stringify(merged.data));
       const rescan = { ...params, key:crypto.randomUUID() };
       for (let i = 0; i < 100; i++) {
@@ -1043,11 +1166,12 @@ test('DSH web-app bridges PTC tools and imports provider history through the bun
       assert.equal(pending[1].path, main);
       assert.equal(pending[1].pick, 1);
       assert.deepEqual(await afterImport(false), all);
-      const treeAgent = ctx.agents.get(merged.data.sessionId);
+      const treeAgent = ctx.agents.get(merged.data.sessionId) ?? (await ctx.agents.resume({ resumeSessionId: merged.data.sessionId })).agent;
       assert.equal(treeAgent.session.header.cwd, main);
       assert.equal(ctx.workingDirectory.get(treeAgent.session), tree);
       assert.ok(atlas.sessionIds.includes(merged.data.sessionId));
       assert.equal((await importApi('import', null, treeBody)).data.sessionId, merged.data.sessionId);
+      await sessionController.selectModel({ sessionId: merged.data.sessionId, provider: 'local-mock-web-ptc-claude', model: 'default' });
       treeAgent.followup(createUserMessage({ content:[{ type:'text', text:'Continue.' }], source:{ kind:'user' } }));
       await treeAgent.whenIdle();
       assert.equal(captured.externalSessionId, 'native-' + tree);
@@ -1066,6 +1190,11 @@ test('DSH web-app bridges PTC tools and imports provider history through the bun
       assert.ok(existsSync(tree));
       await repository.unarchiveSession(merged.data.sessionId);
       git('-C', main, 'worktree', 'remove', tree);
+      const beforeResume = emittedTurn;
+      for (const id of incomplete) {
+        await assert.rejects(ctx.agents.resume({ resumeSessionId: id }), /incomplete import/i);
+      }
+      assert.equal(emittedTurn, beforeResume);
       await assert.rejects(ctx.workingDirectory.ensure(treeAgent), /Imported working directory unavailable/);
       assert.equal(ctx.workingDirectory.get(treeAgent.session), tree);
       const missing = join(main, 'deleted-checkout');
@@ -1162,6 +1291,7 @@ test('DSH web-app bridges PTC tools and imports provider history through the bun
       await ctx.fiber.dispose();
     }
   } finally {
+    linked.deregister();
     if (prevHome === undefined) delete process.env.DSH_HOME;
     else process.env.DSH_HOME = prevHome;
     rmSync(tempRoot, { recursive: true, force: true });
@@ -1170,9 +1300,11 @@ test('DSH web-app bridges PTC tools and imports provider history through the bun
 
 test('two JSONL stores importing one session into different workspaces publish only one global ID even if staging cleanup fails', async (t) => {
   const { Context } = await import('@deepseek-ai/cordis');
-  const { Session } = await import('@deepseek-ai/dsh-session');
+  const { Session } = await import("@deepseek-ai/dsh-session-store");
+  const { ArraySessionData } = await import("@deepseek-ai/dsh-session-data");
+  const { checkSessionLog } = await import("@deepseek-ai/dsh-session");
   const jsonl = await import('@deepseek-ai/dsh-session-persistence-jsonl');
-  const { stageImportHistory } = await import('../packages/dsh-hybrid-agent-loop/src/import-history.mjs');
+  const { stageImportHistory } = await import('../packages/dsh-external-session-import/import-history.mjs');
   const root = mkdtempSync(join(tmpdir(), 'dsh-import-race-'));
   const stores = [new Context(), new Context()];
   const id = SessionId('session-import-race');
@@ -1189,7 +1321,7 @@ test('two JSONL stores importing one session into different workspaces publish o
   try {
     for (const ctx of stores) await ctx.plugin(jsonl, { root }).await();
     const results = await Promise.allSettled(stores.map((ctx, i) => {
-      const session = Session.create(id);
+      const session = Session.fromData(new ArraySessionData(checkSessionLog(id, undefined, undefined, undefined, "snapshot"), ctx.sessionData), { mode: "create" });
       for (let n = 0; n < 260; n++) session.append('session/title', {
         title: String(n), source: { kind:'user' }, messageSeqs: [],
       });
@@ -1211,3 +1343,86 @@ test('two JSONL stores importing one session into different workspaces publish o
     rmSync(root, { recursive:true, force:true });
   }
 });
+
+for (const scenario of ['cold restart', 'writer failure', 'overlap', 'two processes', 'native alias', 'eio']) {
+  test('import durability: ' + scenario, { timeout: 25000 }, async t => {
+    const { fork } = await import('node:child_process');
+    const { once } = await import('node:events');
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'import-durability-')));
+    const children = [];
+    t.after(async () => {
+      for (const child of children) {
+        if (child.exitCode !== null || child.signalCode) continue;
+        child.kill('SIGKILL');
+        await once(child, 'exit');
+      }
+      rmSync(root, { recursive: true, force: true });
+    });
+    async function launch(mode, id = '') {
+      const child = fork(new URL('./import-worker.mjs', import.meta.url), [root, mode, id], {
+        env: { ...process.env, DSH_HOME: join(root, mode) },
+        execArgv: ['--import', './tests/register-dsh-loader.mjs'],
+      });
+      children.push(child);
+      const [{ port, thread, cwd }] = await Promise.race([
+        once(child, 'message'),
+        once(child, 'exit').then(([code]) => { throw new Error('worker exited ' + code); }),
+      ]);
+      return { child, thread, cwd, async send(sessionId = 'source') {
+        const res = await fetch('http://127.0.0.1:' + port, { method: 'POST',
+          body: JSON.stringify({ source: JSON.stringify(['probe', 'fixture']), sessionId }) });
+        return { status: res.status, active: res.headers.get('active-agents'),
+          scan: res.headers.get('scan-status'), visible: res.headers.get('visible'), failedId: res.headers.get('failed-id'), ...await res.json() };
+      } };
+    }
+    const concurrent = ['two processes', 'native alias', 'eio'].includes(scenario);
+    const first = await launch(concurrent ? 'pause' : scenario === 'writer failure' ? 'failure' : scenario);
+    if (concurrent) {
+      const second = await launch(scenario === 'eio' ? 'eio' : 'contender');
+      const paused = once(first.child, 'message');
+      const a = first.send();
+      await paused;
+      const reading = once(second.child, 'message');
+      const lookup = scenario === 'two processes' ? 'source' : 'alias';
+      const b = second.send(lookup);
+      assert.equal((await reading)[0].reading, lookup);
+      await Promise.race([b, new Promise(resolve => setTimeout(resolve, 400))]);
+      first.child.send('resume');
+      const [created, result] = await Promise.all([a, b]);
+      if (scenario === 'eio') {
+        assert.equal(result.status, 502);
+        assert.match(result.error, /index read failure/);
+        assert.equal(result.scan, '200');
+        assert.equal(result.visible, 'other');
+      }
+      const reused = scenario === 'eio' ? await second.send(lookup) : result;
+      assert.equal(created.status, 200);
+      assert.equal(reused.status, 200);
+      assert.equal(reused.sessionId, created.sessionId);
+      assert.equal(reused.existing, true);
+      return;
+    }
+    let failedId;
+    if (scenario === 'writer failure' || scenario === 'overlap') {
+      const failed = await first.send();
+      assert.equal(failed.status, 502);
+      assert.match(failed.error, /source disk failure/);
+      assert.equal(failed.active, '0');
+      if (scenario === 'overlap') {
+        assert.equal(failed.scan, '200');
+        assert.equal(failed.visible, 'source,native,other');
+        failedId = failed.failedId;
+        assert.ok(failedId);
+      }
+    }
+    const created = await first.send();
+    assert.equal(created.status, 200);
+    assert.equal(created.existing, false);
+    assert.notEqual(created.sessionId, failedId);
+    first.child.kill('SIGKILL');
+    await once(first.child, 'exit');
+    const resumed = await launch('resume', created.sessionId);
+    assert.equal(resumed.thread, 'native');
+    assert.equal(resumed.cwd, root);
+  });
+}

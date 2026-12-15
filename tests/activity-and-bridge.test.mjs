@@ -5,16 +5,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import test from 'node:test';
-import { importBatches } from '../packages/dsh-hybrid-agent-loop/src/import-history.mjs';
+import { importBatches } from '../packages/dsh-external-session-import/import-history.mjs';
 import { fileURLToPath } from 'node:url';
-import {
-  acpActivity,
-  claudeActivity,
-  codexActivity,
-} from '../packages/dsh-external-agent-providers/src/activity.mjs';
-import { createAntigravityDriver } from '../packages/dsh-external-agent-providers/src/drivers/antigravity.mjs';
-import { createClaudeDriver } from '../packages/dsh-external-agent-providers/src/drivers/claude.mjs';
-import { createCodexDriver } from '../packages/dsh-external-agent-providers/src/drivers/codex.mjs';
+import { acpActivity, createAntigravityDriver } from '../packages/dsh-external-agent-providers/src/drivers/antigravity.mjs';
+import { claudeActivity, createClaudeDriver } from '../packages/dsh-external-agent-providers/src/drivers/claude.mjs';
+import { codexActivity, createCodexDriver } from '../packages/dsh-external-agent-providers/src/drivers/codex.mjs';
 import { createAntigravitySessionImporter } from '../packages/dsh-external-agent-providers/src/importers/antigravity.mjs';
 import { createClaudeSessionImporter } from '../packages/dsh-external-agent-providers/src/importers/claude.mjs';
 import { createCodexSessionImporter } from '../packages/dsh-external-agent-providers/src/importers/codex.mjs';
@@ -2584,6 +2579,10 @@ test('import batches preserve the final records together and stop on cancellatio
   const batches = [...importBatches(events, 255, controller.signal)];
   assert.deepEqual(batches.map(batch => batch.length), [255, 3]);
   assert.deepEqual(batches.flat(), events);
+
+  const history = [{ seq: 0 }, { seq: 1, text: 'a'.repeat(1024 * 1024) }];
+  const large = [...importBatches(history, history.length, controller.signal)];
+  assert.deepEqual(large.map(batch => batch.length), [1, 1]);
 
   const interrupted = importBatches(events, 255, controller.signal);
   assert.equal(interrupted.next().value.length, 255);

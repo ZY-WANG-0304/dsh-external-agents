@@ -1,6 +1,6 @@
 {
   "name": "dsh-hybrid-agent-loop",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "type": "module",
   "description": "Hybrid DSH AgentLoop and ctx.externalAgents registry: native ReAct turns for LLM routes + Session V4 compliant execution for any registered ExternalAgentDriver",
   "license": "MIT",
@@ -29,6 +29,7 @@
   },
   "files": [
     "src",
+    "LICENSE.deepseek",
     "locale/*.json",
     "README.md",
     "LICENSE"
@@ -38,25 +39,23 @@
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "^4.1.0",
-    "@deepseek-ai/dsh-agent": ">=0.2.2-rc.3 <1.0.0",
-    "@deepseek-ai/dsh-brand": ">=0.2.2-rc.3 <1.0.0",
-    "@deepseek-ai/dsh-llm": ">=0.2.2-rc.3 <1.0.0",
-    "@deepseek-ai/dsh-scope": ">=0.2.2-rc.3 <1.0.0",
-    "@deepseek-ai/dsh-session": ">=0.2.2-rc.3 <1.0.0",
-    "@deepseek-ai/dsh-session-persistence": ">=0.2.2-rc.3 <1.0.0",
-    "@deepseek-ai/dsh-session-persistence-jsonl": ">=0.2.2-rc.3 <1.0.0",
-    "@deepseek-ai/dsh-session-projection": ">=0.2.2-rc.3 <1.0.0",
-    "@deepseek-ai/dsh-system-prompt": ">=0.2.2-rc.3 <1.0.0",
-    "@deepseek-ai/dsh-tools": ">=0.2.2-rc.3 <1.0.0",
-    "@deepseek-ai/dsh-util-values": ">=0.2.2-rc.3 <1.0.0",
+    "@deepseek-ai/dsh-agent": ">=0.3.0-rc.1 <0.4.0",
+    "@deepseek-ai/dsh-brand": ">=0.3.0-rc.1 <0.4.0",
+    "@deepseek-ai/dsh-llm": ">=0.3.0-rc.1 <0.4.0",
+    "@deepseek-ai/dsh-scope": ">=0.3.0-rc.1 <0.4.0",
+    "@deepseek-ai/dsh-session-data": ">=0.3.0-rc.1 <0.4.0",
+    "@deepseek-ai/dsh-session-store": ">=0.3.0-rc.1 <0.4.0",
+    "@deepseek-ai/dsh-session": ">=0.3.0-rc.1 <0.4.0",
+    "@deepseek-ai/dsh-session-persistence": ">=0.3.0-rc.1 <0.4.0",
+    "@deepseek-ai/dsh-session-projection": ">=0.3.0-rc.1 <0.4.0",
+    "@deepseek-ai/dsh-system-prompt": ">=0.3.0-rc.1 <0.4.0",
+    "@deepseek-ai/dsh-tools": ">=0.3.0-rc.1 <0.4.0",
+    "@deepseek-ai/dsh-util-values": ">=0.3.0-rc.1 <0.4.0",
     "@deepseek-ai/schemastery": "^3.19.0",
     "zod": "^4.0.0"
   },
-  "peerDependenciesMeta": {
-    "@deepseek-ai/dsh-session-persistence-jsonl": { "optional": true }
-  },
   "engines": {
     "node": ">=22",
-    "dsh": ">=0.2.2-rc.3"
+    "dsh": ">=0.3.0-rc.1 <0.4.0"
   }
 }

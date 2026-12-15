@@ -9,7 +9,7 @@ import { readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { createInterface } from 'node:readline';
-import { claudeActivity } from '../activity.mjs';
+import { extractTextResult, inferActivityKind } from '../activity.mjs';
 import {
   findBinaryExecutable,
   searchPaths,
@@ -461,5 +461,32 @@ export function createClaudeDriver(options = {}) {
         done: proc.done.finally(cleanupMcpFile),
       };
     },
+  };
+}
+
+/**
+ * Normalize one Claude stream-json content item into a structured activity event.
+ * @param {any} item
+ */
+export function claudeActivity(item) {
+  if (!item || typeof item !== 'object') return undefined;
+  if (item.type === 'tool_result' && item.tool_use_id) {
+    return {
+      id: String(item.tool_use_id),
+      activityStatus: item.is_error ? 'failed' : 'completed',
+      detail: extractTextResult(item.content),
+      isError: Boolean(item.is_error),
+    };
+  }
+  if (item.type !== 'tool_use' || !item.id) return undefined;
+  const toolName = String(item.name || 'tool');
+  const input = item.input && typeof item.input === 'object' ? item.input : {};
+  return {
+    id: String(item.id),
+    kind: inferActivityKind(toolName),
+    toolName,
+    arguments: input,
+    text: input.command || input.file_path || input.description || toolName,
+    activityStatus: 'running',
   };
 }

@@ -12,14 +12,15 @@ import {
   createSystemMessage,
   createToolResultMessage,
 } from '@deepseek-ai/dsh-llm';
+import { ToolCallRecovery } from '@deepseek-ai/dsh-session';
 import {
-  ToolCallRecovery,
   appendPluginRecord,
   canonicalHeader,
   headerEquals,
   pluginRecordOf,
-} from '@deepseek-ai/dsh-session';
-import { AssistantStreamAttempt } from './assistant-stream.mjs';
+} from '@deepseek-ai/dsh-session-store';
+import { liveSteering } from './live-steer.mjs';
+import { AssistantStreamAttempt } from './loop.mjs';
 import { normalizeCapabilities } from './registry.mjs';
 
 /** Durable ignorable plugin record type for external CLI session bindings. */
@@ -65,6 +66,8 @@ export function readCliBinding(session) {
   return undefined;
 }
 
+export class CliPermissionError extends Error {}
+
 /**
  * Resolve effective CLI permission tier (`readOnly` | `default` | `full`) from
  * DSH's native `ctx.sandboxPolicy` and `ctx.approval` services.
@@ -96,7 +99,7 @@ export function resolveCliExecutionPolicy(ctx, session) {
     currentPreset === 'auto' ||
     (sandboxMode === 'danger-full-access' && effectiveApproval !== 'never')
   ) {
-    throw new Error(
+    throw new CliPermissionError(
       '外部智能体暂不支持「自动审查（auto）」权限模式，请切换到「仅可查看」「工作区内修改」或「完全权限」。（External coding agents do not support the experimental "auto" review permission preset yet.）',
     );
   }
@@ -433,6 +436,42 @@ function logExternalRequestEnvelope(session, selection, requestHeaderLogged, con
   return true;
 }
 
+export function isExternalSelection(agent, selection) {
+  const provider = selection.provider;
+  if (agent.loopCtx.get('externalAgents')?.isExternalProvider(provider)) return true;
+  if (!agent.loopCtx.llm.listProviders().some(item => item.id === provider)
+      && readCliBinding(agent.session)?.provider === provider) {
+    throw new Error(`External coding agent driver for "${provider}" is not installed or enabled. Switch models or re-enable the driver plugin.`);
+  }
+  return false;
+}
+
+export async function executeSelectedTurn(agent, selection, turn, signal, claimedMessages, step) {
+  const result = await executeExternalCliTurn({
+    ctx: agent.loopCtx,
+    agent,
+    session: agent.session,
+    dispatch: agent.dispatch,
+    turn,
+    selection,
+    claimedMessages,
+    step,
+    signal,
+    nextAttempt: () => ++agent.assistantAttemptCounter,
+    nextRevision: () => ++agent.assistantStreamRevision,
+    onStepChange: (stepNumber) => {
+      if (agent.phase.kind === 'running') agent.phase.step = stepNumber;
+    },
+    requestHeaderLogged: agent.requestHeaderLogged,
+    onSteerReady: (handler) => {
+      agent.liveSteerHandler = handler;
+    },
+  });
+  agent.requestHeaderLogged = result.requestHeaderLogged;
+  agent.requestSurfaceGeneration = agent.session.surface.contentGeneration;
+  return result.turnEndReason;
+}
+
 export async function executeExternalCliTurn(params) {
   const {
     ctx,
@@ -468,7 +507,7 @@ export async function executeExternalCliTurn(params) {
   const capabilities = normalizeCapabilities(driver.capabilities);
   const supportedPermissions = capabilities.permissions;
   if (!supportedPermissions.includes(permission)) {
-    throw new Error(
+    throw new CliPermissionError(
       `External coding agent "${driver.provider.displayName}" does not support permission mode "${permission}" (supported: ${supportedPermissions.join(', ')}).`,
     );
   }
@@ -541,7 +580,8 @@ export async function executeExternalCliTurn(params) {
       ? `${promptSections.join('\n\n')}\n\nCurrent user request:\n${userPrompt}`
       : userPrompt;
 
-  let stepNumber = 1;
+  let stepNumber = params.step ?? 1;
+  let live;
   let stepOpen = false;
   let turnClosed = false;
   let requestHeaderLogged = params.requestHeaderLogged;
@@ -810,6 +850,7 @@ export async function executeExternalCliTurn(params) {
   };
 
   try {
+    signal.throwIfAborted();
     openStep();
     // Reserve surface head node 0 as a protected `system/message` (empty when external CLI owns
     // the first turn) so later turns switching to a native DSH LLM can safely update system prompt
@@ -827,7 +868,7 @@ export async function executeExternalCliTurn(params) {
 
     const sink = {
       emit(event) {
-        if (turnClosed || !event || typeof event !== 'object') return;
+        if (turnClosed || signal.aborted || !event || typeof event !== 'object') return;
         switch (event.type) {
           case 'session_bound': {
             const externalSessionId =
@@ -916,7 +957,7 @@ export async function executeExternalCliTurn(params) {
         if (!req || typeof req !== 'object' || req.kind !== 'approval') {
           return { supported: false };
         }
-        if (turnClosed) {
+        if (turnClosed || signal.aborted) {
           return { kind: 'approval', allow: false, message: 'Turn is already closed' };
         }
         const approvalService = ctx.get?.('approval');
@@ -929,7 +970,7 @@ export async function executeExternalCliTurn(params) {
           reason: formatApprovalReason(req),
           signal,
         });
-        const allow = outcome === 'allowed-once';
+        const allow = !turnClosed && !signal.aborted && outcome === 'allowed-once';
         return {
           kind: 'approval',
           allow,
@@ -939,6 +980,7 @@ export async function executeExternalCliTurn(params) {
       },
     };
 
+    signal.throwIfAborted();
     const turnHandle = driver.startTurn(
       {
         cwd,
@@ -959,17 +1001,34 @@ export async function executeExternalCliTurn(params) {
       sink,
     );
 
-    if (turnHandle && typeof turnHandle.steer === 'function') {
-      onSteerReady?.(async (steerText, steerImagePaths) => {
-        const accepted = await turnHandle.steer(steerText, steerImagePaths);
-        if (accepted === false) {
-          throw new Error('Driver declined live steer');
-        }
-      });
+    if (capabilities.steer && typeof turnHandle?.steer === 'function') {
+      live = liveSteering(agent, turnHandle, signal, turn, extractPromptPayload);
+      onSteerReady?.(live.offer);
     }
 
-    await (turnHandle?.done ?? turnHandle);
-    turnClosed = true;
+    // The signal is authoritative. Some v1 handles also expose a stop callback.
+    const abort = () => {
+      try { turnHandle.abort(); } catch (error) { ctx.logger?.warn('Driver abort failed', error); }
+    };
+    const canAbort = typeof turnHandle?.abort === 'function';
+    if (canAbort) {
+      if (signal.aborted) abort();
+      else signal.addEventListener('abort', abort, { once: true });
+    }
+    let completed = false;
+    try {
+      await (turnHandle?.done ?? turnHandle);
+      completed = true;
+    } finally {
+      // Failed turns skip the normal pending-input check. Only a new send
+      // during teardown may request another run.
+      if (!completed) agent.phase.externalFailed = true;
+      turnClosed = true;
+      onSteerReady?.(null);
+      if (canAbort) signal.removeEventListener('abort', abort);
+      if (live) await live.finish(completed);
+    }
+    signal.throwIfAborted();
 
     for (const [activityId, entry] of activeTools.entries()) {
       if (!entry.completed) {
@@ -1017,6 +1076,7 @@ export async function executeExternalCliTurn(params) {
     throw error;
   } finally {
     turnClosed = true;
+    live?.close();
     onSteerReady?.(null);
     await contributions.cleanup();
   }

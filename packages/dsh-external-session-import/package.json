@@ -1,6 +1,6 @@
 {
   "name": "dsh-external-session-import",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "type": "module",
   "description": "External session import subplugin for the dsh-external-agents bundle",
   "license": "MIT",
@@ -30,7 +30,7 @@
     "./locale/*.json": "./locale/*.json",
     "./package.json": "./package.json"
   },
-  "files": ["index.mjs", "catalog.mjs", "grouping.mjs", "client.js", "locale", "LICENSE"],
+  "files": ["index.mjs", "import-history.mjs", "catalog.mjs", "grouping.mjs", "client.js", "locale", "LICENSE"],
   "dsh": {
     "client": {
       "platform": "web",
@@ -41,9 +41,16 @@
     "access": "public"
   },
   "peerDependencies": {
-    "@deepseek-ai/dsh-agent": ">=0.2.2-rc.3 <1.0.0",
-    "@deepseek-ai/dsh-llm": ">=0.2.2-rc.3 <1.0.0",
-    "@deepseek-ai/dsh-session": ">=0.2.2-rc.3 <1.0.0"
+    "@deepseek-ai/cordis": "~4.2.0",
+    "@deepseek-ai/dsh-session-persistence-jsonl": ">=0.3.0-rc.1 <0.4.0",
+    "@deepseek-ai/dsh-agent": ">=0.3.0-rc.1 <0.4.0",
+    "@deepseek-ai/dsh-llm": ">=0.3.0-rc.1 <0.4.0",
+    "@deepseek-ai/dsh-session-data": ">=0.3.0-rc.1 <0.4.0",
+    "@deepseek-ai/dsh-session-store": ">=0.3.0-rc.1 <0.4.0",
+    "@deepseek-ai/dsh-session": ">=0.3.0-rc.1 <0.4.0"
   },
-  "engines": { "node": "^22.13.0 || >=23.5.0", "dsh": ">=0.2.2-rc.3" }
+  "peerDependenciesMeta": {
+    "@deepseek-ai/dsh-session-persistence-jsonl": { "optional": true }
+  },
+  "engines": { "node": "^22.13.0 || >=23.5.0", "dsh": ">=0.3.0-rc.1 <0.4.0" }
 }

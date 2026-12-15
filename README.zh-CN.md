@@ -12,7 +12,7 @@
 
 [![npm version](https://img.shields.io/npm/v/dsh-external-agents?color=4d6bfe&label=npm)](https://www.npmjs.com/package/dsh-external-agents)
 [![license](https://img.shields.io/github/license/ZY-WANG-0304/dsh-external-agents?color=22c55e)](./LICENSE)
-[![DSH](https://img.shields.io/badge/DeepSeek%20Harness-%3E%3D0.2.2--rc.3-111827)](https://github.com/deepseek-ai/deepseek-harness#run-from-npm)
+[![DSH](https://img.shields.io/badge/DeepSeek%20Harness-0.3.x-111827)](https://github.com/deepseek-ai/deepseek-harness#run-from-npm)
 [![Node.js](https://img.shields.io/badge/node-%3E%3D22-339933)](https://nodejs.org/)
 
 [功能演示](#功能演示) · [快速开始](#快速开始) · [使用指南](./docs/usage.md) · [开发驱动](./docs/build-a-driver.md)
@@ -75,7 +75,7 @@
 
 ## 快速开始
 
-1. 安装 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness#run-from-npm) `0.2.2-rc.3` 或更高版本，并登录本地命令行工具（`codex`、`claude` 或 `agy`）。
+1. 安装 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness#run-from-npm) `>=0.3.0-rc.1 <0.4.0`（已验证 `0.3.0-rc.1`），并登录本地命令行工具（`codex`、`claude` 或 `agy`）。
 2. 在**插件**中安装 `dsh-external-agents`，然后重启当前 Profile。
 3. 打开工作区，在模型选择器旁选择引擎。
 

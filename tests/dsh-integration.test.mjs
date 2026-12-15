@@ -1,5 +1,5 @@
 /**
- * Full DSH 0.2.2-rc.3 Cordis runtime integration & Session Format V4 persistence tests.
+ * Full DSH 0.3.0-rc.1 Cordis runtime integration & Session Format V4 persistence tests.
  *
  * Boots real DSH core services (`sessions`, `sessionProjections`, `sessionPersistence`
  * JSONL backend, `llm`, `tools`, `systemPrompt`, `agents`, `sandboxPolicy`, `approval`)
@@ -31,12 +31,14 @@ import { Context } from '@deepseek-ai/cordis';
 import AgentRegistry from '@deepseek-ai/dsh-agent';
 import LlmRuntime, { LlmAdapter, createUserMessage } from '@deepseek-ai/dsh-llm';
 import SandboxPolicyService, { setSandboxMode } from '@deepseek-ai/dsh-sandbox-policy';
-import SessionStore, { SessionId, SessionLogOffset, buildForkSeed } from '@deepseek-ai/dsh-session';
+import SessionStore from '@deepseek-ai/dsh-session-store';
+import { SessionId } from '@deepseek-ai/dsh-session';
 import * as JsonlPersistence from '@deepseek-ai/dsh-session-persistence-jsonl';
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
 import SystemPromptRegistry from '@deepseek-ai/dsh-system-prompt';
 import ToolRegistry from '@deepseek-ai/dsh-tools';
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native';
+import PersistedSessionData from '@deepseek-ai/dsh-session-data-persisted';
+import * as NativeRegistry from '@deepseek-ai/dsh-tool-registry-native';
 import ApprovalService from '@deepseek-ai/dsh-user-approval';
 import * as AntigravityDriverPlugin from '../packages/dsh-external-agent-providers/src/antigravity-plugin.mjs';
 import * as ClaudeDriverPlugin from '../packages/dsh-external-agent-providers/src/claude-plugin.mjs';
@@ -47,7 +49,8 @@ import HybridAgentLoop, {
   CLI_BINDING_RECORD_TYPE,
   readCliBinding,
 } from '../packages/dsh-hybrid-agent-loop/src/index.mjs';
-import TurnRollbackService from '../../dsh-turn-rollback/src/index.mjs';
+const TurnRollbackService = process.env.DSH_ROLLBACK_MODULE
+  ? (await import(process.env.DSH_ROLLBACK_MODULE)).default : null;
 
 class MockNativeLlmAdapter extends LlmAdapter {
   constructor() {
@@ -216,7 +219,7 @@ function registerMockBuiltinDrivers(ctx, onTurn) {
   };
 }
 
-async function bootTestHarness(workspaceDir, sessionsDir, { loadBuiltinSubpathPlugins = false } = {}) {
+async function bootTestHarness(workspaceDir, sessionsDir, { withRegistry = true, nativeLoop = false, loadBuiltinSubpathPlugins = false } = {}) {
   const ctx = new Context();
   const fibers = [
     ctx.plugin(SessionStore),
@@ -225,14 +228,15 @@ async function bootTestHarness(workspaceDir, sessionsDir, { loadBuiltinSubpathPl
     ctx.plugin(LlmRuntime),
     ctx.plugin(SystemPromptRegistry, { personaPrefix: 'Test Harness' }),
     ctx.plugin(ToolRegistry),
-    ctx.plugin(NativeToolExecutor),
+    ...(withRegistry ? [ctx.plugin(NativeRegistry)] : []),
+    ctx.plugin(PersistedSessionData),
     ctx.plugin(AgentRegistry),
     ctx.plugin(SandboxPolicyService, { mode: 'workspace-write', workspaceRoot: workspaceDir }),
     ctx.plugin(ApprovalService, { policy: 'ask' }),
     ctx.plugin(ExternalHostBridgeService, { enabled: true }),
-    ctx.plugin(HybridAgentLoop, { agents: [] }),
-    ctx.plugin(ExternalAgentUiPlugin),
-    ctx.plugin(TurnRollbackService, { enabled: true }),
+    nativeLoop ? ctx.plugin((await import("../upstream/dsh-agent-loop/index.js")).default, {}) : ctx.plugin(HybridAgentLoop, { agents: [] }),
+    ...(!nativeLoop ? [ctx.plugin(ExternalAgentUiPlugin)] : []),
+    ...(TurnRollbackService ? [ctx.plugin(TurnRollbackService, { enabled: true })] : []),
   ];
   if (loadBuiltinSubpathPlugins) {
     fibers.push(
@@ -251,7 +255,7 @@ async function bootTestHarness(workspaceDir, sessionsDir, { loadBuiltinSubpathPl
   return { ctx, mockNative };
 }
 
-test('DSH full Cordis runtime: external CLI turn, approval, V4 JSONL reload, provider switch, and turn rollback', async () => {
+test('DSH full Cordis runtime: external CLI turn, approval, V4 JSONL reload, provider switch, and optional turn rollback', async () => {
   assert.equal(CLI_BINDING_RECORD_TYPE, 'plugin:dsh-external-agents/cli-binding');
   const root = mkdtempSync(join(tmpdir(), 'dsh-external-agents-it-'));
   const workspaceDir = join(root, 'repo');
@@ -412,14 +416,16 @@ test('DSH full Cordis runtime: external CLI turn, approval, V4 JSONL reload, pro
       assert.match(cliCalls[4].text, /<conversation-handoff>/);
       assert.match(cliCalls[4].text, /Done via codex/);
 
-      // Test restoring workspace back to end of Turn 1 (`modified-by-codex\n`) from Turn 6 (`modified-by-claude\n`)
-      const checkpoints = await ctx.turnRollback.listCheckpoints(sessionId);
-      assert.equal(checkpoints[0].turn, 1);
-      assert.equal(checkpoints[0].canRollback, true);
-      assert.equal(checkpoints[5].turn, 6);
-      assert.equal(checkpoints[5].canRollback, false);
-      await ctx.turnRollback.rollbackTurn(sessionId, 1);
-      assert.equal(readFileSync(join(workspaceDir, 'app.txt'), 'utf8'), 'modified-by-codex\n');
+      if (TurnRollbackService) {
+        // Test restoring workspace back to end of Turn 1 (`modified-by-codex\n`) from Turn 6 (`modified-by-claude\n`)
+        const checkpoints = await ctx.turnRollback.listCheckpoints(sessionId);
+        assert.equal(checkpoints[0].turn, 1);
+        assert.equal(checkpoints[0].canRollback, true);
+        assert.equal(checkpoints[5].turn, 6);
+        assert.equal(checkpoints[5].canRollback, false);
+        await ctx.turnRollback.rollbackTurn(sessionId, 1);
+        assert.equal(readFileSync(join(workspaceDir, 'app.txt'), 'utf8'), 'modified-by-codex\n');
+      }
 
       // Dispose live agent and RESUME from JSONL persistence — proves 100% V4 compliance
       await handle.dispose();
@@ -499,19 +505,21 @@ test('External CLI turn dispatches agent/pre-step waterfall: honors reject and s
       agent.followup(userTextMessage('Allowed turn'));
       await agent.whenIdle();
       assert.equal(runnerCalls, 1);
-      assert.equal(sawTurn1AfterCheckpointInRunner, true);
+      if (TurnRollbackService) assert.equal(sawTurn1AfterCheckpointInRunner, true);
       assert.equal(readFileSync(join(workspaceDir, 'doc.txt'), 'utf8'), 'v1-external\n');
       assert.equal(seenPreSteps.length, 2);
       assert.deepEqual(seenPreSteps[0], { turn: 1, step: 1, provider: 'local-codex' });
       assert.deepEqual(seenPreSteps[1], { turn: 2, step: 1, provider: 'local-codex' });
 
-      // Turn 1 (blocked, no file edit) recorded `before = v0\n` & `after = v0\n`; Turn 2 recorded `after = v1-external\n`.
-      // Restoring to after Turn 1 proves pre-step/checkpoint synchronization preserved `v0\n` cleanly.
-      const checkpoints = await ctx.turnRollback.listCheckpoints(sessionId);
-      assert.equal(checkpoints[0].canRollback, true);
-      assert.equal(checkpoints[1].canRollback, false);
-      await ctx.turnRollback.rollbackTurn(sessionId, 1);
-      assert.equal(readFileSync(join(workspaceDir, 'doc.txt'), 'utf8'), 'v0\n');
+      if (TurnRollbackService) {
+        // Turn 1 (blocked, no file edit) recorded `before = v0\n` & `after = v0\n`; Turn 2 recorded `after = v1-external\n`.
+        // Restoring to after Turn 1 proves pre-step/checkpoint synchronization preserved `v0\n` cleanly.
+        const checkpoints = await ctx.turnRollback.listCheckpoints(sessionId);
+        assert.equal(checkpoints[0].canRollback, true);
+        assert.equal(checkpoints[1].canRollback, false);
+        await ctx.turnRollback.rollbackTurn(sessionId, 1);
+        assert.equal(readFileSync(join(workspaceDir, 'doc.txt'), 'utf8'), 'v0\n');
+      }
 
       await handle.dispose();
     } finally {
@@ -563,23 +571,11 @@ test('Forked/rewound session never reuses parent externalSessionId and starts a 
       assert.equal(cliCalls[0].session, undefined);
       assert.equal(cliCalls[1].session, 'codex-thread-1');
 
-      // Read Turn 1's restore boundary (`turn[1].after` seq, falling back to `turn/end` seq)
-      const checkpoints = await ctx.turnRollback.listCheckpoints(parentId);
-      assert.equal(checkpoints.length, 2);
-      assert.equal(checkpoints[0].canRewindConversation, true);
-      assert.equal(checkpoints[1].canRewindConversation, false);
-      const rewindAtSeq = checkpoints[0].rewindAtSeq;
-      assert.equal(typeof rewindAtSeq, 'number');
-
-      // Fork session to before Turn 2 (exactly as DSH SessionCommandController.fork does)
-      const parentEvents = parentHandle.agent.session.snapshotEvents();
-      const forkSeed = buildForkSeed(parentEvents, rewindAtSeq);
+      const at = parentHandle.agent.session.snapshotEvents().find(e => e.type === 'turn/end').seq;
       const childId = SessionId('external-agents-fork-child');
-      const childHandle = await ctx.agents.create({
-        sessionId: childId,
-        seed: forkSeed,
-        inheritedEventCount: SessionLogOffset(rewindAtSeq + 1),
-        meta: { cwd: workspaceDir, isSeeded: true },
+      const data = await parentHandle.agent.session.readonlyView().fork(childId, { at });
+      const childHandle = await ctx.agents.createFromData(data, {
+        mode: 'create',
         agentOptions: { provider: 'local-codex', model: 'default' },
       });
 
@@ -1499,8 +1495,12 @@ test('External CLI rejects experimental auto permission preset and strictly gate
     const { ctx } = await bootTestHarness(workspaceDir, sessionsDir);
     try {
       let fakePreset = 'workspace-write';
+      let cancelOnCheck = false;
       ctx.provide('permissionPresets', {
-        current: () => fakePreset,
+        current: () => {
+          if (cancelOnCheck) queueMicrotask(() => handle.agent.cancel({ kind: 'user' }, { keepInbox: true }));
+          return fakePreset;
+        },
       });
 
       const seenCalls = [];
@@ -1551,6 +1551,14 @@ test('External CLI rejects experimental auto permission preset and strictly gate
       assert.equal(seenCalls.length, 0, 'CLI must NOT run when permissionPresets reports auto');
       assert.equal(errors.length, 3);
 
+      // Cancel after the policy refusal but before the turn catches it.
+      cancelOnCheck = true;
+      handle.agent.followup(userTextMessage('Attempt under auto during cancellation'));
+      await handle.agent.whenIdle();
+      cancelOnCheck = false;
+      assert.equal(handle.agent.session.snapshotEvents().at(-1).data.reason.kind, 'aborted');
+      assert.equal(handle.agent.inbox.hasPending, false);
+
       // 4. danger-full-access + never (non-auto): maps cleanly to `full`
       fakePreset = 'full-access';
       setSandboxMode(handle.agent.session, 'danger-full-access');
@@ -1559,6 +1567,8 @@ test('External CLI rejects experimental auto permission preset and strictly gate
       await handle.agent.whenIdle();
       assert.equal(seenCalls.length, 1);
       assert.equal(seenCalls[0].permission, 'full');
+      assert.equal(seenCalls[0].text.split('Current user request:\n').at(-1), 'Run with full access');
+      assert.doesNotMatch(seenCalls[0].text, /Attempt under/);
 
       // 5. read-only + never: stays `readOnly` (never escalated to `full`)
       fakePreset = 'custom';
@@ -1583,6 +1593,7 @@ test('External CLI rejects experimental auto permission preset and strictly gate
         resumeSessionId: SessionId('auto-permission-guard-1'),
       });
       assert.equal(reloaded.agent.id, 'auto-permission-guard-1');
+      assert.equal(reloaded.agent.inbox.hasPending, false);
       await reloaded.dispose();
 
       disposeDriver();
@@ -1594,7 +1605,7 @@ test('External CLI rejects experimental auto permission preset and strictly gate
   }
 });
 
-test('Attachments via ctx.attachments, approval req.detail, and per-scope ToolExecutionPipeline work end-to-end', async () => {
+test('Attachments via ctx.attachments, approval req.detail, and per-scope ToolsService work end-to-end', async () => {
   const root = mkdtempSync(join(tmpdir(), 'dsh-external-agents-attach-pipe-'));
   const workspaceDir = join(root, 'repo');
   const sessionsDir = join(root, 'sessions');
@@ -1709,36 +1720,10 @@ test('Attachments via ctx.attachments, approval req.detail, and per-scope ToolEx
       assert.match(approvalReasons[0].reason, /Claude Code requests permission to run Bash/);
       assert.match(approvalReasons[0].reason, /git status --short/);
 
-      // 2. Verify ExternalHostBridgeService scopes ToolExecutionPipeline per owning ctx (WeakMap)
-      const hostBridge = ctx.get('externalHostBridge');
-      assert.ok(hostBridge);
-      const fakeToolsA = { executable: () => undefined };
-      const fakeToolsB = { executable: () => undefined };
-      const fakeCtxA = { tools: fakeToolsA, get: (key) => (key === 'tools' ? fakeToolsA : undefined) };
-      const fakeCtxB = { tools: fakeToolsB, get: (key) => (key === 'tools' ? fakeToolsB : undefined) };
-      // Preset-isolated tools service returned via `agentPresets.serviceFor(parentAgent, 'tools')`
-      // whose owning `toolsService.ctx` differs from both `parentAgent.ctx` and root `hostCtx`
-      const isolatedTools = { executable: () => undefined };
-      const isolatedPresetCtx = {
-        tools: isolatedTools,
-        get: (key) => (key === 'tools' ? isolatedTools : undefined),
-      };
-      isolatedTools.ctx = isolatedPresetCtx;
-
-      const pipeA1 = hostBridge.getDirectPipeline({ ctx: fakeCtxA }, fakeToolsA);
-      const pipeA2 = hostBridge.getDirectPipeline({ ctx: fakeCtxA }, fakeToolsA);
-      const pipeB = hostBridge.getDirectPipeline({ ctx: fakeCtxB }, fakeToolsB);
-      const pipeIsolated = hostBridge.getDirectPipeline({ ctx: fakeCtxA }, isolatedTools);
-      const pipeMismatch = hostBridge.getDirectPipeline({ ctx: fakeCtxA }, fakeToolsB);
-      assert.ok(pipeA1);
-      assert.equal(pipeA1, pipeA2, 'Same agent ctx reuses cached ToolExecutionPipeline');
-      assert.notEqual(pipeA1, pipeB, 'Different preset-isolated agent ctx gets its own ToolExecutionPipeline');
-      assert.equal(pipeA1.ctx, fakeCtxA);
-      assert.equal(pipeB.ctx, fakeCtxB);
-      assert.ok(pipeIsolated, 'Preset-isolated toolsService.ctx resolves its own direct ToolExecutionPipeline');
-      assert.equal(pipeIsolated.ctx, isolatedPresetCtx);
-      assert.notEqual(pipeIsolated, pipeA1);
-      assert.equal(pipeMismatch, null, 'Mismatched tools service falls back cleanly to toolsService.execute');
+      const bridge = ctx.get('externalHostBridge');
+      const scopedTools = {};
+      assert.equal(bridge.resolveToolsService({ ctx: { get: () => scopedTools } }), scopedTools);
+      assert.equal(bridge.getDirectPipeline, undefined);
 
       await handle.dispose();
       disposeDriver();
@@ -2036,4 +2021,53 @@ test('refreshDriverModels enforces cooldown & in-flight dedup, supports force, a
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('independent driver follows the upstream turn and step boundaries', async t => {
+  async function trace(nativeLoop) {
+    const root = mkdtempSync(join(tmpdir(), 'turn-trace-'));
+    const { ctx } = await bootTestHarness(root, join(root, 'sessions'), { nativeLoop });
+    t.after(async () => { await ctx.fiber.dispose(); rmSync(root, { recursive: true, force: true }); });
+    const prompts = [];
+    if (!nativeLoop) ctx.externalAgents.registerDriver(createMockDriver({
+      id: 'independent', providerId: 'independent', displayName: 'Independent',
+      capabilities: { mcpServers: false },
+      onTurn({ bind, text }) { prompts.push(text.split('Current user request:\n').at(-1)); bind('thread'); return { text: 'ok' }; },
+    }));
+    const { agent } = await ctx.agents.create({
+      sessionId: SessionId('boundary'), meta: { cwd: root },
+      agentOptions: nativeLoop ? { provider: 'mock-native', model: 'mock-native-1' } : { provider: 'independent', model: 'default' },
+    });
+    let stops = 0;
+    ctx.on('agent/turn-stopping', () => { if (++stops === 1) agent.steer(userTextMessage('A2')); });
+    agent.followup(userTextMessage('A'));
+    agent.followup(userTextMessage('B'));
+    await agent.whenIdle();
+    if (!nativeLoop) assert.deepEqual(prompts, ['A', 'A2', 'B']);
+    return agent.session.snapshotEvents().filter(e => ['turn/start', 'step/start', 'step/end', 'turn/end'].includes(e.type))
+      .map(({type, data}) => [type, data.turn, data.step, data.reason?.kind]);
+  }
+  const native = await trace(true);
+  assert.deepEqual(native.filter(e => e[0] === 'step/start').map(e => e.slice(1,3)), [[1,1],[1,2],[2,1]]);
+  assert.deepEqual(await trace(false), native);
+});
+
+test('missing root disables MCP only, including inspection', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'registry-gap-'));
+  const { ctx } = await bootTestHarness(root, join(root, 'sessions'), { withRegistry: false });
+  t.after(async () => { await ctx.fiber.dispose(); rmSync(root, { recursive: true, force: true }); });
+  const servers = [];
+  ctx.externalAgents.registerDriver(createMockDriver({
+    id: 'standalone', providerId: 'standalone', displayName: 'Standalone',
+    onTurn(input) { servers.push(input.mcpServers); return { text: 'ok' }; },
+  }));
+  const { agent } = await ctx.agents.create({
+    sessionId: SessionId('registry-gap'), meta: { cwd: root },
+    agentOptions: { provider: 'standalone', model: 'default' },
+  });
+  agent.followup(userTextMessage('first'));
+  await agent.whenIdle();
+  assert.equal(servers.length, 1);
+  assert.equal(servers[0].dsh_host, undefined);
+  assert.deepEqual((await ctx.externalHostBridge.inspectSessionTools(agent.session.id)).tools, []);
 });

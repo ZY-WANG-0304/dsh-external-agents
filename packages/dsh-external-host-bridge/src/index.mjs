@@ -10,10 +10,10 @@
  */
 
 import { createHash, randomUUID } from 'node:crypto';
-import { Service, symbols as cordisSymbols } from '@deepseek-ai/cordis';
+import { Service } from '@deepseek-ai/cordis';
 import { ToolCallId } from '@deepseek-ai/dsh-llm';
-import { appendPluginRecord, pluginRecordOf } from '@deepseek-ai/dsh-session';
-import { ToolExecutionPipeline, executeToolBatch } from '@deepseek-ai/dsh-tools/pipeline';
+import { appendPluginRecord, pluginRecordOf } from '@deepseek-ai/dsh-session-store';
+import { ToolStep } from '@deepseek-ai/dsh-tools/pipeline';
 import z from '@deepseek-ai/schemastery';
 import { openLocalMcpBridge } from './bridge.mjs';
 import { buildDshHostEnvironmentBlock } from './host-context.mjs';
@@ -152,23 +152,31 @@ function sha256(text) {
   return createHash('sha256').update(String(text || '')).digest('hex');
 }
 
-function unwrapCordisService(service) {
-  let current = service;
-  for (
-    let depth = 0;
-    depth < 8 && current && (typeof current === 'object' || typeof current === 'function');
-    depth += 1
-  ) {
-    const original = current[cordisSymbols.original];
-    if (!original || original === current) break;
-    current = original;
+// RC1 exposes only run_code on a PTC root. Its scope-filtered registrations
+// supply schema hints only. The program runtime authorizes and resolves every
+// call against the actual step's SDK. Never expose the program entry over MCP.
+function captureTools(tools, agent, logger) {
+  if (!tools) return;
+  try {
+    return ToolStep.capture(tools, agent);
+  } catch (error) {
+    logger?.warn('Tool registry unavailable. MCP bridge disabled for this turn.', error);
   }
-  return current;
 }
 
-function isSameCordisService(left, right) {
-  if (!left || !right) return false;
-  return left === right || unwrapCordisService(left) === unwrapCordisService(right);
+function bridgeSchemas(tools, step, logger) {
+  if (!step) return [];
+  const entries = step.declarations;
+  if (!entries.some(entry => entry.name === 'run_code')) return entries;
+  try {
+    const bindings = tools.registrations?.getAll?.(step.agent);
+    if (Array.isArray(bindings)) return bindings.filter(binding => binding.name !== 'run_code');
+  } catch (error) {
+    logger?.warn('PTC host tool schema lookup failed. MCP bridge disabled for this turn.', error);
+    return [];
+  }
+  logger?.warn('PTC host tool schemas unavailable. MCP bridge disabled for this turn.');
+  return [];
 }
 
 export class ExternalHostBridgeService extends Service {
@@ -191,16 +199,6 @@ export class ExternalHostBridgeService extends Service {
     this.openClosers = new Set();
     /** @type {Map<string, string>} `${sessionId}:${driverId}` -> sha256 of last injected prompt-fallback `<dsh-host-environment>` */
     this.lastContextHashBySession = new Map();
-    /**
-     * Direct native tool execution pipelines keyed by owning agent/root Cordis context
-     * (mirrors `@deepseek-ai/dsh-tool-executor-native`).
-     * Bypasses PTC's `only run_code is callable directly` restriction so external agents in
-     * `ptc` preset can still invoke bridged DSH host tools directly while keeping full schema
-     * validation, `when` guards, native `ctx.approval.request`, and `userQuestions` intact
-     * within the agent's isolated Preset scope.
-     * @type {WeakMap<object, ToolExecutionPipeline>}
-     */
-    this.directPipelines = new WeakMap();
     /** @type {any} */
     this.sessionProjection = null;
     /** @type {Map<string, { enabled: boolean; hostContext: boolean; disabledTools: readonly string[] }>} Fallback in-memory session override when session/projection APIs are unavailable */
@@ -214,7 +212,6 @@ export class ExternalHostBridgeService extends Service {
       }
       this.openClosers.clear();
       this.lastContextHashBySession.clear();
-      this.directPipelines = new WeakMap();
       this.sessionProjection = null;
       this.sessionOverridesFallback.clear();
     }, 'externalHostBridge.cleanup');
@@ -384,113 +381,86 @@ export class ExternalHostBridgeService extends Service {
       return { tools: [], presetId, planMode, hostContextSupported, hostContextPreview: '' };
     }
 
-    let toolSet = undefined;
-    let schemas = [];
-    try {
-      const currentSelection = parentAgent.model?.current?.();
-      const modelSelection =
-        currentSelection && typeof currentSelection.provider === 'string' && currentSelection.provider
-          ? currentSelection
-          : { provider: 'external', model: currentSelection?.model || 'default' };
-      if (typeof toolsService.resolve === 'function') {
-        try {
-          toolSet = await toolsService.resolve({
-            agent: parentAgent,
-            modelSelection,
-          });
-        } catch {}
-      }
-      if (typeof toolsService.schemas === 'function') {
-        try {
-          schemas = toolsService.schemas(parentAgent, toolSet) || [];
-        } catch {
-          schemas = [];
-        }
-      }
-
-      const catalog = buildBridgedToolCatalog(schemas, {
-        ...this.config,
-        planMode,
-      });
-      const schemaByName = new Map();
-      for (const schema of schemas || []) {
-        if (schema && typeof schema.name === 'string') {
-          schemaByName.set(schema.name, schema);
-        }
-      }
-
-      const sessionState = this.getSessionBridgeState(sessionId, parentAgent.session);
-      const disabledSet = new Set(sessionState.disabledTools);
-      const tools = driverSupportsMcp
-        ? catalog.mcpTools.map((mcpTool) => {
-            const dshName = catalog.mcpToDsh.get(mcpTool.name) || mcpTool.name;
-            const schema = schemaByName.get(dshName);
-            return {
-              name: dshName,
-              mcpName: mcpTool.name,
-              category: classifyBridgedTool(dshName),
-              description: summarizeToolDescription(schema?.description || mcpTool.description),
-              enabled: !disabledSet.has(dshName),
-            };
-          })
-        : [];
-
-      let hostContextPreview = '';
-      try {
-        const activeMcpTools = [];
-        const activeMcpToDsh = new Map();
-        const activeDshToMcp = new Map();
-        for (const mcpTool of catalog.mcpTools) {
-          const dshName = catalog.mcpToDsh.get(mcpTool.name) || mcpTool.name;
-          if (disabledSet.has(dshName)) continue;
-          activeMcpToDsh.set(mcpTool.name, dshName);
-          activeDshToMcp.set(dshName, mcpTool.name);
-          if (driverSupportsMcp) {
-            activeMcpTools.push(mcpTool);
-          }
-        }
-        const cwd =
-          (session && this.hostCtx.get('workingDirectory')?.get(session)) ||
-          (typeof parentAgent.workingDirectory?.current === 'function' && parentAgent.workingDirectory.current()) ||
-          session?.header?.cwd ||
-          process.cwd();
-        const permission =
-          (typeof parentAgent.permission?.current === 'function' && parentAgent.permission.current()) ||
-          session?.header?.permission ||
-          'default';
-        hostContextPreview = await buildDshHostEnvironmentBlock({
-          hostCtx: this.hostCtx,
-          parentAgent,
-          turnContext: {
-            sessionId,
-            agentPresetId: presetId,
-            planMode,
-            cwd,
-            permission,
-          },
-          toolSet,
-          bridgedTools: activeMcpTools,
-          mcpToDsh: activeMcpToDsh,
-          dshToMcp: activeDshToMcp,
-          mcpServerName: HOST_MCP_SERVER_NAME,
-          mcpBridged: driverSupportsMcp && activeMcpTools.length > 0,
-        });
-      } catch {
-        hostContextPreview = '';
-      }
-
-      return {
-        tools,
-        presetId,
-        planMode,
-        hostContextSupported,
-        hostContextPreview,
-      };
-    } finally {
-      if (toolSet && typeof toolSet.dispose === 'function') {
-        try { toolSet.dispose(); } catch {}
+    const toolStep = captureTools(toolsService, parentAgent, this.hostCtx.logger);
+    const schemas = bridgeSchemas(toolsService, toolStep, this.hostCtx.logger);
+    const catalog = buildBridgedToolCatalog(schemas, {
+      ...this.config,
+      planMode,
+    });
+    const schemaByName = new Map();
+    for (const schema of schemas || []) {
+      if (schema && typeof schema.name === 'string') {
+        schemaByName.set(schema.name, schema);
       }
     }
+
+    const sessionState = this.getSessionBridgeState(sessionId, parentAgent.session);
+    const disabledSet = new Set(sessionState.disabledTools);
+    const tools = driverSupportsMcp
+      ? catalog.mcpTools.map((mcpTool) => {
+          const dshName = catalog.mcpToDsh.get(mcpTool.name) || mcpTool.name;
+          const schema = schemaByName.get(dshName);
+          return {
+            name: dshName,
+            mcpName: mcpTool.name,
+            category: classifyBridgedTool(dshName),
+            description: summarizeToolDescription(schema?.description || mcpTool.description),
+            enabled: !disabledSet.has(dshName),
+          };
+        })
+      : [];
+
+    let hostContextPreview = '';
+    try {
+      const activeMcpTools = [];
+      const activeMcpToDsh = new Map();
+      const activeDshToMcp = new Map();
+      for (const mcpTool of catalog.mcpTools) {
+        const dshName = catalog.mcpToDsh.get(mcpTool.name) || mcpTool.name;
+        if (disabledSet.has(dshName)) continue;
+        activeMcpToDsh.set(mcpTool.name, dshName);
+        activeDshToMcp.set(dshName, mcpTool.name);
+        if (driverSupportsMcp) {
+          activeMcpTools.push(mcpTool);
+        }
+      }
+      const cwd =
+        (session && this.hostCtx.get('workingDirectory')?.get(session)) ||
+        (typeof parentAgent.workingDirectory?.current === 'function' && parentAgent.workingDirectory.current()) ||
+        session?.header?.cwd ||
+        process.cwd();
+      const permission =
+        (typeof parentAgent.permission?.current === 'function' && parentAgent.permission.current()) ||
+        session?.header?.permission ||
+        'default';
+      hostContextPreview = await buildDshHostEnvironmentBlock({
+        hostCtx: this.hostCtx,
+        parentAgent,
+        turnContext: {
+          sessionId,
+          agentPresetId: presetId,
+          planMode,
+          cwd,
+          permission,
+        },
+        toolStep,
+        bridgedTools: activeMcpTools,
+        mcpToDsh: activeMcpToDsh,
+        dshToMcp: activeDshToMcp,
+        mcpServerName: HOST_MCP_SERVER_NAME,
+        mcpBridged: driverSupportsMcp && activeMcpTools.length > 0,
+      });
+    } catch {
+      hostContextPreview = '';
+    }
+
+    return {
+      tools,
+      presetId,
+      planMode,
+      hostContextSupported,
+      hostContextPreview,
+    };
   }
 
   /**
@@ -702,50 +672,11 @@ export class ExternalHostBridgeService extends Service {
     }
 
     const toolsService = this.resolveToolsService(parentAgent);
-    let toolSet = undefined;
-    let schemas = [];
-
-    const disposeToolSet = () => {
-      if (toolSet && typeof toolSet.dispose === 'function') {
-        try { toolSet.dispose(); } catch {}
-      }
-      toolSet = undefined;
-    };
-
+    // Pin the Agent's selected root. Program-only tools are never direct MCP tools.
+    const toolStep = captureTools(toolsService, parentAgent, this.hostCtx.logger);
+    const schemas = bridgeSchemas(toolsService, toolStep, this.hostCtx.logger);
+    let bridgeHandle;
     try {
-      if (toolsService) {
-        const currentSelection = parentAgent.model?.current?.();
-        const modelSelection =
-          currentSelection && typeof currentSelection.provider === 'string' && currentSelection.provider
-            ? currentSelection
-            : {
-                provider: turnContext.providerId || 'external',
-                model: currentSelection?.model || 'default',
-              };
-        if (typeof toolsService.resolve === 'function') {
-          try {
-            toolSet = await toolsService.resolve({
-              agent: parentAgent,
-              modelSelection,
-              signal: turnContext.signal,
-            });
-          } catch (resolveError) {
-            this.hostCtx.logger?.warn(
-              'externalHostBridge: toolsService.resolve failed; degrading to static visible schemas:',
-              resolveError,
-            );
-          }
-        }
-        if (typeof toolsService.schemas === 'function') {
-          try {
-            schemas = toolsService.schemas(parentAgent, toolSet) || [];
-          } catch (schemaError) {
-            this.hostCtx.logger?.warn('externalHostBridge: toolsService.schemas failed:', schemaError);
-            schemas = [];
-          }
-        }
-      }
-
       const mergedExcludeTools = [
         ...(Array.isArray(this.config.excludeTools) ? this.config.excludeTools : []),
         ...sessionState.disabledTools,
@@ -760,12 +691,11 @@ export class ExternalHostBridgeService extends Service {
         catalog.mcpTools.length > 0 &&
         turnContext.capabilities?.mcpServers !== false;
 
-      let bridgeHandle = null;
       if (canBridgeMcp) {
         bridgeHandle = await this.openForCatalog({
           parentAgent,
           toolsService,
-          toolSet,
+          toolStep,
           catalog,
           signal: turnContext.signal,
         });
@@ -777,7 +707,7 @@ export class ExternalHostBridgeService extends Service {
             hostCtx: this.hostCtx,
             parentAgent,
             turnContext,
-            toolSet,
+            toolStep,
             bridgedTools: catalog.mcpTools,
             mcpToDsh: catalog.mcpToDsh,
             dshToMcp: catalog.dshToMcp,
@@ -810,16 +740,14 @@ export class ExternalHostBridgeService extends Service {
       }
 
       if (!bridgeHandle) {
-        disposeToolSet();
         return undefined;
       }
 
       return () => {
         try { bridgeHandle.close(); } catch {}
-        disposeToolSet();
       };
     } catch (error) {
-      disposeToolSet();
+      bridgeHandle?.close();
       throw error;
     }
   }
@@ -836,10 +764,9 @@ export class ExternalHostBridgeService extends Service {
 
   /**
    * Open an ephemeral authenticated local MCP bridge serving `catalog` via `toolsService.execute`.
-   * @param {{ parentAgent: any; toolsService: any; toolSet: any; catalog: { mcpTools: any[]; mcpToDsh: Map<string, string> }; signal: AbortSignal }} params
+   * @param {{ parentAgent: any; toolsService: any; toolStep: any; catalog: { mcpTools: any[]; mcpToDsh: Map<string, string> }; signal: AbortSignal }} params
    */
-  async openForCatalog({ parentAgent, toolsService, toolSet, catalog, signal }) {
-    const pipeline = this.getDirectPipeline(parentAgent, toolsService);
+  async openForCatalog({ parentAgent, toolsService, toolStep, catalog, signal }) {
     const bridge = await openLocalMcpBridge({
       serverName: HOST_MCP_SERVER_NAME,
       listTools: () => catalog.mcpTools,
@@ -851,23 +778,22 @@ export class ExternalHostBridgeService extends Service {
             isError: true,
           };
         }
-        let argsJson;
-        try {
-          argsJson = JSON.stringify(args ?? {});
-        } catch {
-          argsJson = '{}';
-        }
+        const ptc = toolStep.declarations.some(entry => entry.name === 'run_code');
+        const payload = JSON.stringify(args ?? {});
+        // Serialize both inputs as string literals. MCP never supplies program text.
+        const argsJson = ptc ? JSON.stringify({
+          description: 'DSH host tool ' + dshToolName,
+          code: 'inspect(await tools[' + JSON.stringify(dshToolName) + '](JSON.parse(' +
+            JSON.stringify(payload) + ')))',
+        }) : payload;
         const callId = ToolCallId(`dsh_host_${randomUUID().slice(0, 12)}`);
         const batchInput = {
-          calls: [{ id: callId, name: dshToolName, arguments: argsJson }],
+          calls: [{ id: callId, name: ptc ? 'run_code' : dshToolName, arguments: argsJson }],
           signal,
           agent: parentAgent,
-          ...(toolSet ? { toolSet } : {}),
+          ...(toolStep ? { toolStep } : {}),
         };
-        const runBatch = () =>
-          pipeline
-            ? executeToolBatch(batchInput, pipeline, () => 10)
-            : toolsService.execute(batchInput);
+        const runBatch = () => toolsService.execute(batchInput);
         const agentsService = parentAgent?.ctx?.get?.('agents') ?? this.hostCtx.get?.('agents');
         const batch =
           typeof agentsService?.withInitiator === 'function'
@@ -893,27 +819,6 @@ export class ExternalHostBridgeService extends Service {
       ...bridge,
       close: wrappedClose,
     };
-  }
-
-  getDirectPipeline(parentAgent, toolsService) {
-    const targetCtx =
-      parentAgent?.ctx && isSameCordisService(parentAgent.ctx.get?.('tools'), toolsService)
-        ? parentAgent.ctx
-        : toolsService?.ctx && isSameCordisService(toolsService.ctx.get?.('tools'), toolsService)
-          ? toolsService.ctx
-          : isSameCordisService(this.hostCtx.get?.('tools'), toolsService)
-            ? this.hostCtx
-            : null;
-    if (!targetCtx) return null;
-    const cached = this.directPipelines.get(targetCtx);
-    if (cached) return cached;
-    try {
-      const created = new ToolExecutionPipeline(targetCtx);
-      this.directPipelines.set(targetCtx, created);
-      return created;
-    } catch {
-      return null;
-    }
   }
 }
 

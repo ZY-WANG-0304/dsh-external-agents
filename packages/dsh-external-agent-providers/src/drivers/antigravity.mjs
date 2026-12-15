@@ -6,7 +6,7 @@
 import { execFile } from 'node:child_process';
 import { readFileSync, statSync } from 'node:fs';
 import { delimiter } from 'node:path';
-import { acpActivity } from '../activity.mjs';
+import { extractTextResult, formatPlanLines, inferActivityKind, normalizeStatus } from '../activity.mjs';
 import { findBinaryExecutable, searchPaths, spawnJsonLineProcess } from '../runtime-kit.mjs';
 
 const DEFAULT_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
@@ -416,5 +416,50 @@ export function createAntigravityDriver(options = {}) {
 
       return { done };
     },
+  };
+}
+
+/**
+ * Normalize one Antigravity ACP `session/update` payload into a structured activity event.
+ * @param {any} update
+ */
+export function acpActivity(update) {
+  if (!update || typeof update !== 'object') return undefined;
+  if (update.sessionUpdate === 'plan') {
+    return {
+      id: 'plan',
+      kind: 'plan',
+      toolName: 'plan',
+      arguments: { entries: update.entries ?? [] },
+      text: 'Task plan',
+      detail: formatPlanLines(update.entries),
+      activityStatus: 'reported',
+    };
+  }
+  if (
+    (update.sessionUpdate !== 'tool_call' && update.sessionUpdate !== 'tool_call_update') ||
+    !update.toolCallId
+  ) {
+    return undefined;
+  }
+  const toolName = String(update.kind || update.title || 'tool');
+  const locations = Array.isArray(update.locations)
+    ? update.locations.map((loc) => loc?.path).filter(Boolean).join('\n')
+    : undefined;
+  const status = normalizeStatus(
+    update.status,
+    update.sessionUpdate === 'tool_call' ? 'running' : 'reported',
+  );
+  return {
+    id: String(update.toolCallId),
+    kind: update.kind ? inferActivityKind(String(update.kind)) : 'tool',
+    toolName,
+    arguments: update.rawInput && typeof update.rawInput === 'object'
+      ? update.rawInput
+      : { title: update.title || toolName },
+    text: update.title || toolName,
+    detail: extractTextResult(update.content) || locations,
+    activityStatus: status,
+    isError: status === 'failed' || status === 'declined' || status === 'interrupted',
   };
 }

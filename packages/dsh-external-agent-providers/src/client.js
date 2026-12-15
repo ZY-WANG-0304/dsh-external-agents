@@ -647,12 +647,12 @@ window.__ModuleLoader__.load({
       );
     }
 
+    const bundledIcons = new Map([['codex', CodexIcon], ['claude', ClaudeIcon], ['antigravity', AntigravityIcon]]);
     function EngineGlyph({ engineKey, driver, uid }) {
       if (engineKey === 'native') return h(DeepSeekIcon);
       const iconKey = driver?.iconKey || engineKey;
-      if (iconKey === 'codex') return h(CodexIcon);
-      if (iconKey === 'claude') return h(ClaudeIcon);
-      if (iconKey === 'antigravity') return h(AntigravityIcon, { uid });
+      const icon = bundledIcons.get(iconKey);
+      if (icon) return h(icon, { uid });
       if (isSafeRasterDataUrl(driver?.iconUrl)) return h(CustomImageIcon, { url: driver.iconUrl });
       if (driver?.iconSvg) return h(CustomSvgIcon, { svg: driver.iconSvg });
       return h(GenericTerminalIcon);

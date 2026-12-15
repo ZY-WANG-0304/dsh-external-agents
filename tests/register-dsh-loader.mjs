@@ -1,3 +1,4 @@
-import { register } from 'node:module';
+import { registerHooks } from 'node:module';
+import { resolve } from './dsh-runtime-loader.mjs';
 
-register('./dsh-runtime-loader.mjs', import.meta.url);
+registerHooks({ resolve });

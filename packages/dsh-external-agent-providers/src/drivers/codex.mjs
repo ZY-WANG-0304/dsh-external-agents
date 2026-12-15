@@ -8,7 +8,7 @@ import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { createInterface } from 'node:readline';
-import { codexActivity } from '../activity.mjs';
+import { extractTextResult, formatPlanLines, normalizeStatus } from '../activity.mjs';
 import {
   findBinaryExecutable,
   searchPaths,
@@ -480,4 +480,124 @@ export function createCodexDriver(options = {}) {
       };
     },
   };
+}
+
+/**
+ * Normalize one Codex `app-server` notification into a structured activity event.
+ * @param {string} method
+ * @param {any} params
+ */
+export function codexActivity(method, params) {
+  if (!params || typeof params !== 'object') return undefined;
+  if (method === 'turn/plan/updated') {
+    return {
+      id: 'plan',
+      kind: 'plan',
+      toolName: 'plan',
+      arguments: { plan: params.plan ?? [] },
+      text: 'Task plan',
+      detail: formatPlanLines(params.plan),
+      activityStatus: 'reported',
+    };
+  }
+  if (method !== 'item/started' && method !== 'item/completed') return undefined;
+  const item = params.item;
+  if (!item?.id) return undefined;
+  const activityStatus = normalizeStatus(
+    item.status,
+    method === 'item/started' ? 'running' : 'completed',
+  );
+  const isError =
+    activityStatus === 'failed' ||
+    activityStatus === 'declined' ||
+    activityStatus === 'interrupted';
+  const base = {
+    id: String(item.id),
+    activityStatus,
+    isError,
+  };
+  switch (item.type) {
+    case 'commandExecution':
+      return {
+        ...base,
+        kind: 'command',
+        toolName: 'codex_command',
+        arguments: { command: item.command ?? '' },
+        text: item.command || 'command',
+        detail: typeof item.aggregatedOutput === 'string'
+          ? item.aggregatedOutput.slice(-8000)
+          : undefined,
+      };
+    case 'fileChange': {
+      const paths = Array.isArray(item.changes)
+        ? item.changes.map((change) => change?.path).filter(Boolean)
+        : [];
+      return {
+        ...base,
+        kind: 'file',
+        toolName: 'codex_file_change',
+        arguments: { paths },
+        text: paths.length > 0 ? `Edit ${paths.join(', ')}` : 'File change',
+        detail: paths.join('\n') || undefined,
+      };
+    }
+    case 'mcpToolCall':
+    case 'dynamicToolCall': {
+      const label = [item.server || item.namespace, item.tool].filter(Boolean).join('.');
+      return {
+        ...base,
+        kind: 'tool',
+        toolName: label || 'mcp_tool',
+        arguments: item.arguments && typeof item.arguments === 'object' ? item.arguments : {},
+        text: label || 'MCP tool',
+        detail: extractTextResult(item.result?.content ?? item.output),
+      };
+    }
+    case 'collabAgentToolCall':
+      return {
+        ...base,
+        kind: 'agent',
+        toolName: item.tool || 'subagent',
+        arguments: { prompt: item.prompt ?? '' },
+        text: item.tool || 'Subagent',
+        detail: item.prompt,
+      };
+    case 'subAgentActivity':
+      return {
+        ...base,
+        kind: 'agent',
+        toolName: 'subagent',
+        arguments: { agentPath: item.agentPath ?? '' },
+        text: item.agentPath || 'Subagent',
+        detail: typeof item.kind === 'string' ? item.kind : undefined,
+      };
+    case 'contextCompaction':
+      return {
+        ...base,
+        kind: 'compaction',
+        toolName: 'compaction',
+        arguments: {},
+        text: 'Context compaction',
+      };
+    case 'plan':
+      return {
+        ...base,
+        kind: 'plan',
+        toolName: 'plan',
+        arguments: {},
+        text: 'Plan',
+        detail: item.text,
+      };
+    case 'webSearch':
+      return {
+        ...base,
+        kind: 'tool',
+        toolName: 'web_search',
+        arguments: { query: item.query ?? '' },
+        text: item.query || 'Web search',
+        detail: item.query,
+      };
+    default:
+      return undefined;
+  }
 }

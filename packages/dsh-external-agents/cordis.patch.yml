@@ -12,6 +12,7 @@
       name: 'dsh-hybrid-agent-loop'
       config:
         agents: []
+        driverOrder: [codex, claude, antigravity, yi-agent]
 
     - id: external-agent-ui
       name: 'dsh-external-agent-providers'
