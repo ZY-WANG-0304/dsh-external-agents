@@ -69,6 +69,7 @@ function normalizeProviderOverride(raw) {
 const VALID_REPLY_BADGE_PLACEMENTS = new Set(['turn-tail', 'turn-tail-top', 'assistant-actions', 'hidden']);
 export const DEFAULT_DISPLAY_SETTINGS = Object.freeze({
   replyBadgePlacement: 'turn-tail-top',
+  useEngineRunningIcon: true,
   showNativeReplyBadge: true,
 });
 
@@ -81,7 +82,7 @@ function normalizeDisplaySettings(raw) {
     typeof raw?.showNativeReplyBadge === 'boolean'
       ? raw.showNativeReplyBadge
       : DEFAULT_DISPLAY_SETTINGS.showNativeReplyBadge;
-  return { replyBadgePlacement, showNativeReplyBadge };
+  return { replyBadgePlacement, showNativeReplyBadge, useEngineRunningIcon: raw?.useEngineRunningIcon !== false };
 }
 
 function readPersistedConfig(filePath, defaultOrder = []) {
@@ -738,11 +739,10 @@ export class ExternalAgentsService extends Service {
                 { status: 400 },
               );
             }
-            if (
-              'showNativeReplyBadge' in rawDisplay &&
-              typeof rawDisplay.showNativeReplyBadge !== 'boolean'
-            ) {
-              return Response.json({ error: 'display.showNativeReplyBadge must be a boolean' }, { status: 400 });
+            for (const key of ['showNativeReplyBadge', 'useEngineRunningIcon']) {
+              if (key in rawDisplay && typeof rawDisplay[key] !== 'boolean') {
+                return Response.json({ error: `display.${key} must be a boolean` }, { status: 400 });
+              }
             }
             try {
               const display = this.updateDisplaySettings(rawDisplay);

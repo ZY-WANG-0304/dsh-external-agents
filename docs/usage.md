@@ -49,7 +49,7 @@ Open **Settings → External Agents** to enable a driver, set its executable pat
 
 The running indicator shows the active engine. Completed replies keep their original agent and model when you switch engines. Use **Reply Agent Badge** to move the badge below the reply, above the actions, or into the action bar. You can also hide it or exclude native Harness replies.
 
-The running icon follows the engine selected in the composer. The plugin overlays the icon only when it recognizes the DSH status layout. DSH still controls the status text and elapsed time.
+By default, the running icon follows the engine selected in the composer. Turn off **Replace the running indicator with the engine icon** in **Settings → External Agents** to keep the original DSH icon. This takes effect immediately and leaves reply badges unchanged. The plugin overlays the icon only when it recognizes the DSH status layout. DSH still controls the status text and elapsed time.
 
 The reply badge uses the saved `assistant/message.source`. Replies without a recorded source have no badge. If the original provider is unavailable, a generic icon preserves the recorded identity. The default placement is `turn-tail-top`. Other options are `turn-tail`, `assistant-actions`, and `hidden`.
 
