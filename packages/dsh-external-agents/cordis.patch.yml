@@ -4,42 +4,55 @@
 # while preserving native LLM turns and adding local Codex, Claude Code, and
 # Antigravity CLI agents as first-class DSH providers.
 
+# Only switch loops at startup. Hot installation may itself be a tool
+# running on the native loop, which must stay alive to return its result.
 - id: agent-loop
-  disabled: true
+  disabled: &started !!js "ctx.get('profileContext')?.startedBundles?.includes('dsh-external-agents') === true"
 
 - insert:
+    - id: external-restart-notice
+      name: 'dsh-external-agents'
+      disabled: *started
+
     - id: hybrid-agent-loop
       name: 'dsh-hybrid-agent-loop'
+      disabled: &pending !!js "!ctx.get('profileContext')?.startedBundles?.includes('dsh-external-agents')"
       config:
         agents: []
         driverOrder: [codex, claude, antigravity, yi-agent]
 
     - id: external-agent-ui
       name: 'dsh-external-agent-providers'
+      disabled: *pending
 
     - id: external-agent-codex
       name: 'dsh-external-agent-providers/codex'
+      disabled: *pending
       config:
         discoverOnStart: true
         exposeUnavailable: false
 
     - id: external-agent-claude
       name: 'dsh-external-agent-providers/claude'
+      disabled: *pending
       config:
         discoverOnStart: true
         exposeUnavailable: false
 
     - id: external-agent-antigravity
       name: 'dsh-external-agent-providers/antigravity'
+      disabled: *pending
       config:
         discoverOnStart: true
         exposeUnavailable: false
 
     - id: external-agent-session-import
       name: 'dsh-external-session-import'
+      disabled: *pending
 
     - id: external-host-bridge
       name: 'dsh-external-host-bridge'
+      disabled: *pending
       config:
         enabled: true
         bridgeWebTools: false
