@@ -1755,6 +1755,13 @@ test('settings.section & settings.section.icon render connected providers and po
     assert.ok(nativeCall);
     assert.deepEqual(JSON.parse(nativeCall.init.body), { display: { showNativeReplyBadge: false } });
 
+    const iconSwitch = findNodes(sectionTree, (n) => n.props?.['data-dsh-running-icon-toggle'] === 'true')[0];
+    assert.equal(iconSwitch.props['aria-checked'], true);
+    fetchCalls.length = 0;
+    await iconSwitch.props.onClick();
+    const iconCall = fetchCalls.find((c) => c.url === '/api/dsh-external-agents/config');
+    assert.deepEqual(JSON.parse(iconCall.init.body), { display: { useEngineRunningIcon: false } });
+
     // Click toggle switch on codex card -> POST /api/dsh-external-agents/config { driverId: 'codex', enabled: false }
     const switches = findNodes(providerCards[0], (n) => n.props?.role === 'switch');
     assert.equal(switches.length, 1);
@@ -2442,6 +2449,7 @@ test('reply badge avoids misclassifying third-party or native routes before stor
     assert.deepEqual(props.driversStore.getSnapshot().display, {
       replyBadgePlacement: 'turn-tail',
       showNativeReplyBadge: false,
+      useEngineRunningIcon: true,
     });
     assert.equal(render(1, 10).props['data-dsh-message-agent'], 'yi');
 
@@ -2525,15 +2533,18 @@ test('registry display persistence reloads across restarts and survives driver c
     assert.deepEqual(svc1.getDisplaySettings(), {
       replyBadgePlacement: 'turn-tail-top',
       showNativeReplyBadge: true,
+      useEngineRunningIcon: true,
     });
 
     const saved = svc1.updateDisplaySettings({
       replyBadgePlacement: 'assistant-actions',
       showNativeReplyBadge: false,
+      useEngineRunningIcon: false,
     });
     assert.deepEqual(saved, {
       replyBadgePlacement: 'assistant-actions',
       showNativeReplyBadge: false,
+      useEngineRunningIcon: false,
     });
     assert.ok(ctx1.emitted.some((e) => e.event === 'external-agent/driver-changed' && e.payload?.action === 'display-updated'));
 
@@ -2548,6 +2559,7 @@ test('registry display persistence reloads across restarts and survives driver c
     assert.deepEqual(svc2.getDisplaySettings(), {
       replyBadgePlacement: 'assistant-actions',
       showNativeReplyBadge: false,
+      useEngineRunningIcon: false,
     });
     assert.equal(svc2.getProviderOverrides().codex?.enabled, false);
     assert.deepEqual(svc2.driverOrder.slice(0, 2), ['claude', 'codex']);
