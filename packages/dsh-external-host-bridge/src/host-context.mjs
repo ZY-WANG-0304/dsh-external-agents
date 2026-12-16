@@ -57,9 +57,42 @@ function isDefaultGenericPersona(text) {
   return GENERIC_PERSONA_PATTERNS.some((pattern) => pattern.test(trimmed));
 }
 
-function shouldSkipSection(name, bridgedDshNames) {
+const MCP_RESOURCE_TOOL_NAMES = [
+  'list_mcp_resources',
+  'list_mcp_resource_templates',
+  'read_mcp_resource',
+];
+
+function normalizeMcpServerKey(name) {
+  return String(name || '').trim().toLowerCase().replace(/[^a-z0-9]/g, '_');
+}
+
+function collectBridgedMcpServers(bridgedDshNames) {
+  const servers = new Set();
+  for (const name of bridgedDshNames) {
+    if (typeof name !== 'string' || !name.startsWith('mcp__')) continue;
+    const rest = name.slice('mcp__'.length);
+    const sepIdx = rest.indexOf('__');
+    if (sepIdx > 0) {
+      const normalized = normalizeMcpServerKey(rest.slice(0, sepIdx));
+      if (normalized) servers.add(normalized);
+    }
+  }
+  return servers;
+}
+
+function shouldSkipSection(name, bridgedDshNames, bridgedMcpServers) {
   if (!name || SKIPPED_SECTION_NAMES.has(name)) return true;
   if (name === PERSONA_PREFIX_SECTION || name === PERSONA_SUFFIX_SECTION) return true;
+  if (name === 'mcp-resource-servers') {
+    return !MCP_RESOURCE_TOOL_NAMES.some((toolName) => bridgedDshNames.has(toolName));
+  }
+  if (name.startsWith('mcp:')) {
+    let rawServerName = name.slice('mcp:'.length);
+    if (rawServerName.endsWith(':tools')) rawServerName = rawServerName.slice(0, -':tools'.length);
+    const serverKey = normalizeMcpServerKey(rawServerName);
+    return !serverKey || !bridgedMcpServers.has(serverKey);
+  }
   if (name.startsWith('tool:')) {
     const toolKey = name.slice('tool:'.length);
     // Keep tool-specific sections only if that tool (or a matching prefix like `schedule_` / `goal_`) is bridged.
@@ -116,6 +149,7 @@ async function collectPresetAndPluginGuidance(hostCtx, parentAgent, toolStep, br
       ...(modelSelection ? { modelSelection } : {}),
       ...(toolStep ? { toolStep } : {}),
     });
+    const bridgedMcpServers = collectBridgedMcpServers(bridgedDshNames);
     const personaParts = [];
     const extraSections = [];
     for (const section of assembly?.sections || []) {
@@ -134,7 +168,7 @@ async function collectPresetAndPluginGuidance(hostCtx, parentAgent, toolStep, br
         }
         continue;
       }
-      if (!shouldSkipSection(section.name, bridgedDshNames)) {
+      if (!shouldSkipSection(section.name, bridgedDshNames, bridgedMcpServers)) {
         extraSections.push({
           name: section.name,
           text: truncateText(trimmed, 1200),
@@ -234,15 +268,13 @@ export async function buildDshHostEnvironmentBlock(params) {
   ];
 
   if (mcpBridged && bridgedTools.length > 0) {
-    const toolNamesPreview = bridgedTools.map((t) => t.name).join(', ');
     if (turnContext.planMode) {
       lines.push(
-        `- Plan mode is active: inspect and produce a concrete plan without mutating files or host state. Only read-only \`${mcpServerName}\` host tools are available during planning: ${toolNamesPreview}.`,
+        `- Plan mode is active: inspect and produce a concrete plan without mutating files or host state. Only read-only \`${mcpServerName}\` host tools are exposed during planning.`,
       );
     } else {
       lines.push(
         `- Use the \`${mcpServerName}\` MCP server for DSH host operations (plugins, skills, schedules, goals, subagents, user-installed DSH plugin tools, etc.) instead of manually editing \`~/.dsh\` configuration files.`,
-        `- Available \`${mcpServerName}\` host tools for this turn: ${toolNamesPreview}.`,
       );
     }
   } else if (turnContext.planMode) {
@@ -279,7 +311,7 @@ export async function buildDshHostEnvironmentBlock(params) {
         ? `Available DSH skills (load via \`${mcpServerName}\` tool \`${skillMcpName}\`, e.g. \`dsh-doc\` for DSH documentation):`
         : 'Available DSH skills:',
     );
-    for (const skill of skills.slice(0, 30)) {
+    for (const skill of skills) {
       lines.push(skill.description ? `- ${skill.name}: ${skill.description}` : `- ${skill.name}`);
     }
   }
