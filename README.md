@@ -76,7 +76,7 @@ Open **Harness Bridge** in the composer to preview host context and choose which
 ## Quick Start
 
 1. Install [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness#run-from-npm) `>=0.3.0-rc.1 <0.4.0` (tested on `0.3.0-rc.2`) and sign in to a local CLI (`codex`, `claude`, or `agy`).
-2. Install `dsh-external-agents` from **Plugins** and restart your profile.
+2. Install and enable `dsh-external-agents` in **Plugins**, then restart your DSH profile.
 3. Open a workspace and choose an engine beside the model picker.
 
 [Manual setup](./docs/usage.md#install-the-bundle) · [Permissions](./docs/usage.md#permission--mode-mapping) · [Development and testing](./docs/development.md)

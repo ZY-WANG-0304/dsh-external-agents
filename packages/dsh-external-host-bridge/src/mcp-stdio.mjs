@@ -81,12 +81,18 @@ stdin.on('line', async (line) => {
       const listed = await requestHost({ op: 'list_tools' });
       result = { tools: Array.isArray(listed?.tools) ? listed.tools : [] };
     } else if (msg.method === 'tools/call') {
-      if (typeof params.name !== 'string' || !params.name) {
+      // agy may encode the entire argument object as JSON. Decode once only.
+      let args = params.arguments === undefined ? {} : params.arguments;
+      if (typeof args === 'string') {
+        try { args = JSON.parse(args); } catch { args = null; }
+      }
+      const validName = typeof params.name === 'string' && params.name.length > 0;
+      if (!validName || !args || typeof args !== 'object' || Array.isArray(args)) {
         process.stdout.write(
           JSON.stringify({
             jsonrpc: '2.0',
             id,
-            error: { code: -32602, message: 'Invalid tool name' },
+            error: { code: -32602, message: validName ? 'Tool arguments must be an object' : 'Invalid tool name' },
           }) + '\n',
         );
         return;
@@ -95,7 +101,7 @@ stdin.on('line', async (line) => {
         const value = await requestHost({
           op: 'call_tool',
           name: params.name,
-          args: params.arguments ?? {},
+          args,
         });
         result = normalizeCallResult(value);
       } catch (error) {

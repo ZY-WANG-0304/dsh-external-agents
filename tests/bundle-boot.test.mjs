@@ -100,6 +100,69 @@ const DSH_MODULES_DIR =
   '/Applications/DeepSeek Harness.app/Contents/Resources/app.asar/dsh/node_modules';
 const DSH_INSTALL_ANCHOR = resolve(DSH_MODULES_DIR, '..', 'package.json');
 
+test('live enable preserves the native loop and mounts only the restart notice', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'dsh-live-enable-'));
+  const dir = join(home, 'profiles', 'live');
+  const previous = process.env.DSH_HOME;
+  process.env.DSH_HOME = home;
+  const linked = resolveLinkedSuite(dir);
+  try {
+    mkdirSync(dir, { recursive: true });
+    initProfile(dir, ['@deepseek-ai/dsh-base']);
+    linkSuiteIntoProfile(dir);
+    const root = join(dir, 'cordis.yml');
+    writeFileSync(root, '[]\n');
+    const loaded = loadProfileDirectory('dsh', dir, DSH_INSTALL_ANCHOR);
+    const profile = {
+      name: 'live', dir, home, cwd: home, installAnchor: DSH_INSTALL_ANCHOR,
+      patchPath: join(dir, 'cordis.patch.yml'), telemetryDisabledEnv: '1', overlays: [],
+      overlayPaths: [], managedBundles: [],
+      startedBundles: loaded.layers.map(layer => layer.packageName),
+    };
+    const resolution = await createRuntimeResolution({ installAnchor: DSH_INSTALL_ANCHOR, profile: loaded, home });
+    const ready = new Set();
+    const ctx = await boot('dsh', root, readProfilePatches('dsh', profile), async host => {
+      host.provide('profileContext', profile);
+      host.provide('cmdlineArgs', new Map());
+      host.provide('appReady', { onReady(fn) { ready.add(fn); return () => ready.delete(fn); } });
+      await host.plugin(PluginPackages, { resolution }).await();
+    });
+    try {
+      for (const fn of ready) fn();
+      assert.ok(ctx.get('hmr'));
+      const row = id => [...ctx.loader.entries()].find(entry => entry.options.id === id);
+      const nativeId = row('agent-loop').fiber.uid;
+      const result = await ctx.pluginManager.setBundleEnabled('dsh-external-agents', true);
+      assert.equal(result.application, 'applied');
+      const checkPending = () => {
+        assert.equal(row('agent-loop').fiber.uid, nativeId);
+        assert.ok(row('external-restart-notice').fiber);
+        assert.ok(row('hybrid-agent-loop').disabled);
+        assert.equal(ctx.get('externalAgents'), undefined);
+        assert.equal(ctx.get('externalHostBridge'), undefined);
+      };
+      checkPending();
+      await ctx.hmr.runExclusive(() => ctx.hmr.reconcileProfile());
+      checkPending();
+      const manual = await ctx.pluginManager.setPluginEnabled(row('hybrid-agent-loop').id, true);
+      assert.equal(manual.application, 'applied');
+      assert.equal(row('agent-loop').fiber.uid, nativeId);
+      assert.equal(ctx.get('externalAgents'), undefined);
+      assert.ok(row('external-restart-notice').fiber);
+      await ctx.pluginManager.setBundleEnabled('dsh-external-agents', false);
+      assert.equal(row('external-restart-notice'), undefined);
+      assert.equal(row('agent-loop').fiber.uid, nativeId);
+    } finally {
+      await ctx.fiber.dispose();
+    }
+  } finally {
+    linked.deregister();
+    if (previous === undefined) delete process.env.DSH_HOME;
+    else process.env.DSH_HOME = previous;
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test('DSH app-boot loads dsh-external-agents over @deepseek-ai/dsh-base without conflict', async () => {
   const tempRoot = mkdtempSync(join(tmpdir(), 'dsh-bundle-boot-'));
   const home = join(tempRoot, 'dsh-home');
@@ -165,6 +228,9 @@ test('DSH app-boot loads dsh-external-agents over @deepseek-ai/dsh-base without 
     );
 
     try {
+      const notice = [...ctx.loader.entries()].find(entry => entry.options.id === 'external-restart-notice');
+      assert.ok(notice.disabled);
+      assert.equal(notice.fiber, undefined);
       assert.ok(ctx.get('externalAgents'), 'externalAgents service should be mounted');
       assert.ok(ctx.get('externalHostBridge'), 'externalHostBridge service should be mounted');
       assert.ok(ctx.get('agentLoop'), 'hybrid agentLoop service should be mounted');

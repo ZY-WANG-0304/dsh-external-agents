@@ -1318,6 +1318,12 @@ var AgentLoop = class extends Service {
 	modelProjectionHandle;
 	inboxProjectionHandle;
 	constructor(ctx, { agents, maxParallelToolCalls, driverOrder }) {
+		// A manual row toggle can override disabled: !!js before the first restart.
+		// Leave the native loop in charge. Service registers immediately in super().
+		const started = ctx.get("profileContext")?.startedBundles;
+		if (started && !started.includes("dsh-external-agents") && ctx.get("agentLoop")) {
+			return {};
+		}
 		super(ctx, "agentLoop");
 		if (agents && (!Array.isArray(agents) || agents.length > 0)) ctx.logger.warn("agent-loop.agents is deprecated and ignored. Create and resume Agents through ctx.agents.");
 		this.config = { maxParallelToolCalls, driverOrder };

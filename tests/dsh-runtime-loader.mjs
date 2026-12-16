@@ -5,7 +5,7 @@
  * `DSH_MODULES_DIR`).
  */
 
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { join, resolve as resolvePath } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -50,7 +50,7 @@ export function resolve(specifier, context, nextResolve) {
       const pkgDir = join(dshModulesDir, pkgName);
       const entry = resolvePackageEntry(pkgDir, subpath);
       if (entry && existsSync(entry)) {
-        return { url: pathToFileURL(entry).href, shortCircuit: true };
+        return { url: pathToFileURL(realpathSync(entry)).href, shortCircuit: true };
       }
     }
   }
