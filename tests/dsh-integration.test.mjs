@@ -1254,9 +1254,19 @@ test('dsh_host dynamically bridges Preset/custom tools, skips minimal preset, ex
         text: 'SHOULD_NOT_LEAK_UNBRIDGED_MCP',
       });
       ctx.systemPrompt.section({
+        name: 'mcp:unbridged-server:tools',
+        order: 36.5,
+        text: 'SHOULD_NOT_LEAK_UNBRIDGED_MCP_TOOLS',
+      });
+      ctx.systemPrompt.section({
         name: 'mcp:open-motion',
         order: 37,
         text: 'Use open-motion MCP for animation tasks.',
+      });
+      ctx.systemPrompt.section({
+        name: 'mcp:open-motion:tools',
+        order: 37.5,
+        text: 'On-demand tools from MCP server open-motion: render_scene',
       });
       ctx.systemPrompt.section({
         name: 'mcp-resource-servers',
@@ -1379,8 +1389,10 @@ test('dsh_host dynamically bridges Preset/custom tools, skips minimal preset, ex
       assert.match(driverACalls[0].systemPromptAppend, /custom:release-policy/);
       assert.match(driverACalls[0].systemPromptAppend, /Use session_search to inspect past DSH sessions/);
       assert.match(driverACalls[0].systemPromptAppend, /Use open-motion MCP for animation tasks/);
+      assert.match(driverACalls[0].systemPromptAppend, /On-demand tools from MCP server open-motion: render_scene/);
       assert.match(driverACalls[0].systemPromptAppend, /Use list_mcp_resources to inspect MCP resource servers/);
       assert.doesNotMatch(driverACalls[0].systemPromptAppend, /SHOULD_NOT_LEAK_UNBRIDGED_MCP/);
+      assert.doesNotMatch(driverACalls[0].systemPromptAppend, /SHOULD_NOT_LEAK_UNBRIDGED_MCP_TOOLS/);
       assert.doesNotMatch(driverACalls[0].systemPromptAppend, /SHOULD_NOT_LEAK_EXCLUDED_BASH_DOC/);
       assert.doesNotMatch(driverACalls[0].systemPromptAppend, /SHOULD_NOT_LEAK_PTC_ONLY/);
       assert.doesNotMatch(driverACalls[0].systemPromptAppend, /SHOULD_NOT_LEAK_PTC_SDK/);
@@ -1413,6 +1425,7 @@ test('dsh_host dynamically bridges Preset/custom tools, skips minimal preset, ex
       );
       assert.doesNotMatch(driverACalls[2].systemPromptAppend, /during planning:/);
       assert.doesNotMatch(driverACalls[2].systemPromptAppend, /Use open-motion MCP for animation tasks/);
+      assert.doesNotMatch(driverACalls[2].systemPromptAppend, /On-demand tools from MCP server open-motion: render_scene/);
       assert.doesNotMatch(driverACalls[2].systemPromptAppend, /Use list_mcp_resources to inspect MCP resource servers/);
       assert.equal(readCliBinding(handle.agent.session)?.planMode, true);
 
@@ -1840,6 +1853,11 @@ test('registry validates iconUrl/iconSvg caps, external-driver accepts notice te
         text: 'MCP_SERVER_GUIDANCE_SHOULD_BE_OMITTED_WITHOUT_MCP',
       });
       ctx.systemPrompt.section({
+        name: 'mcp:open-motion:tools',
+        order: 51.5,
+        text: 'MCP_SERVER_TOOLS_CATALOG_SHOULD_BE_OMITTED_WITHOUT_MCP',
+      });
+      ctx.systemPrompt.section({
         name: 'mcp-resource-servers',
         order: 52,
         text: 'MCP_RESOURCE_GUIDANCE_SHOULD_BE_OMITTED_WITHOUT_MCP',
@@ -1917,6 +1935,10 @@ test('registry validates iconUrl/iconSvg caps, external-driver accepts notice te
       assert.ok(
         !capturedSystemAppend.includes('MCP_SERVER_GUIDANCE_SHOULD_BE_OMITTED_WITHOUT_MCP'),
         'Unbridged mcp:* section should not leak when mcpServers is false',
+      );
+      assert.ok(
+        !capturedSystemAppend.includes('MCP_SERVER_TOOLS_CATALOG_SHOULD_BE_OMITTED_WITHOUT_MCP'),
+        'Unbridged mcp:*:tools section should not leak when mcpServers is false',
       );
       assert.ok(
         !capturedSystemAppend.includes('MCP_RESOURCE_GUIDANCE_SHOULD_BE_OMITTED_WITHOUT_MCP'),

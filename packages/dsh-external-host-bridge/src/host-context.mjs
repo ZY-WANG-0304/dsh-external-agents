@@ -88,7 +88,9 @@ function shouldSkipSection(name, bridgedDshNames, bridgedMcpServers) {
     return !MCP_RESOURCE_TOOL_NAMES.some((toolName) => bridgedDshNames.has(toolName));
   }
   if (name.startsWith('mcp:')) {
-    const serverKey = normalizeMcpServerKey(name.slice('mcp:'.length));
+    let rawServerName = name.slice('mcp:'.length);
+    if (rawServerName.endsWith(':tools')) rawServerName = rawServerName.slice(0, -':tools'.length);
+    const serverKey = normalizeMcpServerKey(rawServerName);
     return !serverKey || !bridgedMcpServers.has(serverKey);
   }
   if (name.startsWith('tool:')) {
