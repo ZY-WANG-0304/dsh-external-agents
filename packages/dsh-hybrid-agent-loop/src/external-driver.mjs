@@ -1018,7 +1018,14 @@ export async function executeExternalCliTurn(params) {
     };
 
     signal.throwIfAborted();
-    const runDriverTurn = async ({ promptText, externalSessionId, forkFromId, forkTurnId }) => {
+    const canFallbackFromFork = () =>
+      canForkBinding &&
+      !signal.aborted &&
+      !hasAssistantOutput &&
+      !activeStream &&
+      activeTools.size === 0;
+
+    const runDriverTurn = async ({ promptText, externalSessionId, forkFromId, forkTurnId, allowFallback = false }) => {
       signal.throwIfAborted();
       const turnHandle = driver.startTurn(
         {
@@ -1064,6 +1071,8 @@ export async function executeExternalCliTurn(params) {
         await (turnHandle?.done ?? turnHandle);
         attemptCompleted = true;
       } finally {
+        const willFallback = !attemptCompleted && allowFallback && canFallbackFromFork();
+        if (!attemptCompleted && !willFallback) agent.phase.externalFailed = true;
         onSteerReady?.(null);
         if (canAbort) signal.removeEventListener('abort', abort);
         if (attemptLive) await attemptLive.finish(attemptCompleted);
@@ -1078,15 +1087,10 @@ export async function executeExternalCliTurn(params) {
           externalSessionId: canResumeBinding ? existingBinding.externalSessionId : undefined,
           forkFromId: forkFromSessionId,
           forkTurnId: forkAtTurnId,
+          allowFallback: true,
         });
       } catch (forkError) {
-        const canFallbackFromFork =
-          canForkBinding &&
-          !signal.aborted &&
-          !hasAssistantOutput &&
-          !activeStream &&
-          activeTools.size === 0;
-        if (!canFallbackFromFork) {
+        if (!canFallbackFromFork()) {
           throw forkError;
         }
         deferBindingPersist = false;
@@ -1099,6 +1103,7 @@ export async function executeExternalCliTurn(params) {
           externalSessionId: undefined,
           forkFromId: undefined,
           forkTurnId: undefined,
+          allowFallback: false,
         });
       }
       completed = true;

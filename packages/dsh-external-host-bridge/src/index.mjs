@@ -697,6 +697,7 @@ export class ExternalHostBridgeService extends Service {
         planMode: Boolean(turnContext.planMode),
       });
       const includeHistoryTool =
+        Boolean(toolStep) &&
         shouldBridgeTool(SESSION_HISTORY_TOOL_NAME, {
           ...this.config,
           excludeTools: mergedExcludeTools,

@@ -1654,11 +1654,9 @@ test('Native fork routing: forkAtTurn truncates mid-session rewind, tip-only for
       const codexRewindSeq = codexParentEvents.find(ev => ev.type === 'turn/end' && ev.data?.turn === 1)?.seq;
       assert.equal(typeof codexRewindSeq, 'number');
       const codexChildId = SessionId('native-fork-codex-child');
-      const codexChild = await ctx.agents.create({
-        sessionId: codexChildId,
-        seed: buildForkSeed(codexParentEvents, codexRewindSeq),
-        inheritedEventCount: SessionLogOffset(codexRewindSeq + 1),
-        meta: { cwd: workspaceDir, isSeeded: true },
+      const codexChildData = await codexParent.agent.session.readonlyView().fork(codexChildId, { at: codexRewindSeq });
+      const codexChild = await ctx.agents.createFromData(codexChildData, {
+        mode: 'create',
         agentOptions: { provider: 'local-codex-fork', model: 'default' },
       });
       codexChild.agent.followup(userTextMessage('Branch after Turn 1'));
@@ -1674,11 +1672,9 @@ test('Native fork routing: forkAtTurn truncates mid-session rewind, tip-only for
       // --- Scenario B: Native fork failure automatically falls back to fresh thread + handoff ---
       failNextCodexFork = true;
       const codexFallbackId = SessionId('native-fork-codex-fallback');
-      const codexFallback = await ctx.agents.create({
-        sessionId: codexFallbackId,
-        seed: buildForkSeed(codexParent.agent.session.snapshotEvents(), codexRewindSeq),
-        inheritedEventCount: SessionLogOffset(codexRewindSeq + 1),
-        meta: { cwd: workspaceDir, isSeeded: true },
+      const codexFallbackData = await codexParent.agent.session.readonlyView().fork(codexFallbackId, { at: codexRewindSeq });
+      const codexFallback = await ctx.agents.createFromData(codexFallbackData, {
+        mode: 'create',
         agentOptions: { provider: 'local-codex-fork', model: 'default' },
       });
       codexFallback.agent.followup(userTextMessage('Fallback branch question'));
@@ -1713,11 +1709,9 @@ test('Native fork routing: forkAtTurn truncates mid-session rewind, tip-only for
       // C1. Tip fork (parent has NOT advanced past Turn 1) -> native `--fork-session`
       const claudeTipEvents = claudeParent.agent.session.snapshotEvents();
       const claudeTipSeq = claudeTipEvents[claudeTipEvents.length - 1].seq;
-      const claudeTipChild = await ctx.agents.create({
-        sessionId: SessionId('native-fork-claude-tip'),
-        seed: buildForkSeed(claudeTipEvents, claudeTipSeq),
-        inheritedEventCount: SessionLogOffset(claudeTipSeq + 1),
-        meta: { cwd: workspaceDir, isSeeded: true },
+      const claudeTipData = await claudeParent.agent.session.readonlyView().fork(SessionId('native-fork-claude-tip'), { at: claudeTipSeq });
+      const claudeTipChild = await ctx.agents.createFromData(claudeTipData, {
+        mode: 'create',
         agentOptions: { provider: 'local-claude-fork', model: 'default' },
       });
       claudeTipChild.agent.followup(userTextMessage('Side chat at tip'));
@@ -1731,11 +1725,9 @@ test('Native fork routing: forkAtTurn truncates mid-session rewind, tip-only for
       // C2. Parent advances to Turn 2; a child forked from Turn 1 MUST NOT tip-fork (would leak Turn 2)
       claudeParent.agent.followup(userTextMessage('Claude Turn 2 secret'));
       await claudeParent.agent.whenIdle();
-      const claudeMidChild = await ctx.agents.create({
-        sessionId: SessionId('native-fork-claude-mid'),
-        seed: buildForkSeed(claudeTipEvents, claudeTipSeq),
-        inheritedEventCount: SessionLogOffset(claudeTipSeq + 1),
-        meta: { cwd: workspaceDir, isSeeded: true },
+      const claudeMidData = await claudeParent.agent.session.readonlyView().fork(SessionId('native-fork-claude-mid'), { at: claudeTipSeq });
+      const claudeMidChild = await ctx.agents.createFromData(claudeMidData, {
+        mode: 'create',
         agentOptions: { provider: 'local-claude-fork', model: 'default' },
       });
       claudeMidChild.agent.followup(userTextMessage('Rewound branch question'));
