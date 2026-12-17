@@ -15,7 +15,7 @@
 [![DSH](https://img.shields.io/badge/DeepSeek%20Harness-0.3.x-111827)](https://github.com/deepseek-ai/deepseek-harness#run-from-npm)
 [![Node.js](https://img.shields.io/badge/node-%3E%3D22-339933)](https://nodejs.org/)
 
-[功能演示](#功能演示) · [快速开始](#快速开始) · [使用指南](./docs/usage.md) · [开发驱动](./docs/build-a-driver.md)
+[功能演示](#功能演示) · [快速开始](#快速开始) · [搭配 T3 Inbox](#搭配-t3-inbox) · [使用指南](./docs/usage.md) · [开发驱动](./docs/build-a-driver.md)
 
 </div>
 
@@ -70,13 +70,17 @@
 [导入命令行会话历史](./docs/usage.md#import-sessions)时，可以将关联的 Git 工作树归到同一项目下。每个会话仍使用原来的工作目录。
 
 <p align="center">
-  <img src="./docs/images/session-import.png" alt="三个 Atlas 工作树和独立 docs 项目中的示例会话" width="920" />
+  <img src="./docs/images/session-import.png" alt="导入外部会话：Codex、Claude Code、Antigravity 三家 provider 同时可选，项目与会话按目录列出，同目录的工作树归到同一项目" width="920" />
 </p>
 
 ## 快速开始
 
+`release/0.3.x` 面向 DSH 0.3.x。使用 DSH 0.2.x 请看 [main 分支](https://github.com/ZY-WANG-0304/dsh-external-agents/tree/main)。
+
+当前分支支持原生会话分叉。切换引擎或无法原生分叉时，插件按预算传递上下文（默认上限 16,000 tokens，可在「外部智能体」设置中调整）。启用历史工具后，智能体还可以按需查阅更早的对话。这些功能尚未包含在 `0.3.0-alpha.1` 中。
+
 1. 安装 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness#run-from-npm) `>=0.3.0-rc.1 <0.4.0`（已验证 `0.3.0-rc.2`），并登录本地命令行工具（`codex`、`claude` 或 `agy`）。
-2. 在**插件**中安装并启用 `dsh-external-agents`，然后重启当前 DSH Profile。
+2. 在**插件**中选择 `dsh-external-agents` 的 `0.3.0-alpha.1` 预发布版（npm `next`），启用后重启当前 DSH Profile。若只能选择 `latest`（目前为 `0.2.0`），请改用[手动安装](./docs/usage.md#install-the-bundle)。
 3. 打开工作区，在模型选择器旁选择引擎。
 
 [手动安装](./docs/usage.md#install-the-bundle) · [权限与模式](./docs/usage.md#permission--mode-mapping) · [开发与测试](./docs/development.md)
@@ -92,8 +96,34 @@
 
 你可以为其他命令行工具[开发驱动](./docs/build-a-driver.md)，也可以[添加会话导入器](./docs/development.md#add-a-session-importer)。
 
+## 搭配 T3 Inbox
+
+**T3 Code 体验（50%）。**
+
+<p align="center">
+  <img src="./docs/images/t3-inbox-new-session.png" alt="新会话页：左侧栏按注意力列出会话，其中一条停在待批准；输入区显示 Codex + Harness 工具" width="920" />
+</p>
+
+T3 Code 最抓人的不是界面，而是它把注意力放在会话之上：后台在跑的线程不占你的视线，只有需要你拍板时才浮上来。这个模型在 DSH 上可以由两个插件拼出来——**本插件决定「谁来跑」**，Codex、Claude Code、Antigravity 或你自己的 CLI，都跑在你的机器、你的仓库里；**[T3 Inbox](https://github.com/tungloong/dsh-t3-inbox) 决定「谁在等你」**（社区插件，MIT，与 T3 Code 官方无关），它接管左侧栏，按注意力分成置顶、收件箱、运行中、已收尾、已暂缓。
+
+外部智能体跑的就是 DSH 的普通会话，运行态和待交互由宿主统一上报，所以两者能严丝合缝地拼上：
+
+| 正在发生 | 它出现在哪 |
+| --- | --- |
+| Codex 在后台改三个仓库 | 运行中，折成一条 |
+| 停下来等你批准或回答 | 收件箱，「待批准 / 待输入」 |
+| 跑完你还没看 | 收件箱，「完成」未读 |
+| 看过了，暂时不管 | 收尾 / 暂缓 |
+
+一台电脑、几个仓库、十几个智能体，视野里只剩**此刻需要你的事**。随时可在设置里切回原生「工作区视图」。
+
+<p align="center">
+  <img src="./docs/images/t3-inbox-running.png" alt="运行中：Codex 在后台连续调用工具，侧栏把它折进运行中分区并显示耗时，主区滚动与阅读不被打断" width="920" />
+</p>
+
 ## 更多 DSH 插件
 
+- **[T3 Inbox](https://github.com/tungloong/dsh-t3-inbox)** 把侧栏换成注意力收件箱，和本插件搭配接近 T3 Code 的单机体验（见上一节）。
 - [Yi Agent](https://github.com/ZY-WANG-0304/dsh-external-agent-yi) 将 Yi Agent 接入 DSH。
 - [Turn Rollback](https://github.com/ZY-WANG-0304/dsh-turn-rollback) 按对话轮次回滚会话和工作区文件。
 - [Bundle Presets](https://github.com/ZY-WANG-0304/dsh-bundle-presets) 保存插件组合，方便下次一键应用。
