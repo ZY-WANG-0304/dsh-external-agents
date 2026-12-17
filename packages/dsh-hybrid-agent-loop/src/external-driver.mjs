@@ -606,7 +606,6 @@ export async function executeExternalCliTurn(params) {
     : undefined;
 
   let stepNumber = params.step ?? 1;
-  let live;
   let stepOpen = false;
   let turnClosed = false;
   let requestHeaderLogged = params.requestHeaderLogged;
@@ -1162,7 +1161,6 @@ export async function executeExternalCliTurn(params) {
     throw error;
   } finally {
     turnClosed = true;
-    live?.close();
     onSteerReady?.(null);
     await contributions.cleanup();
   }
