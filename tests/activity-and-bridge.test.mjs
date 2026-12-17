@@ -6,6 +6,15 @@ import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import test from 'node:test';
 import { importBatches } from '../packages/dsh-external-session-import/import-history.mjs';
+import {
+  buildBudgetedHandoff,
+  computeHandoffCharBudget,
+  truncateHeadTail,
+} from '../packages/dsh-hybrid-agent-loop/src/handoff-budget.mjs';
+import {
+  SESSION_HISTORY_TOOL_NAME,
+  executeSessionHistoryTool,
+} from '../packages/dsh-external-host-bridge/src/session-history-tool.mjs';
 import { fileURLToPath } from 'node:url';
 import { acpActivity, createAntigravityDriver } from '../packages/dsh-external-agent-providers/src/drivers/antigravity.mjs';
 import { claudeActivity, createClaudeDriver } from '../packages/dsh-external-agent-providers/src/drivers/claude.mjs';
@@ -2490,6 +2499,10 @@ test('registry display persistence reloads across restarts and survives driver c
       .replace(
         "from './runtime-kit.mjs';",
         `from ${JSON.stringify(new URL('../packages/dsh-hybrid-agent-loop/src/runtime-kit.mjs', import.meta.url).href)};`,
+      )
+      .replace(
+        "from './handoff-budget.mjs';",
+        `from ${JSON.stringify(new URL('../packages/dsh-hybrid-agent-loop/src/handoff-budget.mjs', import.meta.url).href)};`,
       );
     const modPath = join(tempRoot, 'registry-stubbed.mjs');
     writeFileSync(modPath, stubbedSrc, 'utf8');
@@ -2535,6 +2548,9 @@ test('registry display persistence reloads across restarts and survives driver c
       showNativeReplyBadge: true,
       useEngineRunningIcon: true,
     });
+    assert.deepEqual(svc1.getHandoffSettings(), { maxTokens: 16000 });
+    assert.deepEqual(svc1.updateHandoffSettings({ maxTokens: 32000 }), { maxTokens: 32000 });
+    assert.ok(ctx1.emitted.some((e) => e.event === 'external-agent/driver-changed' && e.payload?.action === 'handoff-updated'));
 
     const saved = svc1.updateDisplaySettings({
       replyBadgePlacement: 'assistant-actions',
@@ -2561,6 +2577,7 @@ test('registry display persistence reloads across restarts and survives driver c
       showNativeReplyBadge: false,
       useEngineRunningIcon: false,
     });
+    assert.deepEqual(svc2.getHandoffSettings(), { maxTokens: 32000 });
     assert.equal(svc2.getProviderOverrides().codex?.enabled, false);
     assert.deepEqual(svc2.driverOrder.slice(0, 2), ['claude', 'codex']);
   } finally {
@@ -2686,5 +2703,283 @@ test('restart client requests one localized native success toast on activation',
       contextMenus: { notify: (...args) => notices.push(args) },
     });
     assert.deepEqual(notices, [[expected, true]]);
+  }
+});
+
+test('buildBudgetedHandoff preserves complete turns, tool activities, first intent, recent turns, and omission pointers', () => {
+  const messages = [];
+  const nodes = [];
+  let seq = 1;
+  const push = (msg) => {
+    nodes.push(seq);
+    messages.push(msg);
+    seq += 1;
+  };
+
+  // Turn 1 (initial user intent + tool activity)
+  push({ role: 'user', content: [{ type: 'text', text: 'Initial goal: refactor auth middleware cleanly' }] });
+  push({
+    role: 'assistant',
+    content: [
+      { type: 'reasoning', text: 'SECRET_REASONING_TRACE_SHOULD_NOT_APPEAR' },
+      { type: 'text', text: 'Inspecting auth.ts first.' },
+      { type: 'tool-call', id: 'tc_1', name: 'edit_file', arguments: JSON.stringify({ path: 'src/auth.ts', text: 'update' }) },
+    ],
+  });
+  push({
+    role: 'tool',
+    callId: 'tc_1',
+    isError: false,
+    content: [{ type: 'text', text: 'Updated src/auth.ts (+12 -4)' }],
+  });
+
+  // Runtime-context message must be ignored
+  push({ role: 'user', source: { kind: 'runtime-context' }, content: [{ type: 'text', text: 'RUNTIME_NOISE' }] });
+
+  // Middle turns (Turns 2..6) with large text to trigger budget trimming
+  for (let turnIdx = 2; turnIdx <= 6; turnIdx += 1) {
+    push({ role: 'user', content: [{ type: 'text', text: `Middle turn ${turnIdx} request: ${'x'.repeat(500)}` }] });
+    push({ role: 'assistant', content: [{ type: 'text', text: `Middle turn ${turnIdx} reply: ${'y'.repeat(500)}` }] });
+  }
+
+  // Latest turn (Turn 7) with failing command activity
+  push({ role: 'user', content: [{ type: 'text', text: 'Run test suite now' }] });
+  push({
+    role: 'assistant',
+    content: [
+      { type: 'tool-call', id: 'tc_7', name: 'bash', arguments: JSON.stringify({ command: 'npm test' }) },
+      { type: 'text', text: 'One auth test failed on token expiry.' },
+    ],
+  });
+  push({
+    role: 'tool',
+    callId: 'tc_7',
+    isError: true,
+    content: [{ type: 'text', text: `FAIL auth.test.ts\n${'E'.repeat(2600)}\nExpected 401 got 200` }],
+  });
+
+  const fakeSession = {
+    surface: { nodes },
+    deriveMessages: () => messages,
+    snapshotEvents: () => [],
+  };
+
+  // Short budget forces omitting middle turns while keeping Turn 1 + Turn 7
+  const budgeted = buildBudgetedHandoff(fakeSession, {
+    maxChars: 2400,
+    maxToolOutputChars: 300,
+    historyToolAvailable: true,
+  });
+  assert.equal(budgeted.totalTurns, 7);
+  assert.ok(budgeted.omittedRanges.length > 0);
+  assert.match(budgeted.text, /Initial goal: refactor auth middleware cleanly/);
+  assert.match(budgeted.text, /\[edit_file \(ok\)\] path=src\/auth\.ts/);
+  assert.match(budgeted.text, /\[bash \(error\)\] command=npm test/);
+  assert.match(budgeted.text, /Expected 401 got 200/);
+  assert.match(budgeted.text, /Omitted turns? \d/);
+  assert.match(budgeted.text, new RegExp(SESSION_HISTORY_TOOL_NAME));
+  assert.doesNotMatch(budgeted.text, /SECRET_REASONING_TRACE_SHOULD_NOT_APPEAR/);
+  assert.doesNotMatch(budgeted.text, /RUNTIME_NOISE/);
+
+  // When historyToolAvailable is false, no tool call hint is emitted
+  const noHint = buildBudgetedHandoff(fakeSession, {
+    maxChars: 2400,
+    historyToolAvailable: false,
+  });
+  assert.doesNotMatch(noHint.text, new RegExp(SESSION_HISTORY_TOOL_NAME));
+
+  // Dynamic budget honors contextWindow & reservedChars
+  const smallBudget = computeHandoffCharBudget({ contextWindow: 16000, reservedChars: 4000 });
+  const largeBudget = computeHandoffCharBudget({ contextWindow: 200000, reservedChars: 1000 });
+  assert.ok(smallBudget < largeBudget);
+  // Tiny contextWindow with large reservedText respects window instead of clamping up to 1024 tokens
+  const exhaustedBudget = computeHandoffCharBudget({ contextWindow: 4096, reservedText: '中'.repeat(4000) });
+  assert.equal(exhaustedBudget, 0);
+  const trimmed = truncateHeadTail('HEAD_' + 'm'.repeat(300) + '_TAIL', 120);
+  assert.ok(trimmed.length <= 120);
+  assert.match(trimmed, /HEAD_[\s\S]*truncated[\s\S]*_TAIL/);
+
+  // Incremental handoff (`afterSeq`) preserves global 1-based turn numbers aligned with `dsh_session_history`
+  const incremental = buildBudgetedHandoff(fakeSession, {
+    afterSeq: 6, // after Turn 2
+    maxChars: 1600,
+    historyToolAvailable: true,
+  });
+  assert.ok(incremental.omittedRanges.length > 0);
+  assert.ok(incremental.omittedRanges[0].fromTurn >= 3, 'omitted fromTurn must be global turn index (>= 3)');
+  const recalledFromOmitted = executeSessionHistoryTool(fakeSession, {
+    fromTurn: incremental.omittedRanges[0].fromTurn,
+    toTurn: incremental.omittedRanges[0].toTurn,
+  });
+  assert.match(recalledFromOmitted.content[0].text, new RegExp(`Middle turn ${incremental.omittedRanges[0].fromTurn} request`));
+
+  // dsh_session_history reads omitted middle turns on demand
+  const recalled = executeSessionHistoryTool(fakeSession, { fromTurn: 2, toTurn: 3, includeToolResults: true });
+  assert.equal(recalled.isError, false);
+  assert.match(recalled.content[0].text, /Middle turn 2 request/);
+  assert.match(recalled.content[0].text, /Middle turn 3 reply/);
+  assert.doesNotMatch(recalled.content[0].text, /Middle turn 5 request/);
+});
+
+test('Codex and Claude drivers forward native fork parameters (thread/fork + lastTurnId, --fork-session)', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-ext-fork-drivers-'));
+  try {
+    // 1. Fake Codex app-server verifying `thread/fork` with `lastTurnId` and `turn_bound`
+    const codexLogPath = join(root, 'codex-fork.json');
+    const fakeCodex = join(root, 'fake-codex-fork.mjs');
+    writeFileSync(
+      fakeCodex,
+      `#!${process.execPath}
+import { writeFileSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+const calls = [];
+const rl = createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  calls.push({ method: msg.method, params: msg.params });
+  if (msg.method === 'initialize') {
+    process.stdout.write(JSON.stringify({ id: msg.id, result: {} }) + '\\n');
+  } else if (msg.method === 'thread/fork') {
+    process.stdout.write(JSON.stringify({ id: msg.id, result: { thread: { id: 'codex-forked-99' } } }) + '\\n');
+  } else if (msg.method === 'turn/start') {
+    writeFileSync(${JSON.stringify(codexLogPath)}, JSON.stringify(calls));
+    process.stdout.write(JSON.stringify({ id: msg.id, result: { turn: { id: 'turn-fork-1' } } }) + '\\n');
+    process.stdout.write(JSON.stringify({ method: 'item/agentMessage/delta', params: { itemId: 'm1', delta: 'forked ok' } }) + '\\n');
+    process.stdout.write(JSON.stringify({ method: 'turn/completed', params: { turn: { status: 'completed' } } }) + '\\n');
+  }
+});
+`,
+      { mode: 0o755 },
+    );
+    const codexDriver = createCodexDriver({ binaryPath: fakeCodex });
+    assert.equal(codexDriver.capabilities.fork, true);
+    assert.equal(codexDriver.capabilities.forkAtTurn, true);
+    const codexEvents = [];
+    await codexDriver.startTurn(
+      {
+        cwd: root,
+        permission: 'default',
+        prompt: 'Forked question',
+        forkFromSessionId: 'codex-parent-1',
+        forkAtTurnId: 'turn-parent-1',
+      },
+      { emit: (ev) => codexEvents.push(ev), request: async () => ({ supported: false }) },
+    ).done;
+    const codexCalls = JSON.parse(readFileSync(codexLogPath, 'utf8'));
+    const forkCall = codexCalls.find((c) => c.method === 'thread/fork');
+    assert.ok(forkCall, 'Codex driver must call thread/fork when forkFromSessionId is provided');
+    assert.equal(forkCall.params.threadId, 'codex-parent-1');
+    assert.equal(forkCall.params.lastTurnId, 'turn-parent-1');
+    assert.ok(codexEvents.some((e) => e.type === 'session_bound' && e.sessionId === 'codex-forked-99'));
+    assert.ok(codexEvents.some((e) => e.type === 'turn_bound' && e.turnId === 'turn-fork-1'));
+
+    // 2. Fake Claude CLI verifying `--resume <id> --fork-session`
+    const claudeLogPath = join(root, 'claude-fork.json');
+    const fakeClaude = join(root, 'fake-claude-fork.mjs');
+    writeFileSync(
+      fakeClaude,
+      `#!${process.execPath}
+import { writeFileSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+writeFileSync(${JSON.stringify(claudeLogPath)}, JSON.stringify({ argv: process.argv.slice(2) }));
+const rl = createInterface({ input: process.stdin });
+rl.on('line', () => {
+  process.stdout.write(JSON.stringify({ type: 'system', session_id: 'claude-forked-88' }) + '\\n');
+  process.stdout.write(JSON.stringify({ type: 'assistant', session_id: 'claude-forked-88', message: { content: [{ type: 'text', text: 'claude forked ok' }] } }) + '\\n');
+  process.stdout.write(JSON.stringify({ type: 'result', session_id: 'claude-forked-88', is_error: false }) + '\\n');
+  process.exit(0);
+});
+`,
+      { mode: 0o755 },
+    );
+    const claudeDriver = createClaudeDriver({ binaryPath: fakeClaude });
+    assert.equal(claudeDriver.capabilities.fork, true);
+    assert.equal(claudeDriver.capabilities.forkAtTurn, false);
+    const claudeEvents = [];
+    await claudeDriver.startTurn(
+      {
+        cwd: root,
+        permission: 'default',
+        prompt: 'Claude forked question',
+        forkFromSessionId: 'claude-parent-1',
+      },
+      { emit: (ev) => claudeEvents.push(ev), request: async () => ({ supported: false }) },
+    ).done;
+    const claudeCaptured = JSON.parse(readFileSync(claudeLogPath, 'utf8'));
+    const resumeIdx = claudeCaptured.argv.indexOf('--resume');
+    assert.ok(resumeIdx >= 0 && claudeCaptured.argv[resumeIdx + 1] === 'claude-parent-1');
+    assert.ok(claudeCaptured.argv.includes('--fork-session'));
+    assert.ok(claudeEvents.some((e) => e.type === 'session_bound' && e.sessionId === 'claude-forked-88'));
+
+    // 3. Fake Antigravity ACP server verifying `session/fork`
+    const agyLogPath = join(root, 'agy-fork.json');
+    const fakeAgy = join(root, 'fake-agy-fork.mjs');
+    writeFileSync(
+      fakeAgy,
+      `#!${process.execPath}
+import { writeFileSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+const calls = [];
+const rl = createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  calls.push({ method: msg.method, params: msg.params });
+  if (msg.method === 'initialize') {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {
+        protocolVersion: 1,
+        agentCapabilities: { loadSession: true, sessionCapabilities: { fork: {} } },
+      },
+    }) + '\\n');
+  } else if (msg.method === 'session/fork') {
+    // Replay historical session/update during fork; driver MUST suppress it via loadingHistory
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: { sessionId: 'agy-forked-77', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'STALE_REPLAY_SHOULD_NOT_EMIT' } } },
+    }) + '\\n');
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: { sessionId: 'agy-forked-77', modes: { availableModes: [{ id: 'default' }], currentModeId: 'default' } },
+    }) + '\\n');
+  } else if (msg.method === 'session/prompt') {
+    writeFileSync(${JSON.stringify(agyLogPath)}, JSON.stringify(calls));
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: { sessionId: 'agy-forked-77', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'agy forked ok' } } },
+    }) + '\\n');
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } }) + '\\n');
+  }
+});
+`,
+      { mode: 0o755 },
+    );
+    const agyDriver = createAntigravityDriver({ binaryPath: fakeAgy });
+    assert.equal(agyDriver.capabilities.fork, true);
+    assert.equal(agyDriver.capabilities.forkAtTurn, false);
+    const agyEvents = [];
+    await agyDriver.startTurn(
+      {
+        cwd: root,
+        permission: 'default',
+        prompt: 'Agy forked question',
+        forkFromSessionId: 'agy-parent-1',
+      },
+      { emit: (ev) => agyEvents.push(ev), request: async () => ({ supported: false }) },
+    ).done;
+    const agyCalls = JSON.parse(readFileSync(agyLogPath, 'utf8'));
+    const agyForkCall = agyCalls.find((c) => c.method === 'session/fork');
+    assert.ok(agyForkCall, 'Antigravity driver must call session/fork when forkFromSessionId is provided');
+    assert.equal(agyForkCall.params.sessionId, 'agy-parent-1');
+    assert.ok(agyEvents.some((e) => e.type === 'session_bound' && e.sessionId === 'agy-forked-77'));
+    assert.ok(!agyEvents.some((e) => e.type === 'text_delta' && String(e.text).includes('STALE_REPLAY_SHOULD_NOT_EMIT')));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
   }
 });
