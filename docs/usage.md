@@ -6,7 +6,7 @@
 
 ### Prerequisites
 - **DeepSeek Harness** `>=0.3.0-rc.1 <0.4.0` (Node.js `^22.13.0 || >=23.5.0`)
-- For session import on `main`, use Node.js `^22.13.0 || >=23.5.0` and install Git for automatic worktree detection.
+- For session import, install Git for automatic worktree detection.
 - At least one local CLI installed and signed in: `codex`, `claude`, or `agy`
 
 ### Install into a DSH Profile
@@ -16,7 +16,7 @@ Add `dsh-external-agents` to your DSH profile's `package.json` (or install direc
 ```json
 {
   "dependencies": {
-    "dsh-external-agents": "^0.3.0"
+    "dsh-external-agents": "0.3.0-alpha.1"
   },
   "dsh": {
     "profile": {
