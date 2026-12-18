@@ -1749,6 +1749,12 @@ test('settings.section & settings.section.icon render connected providers and po
     assert.equal(showNativeSwitch.props['aria-checked'], true);
 
     fetchCalls.length = 0;
+    await placementSelect.props.onChange({ target: { value: 'assistant-actions-start' } });
+    const placementStartCall = fetchCalls.find((c) => c.url === '/api/dsh-external-agents/config');
+    assert.ok(placementStartCall);
+    assert.deepEqual(JSON.parse(placementStartCall.init.body), { display: { replyBadgePlacement: 'assistant-actions-start' } });
+
+    fetchCalls.length = 0;
     await placementSelect.props.onChange({ target: { value: 'assistant-actions' } });
     const placementCall = fetchCalls.find((c) => c.url === '/api/dsh-external-agents/config');
     assert.ok(placementCall);
@@ -2372,6 +2378,13 @@ test('message Agent badge uses durable message routes and keeps historical attri
   assert.equal(render(1, 10), null, 'turnTail hides when placement is assistant-actions');
   assert.equal(renderTop(1, 10), null, 'turnTail top hides when placement is assistant-actions');
   assert.equal(renderAction('reply-1').props['data-dsh-message-agent'], 'codex');
+  assert.equal(renderAction('reply-1').props['data-placement'], 'end');
+  assert.equal(renderAction('reply-3').props['data-dsh-message-agent'], 'native');
+  props.driversStore.setDisplay({ replyBadgePlacement: 'assistant-actions-start', showNativeReplyBadge: true });
+  assert.equal(render(1, 10), null, 'turnTail hides when placement is assistant-actions-start');
+  assert.equal(renderTop(1, 10), null, 'turnTail top hides when placement is assistant-actions-start');
+  assert.equal(renderAction('reply-1').props['data-dsh-message-agent'], 'codex');
+  assert.equal(renderAction('reply-1').props['data-placement'], 'start');
   assert.equal(renderAction('reply-3').props['data-dsh-message-agent'], 'native');
   props.driversStore.setDisplay({ replyBadgePlacement: 'hidden', showNativeReplyBadge: true });
   assert.equal(render(1, 10), null);

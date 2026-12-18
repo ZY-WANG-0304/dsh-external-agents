@@ -29,7 +29,13 @@ window.__ModuleLoader__.load({
 
     const STYLE_TAG_ID = 'dsh-external-agent-providers/EngineIndicator.css';
     const EMPTY_DIRECTORY_SNAPSHOT = Object.freeze({ current: null, groups: [], status: 'idle' });
-    const VALID_REPLY_BADGE_PLACEMENTS = new Set(['turn-tail', 'turn-tail-top', 'assistant-actions', 'hidden']);
+    const VALID_REPLY_BADGE_PLACEMENTS = new Set([
+      'turn-tail',
+      'turn-tail-top',
+      'assistant-actions',
+      'assistant-actions-start',
+      'hidden',
+    ]);
     const DEFAULT_DISPLAY_SETTINGS = Object.freeze({
       replyBadgePlacement: 'turn-tail-top',
       useEngineRunningIcon: true,
@@ -117,6 +123,7 @@ window.__ModuleLoader__.load({
         'settings.replyBadge.placement.label': '显示位置',
         'settings.replyBadge.placement.turnTail': '回复底部（操作栏上方）',
         'settings.replyBadge.placement.turnTailTop': '回复尾部顶部（紧贴正文）',
+        'settings.replyBadge.placement.assistantActionsStart': '操作栏最前',
         'settings.replyBadge.placement.assistantActions': '操作栏末尾',
         'settings.replyBadge.placement.hidden': '不显示',
         'settings.replyBadge.showNative.label': '含原生 Harness',
@@ -176,7 +183,8 @@ window.__ModuleLoader__.load({
         'settings.replyBadge.placement.label': 'Badge placement',
         'settings.replyBadge.placement.turnTail': 'Turn tail bottom (above actions)',
         'settings.replyBadge.placement.turnTailTop': 'Turn tail top (below reply)',
-        'settings.replyBadge.placement.assistantActions': 'Action bar',
+        'settings.replyBadge.placement.assistantActionsStart': 'Action bar start',
+        'settings.replyBadge.placement.assistantActions': 'Action bar end',
         'settings.replyBadge.placement.hidden': 'Hidden',
         'settings.replyBadge.showNative.label': 'Include Harness',
         'settings.replyBadge.preview.external': 'External agent reply',
@@ -220,6 +228,7 @@ window.__ModuleLoader__.load({
       '.dsh-ext-turn-agent-sep{opacity:.5;flex:none}',
       '.dsh-ext-turn-agent-model{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;opacity:.85}',
       '.dsh-ext-action-agent{order:1;display:inline-flex;align-items:center;justify-content:center;flex:none;width:24px;height:24px;padding:4px;box-sizing:border-box;border:0;border-radius:4px;background:transparent;color:var(--dsw-alias-label-tertiary);cursor:default}',
+      '.dsh-ext-action-agent[data-placement="start"]{order:-1}',
       '.dsh-ext-action-agent:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary,#4d6bfe);outline-offset:2px}',
       '.dsh-ext-action-agent svg,.dsh-ext-action-agent img{width:16px;height:16px}',
       '.dsh-ext-engine-icon-native{color:var(--dsw-alias-label-primary,currentColor)}',
@@ -276,7 +285,7 @@ window.__ModuleLoader__.load({
       '.dsh-ext-settings-caps{display:flex;flex-wrap:wrap;gap:4px}',
       '.dsh-ext-settings-field{display:flex;flex-direction:column;gap:4px}',
       '.dsh-ext-settings-label{font-size:12px;line-height:18px;font-weight:500;color:var(--dsw-alias-label-primary)}',
-      '.dsh-ext-settings-input{width:100%;box-sizing:border-box;height:32px;padding:0 10px;border:0.5px solid var(--dsw-alias-border-l3,rgba(128,128,128,0.28));border-radius:var(--dsw-radius-sm,8px);background:var(--dsw-alias-bg-primary,transparent);color:var(--dsw-alias-label-primary);font-size:12.5px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;outline:none}',
+      '.dsh-ext-settings-input{width:100%;box-sizing:border-box;height:32px;padding:0 10px;border:0.5px solid var(--dsw-alias-border-l3,rgba(128,128,128,0.28));border-radius:var(--dsw-radius-sm,8px);background:var(--dsw-alias-bg-layer-1,transparent);color:var(--dsw-alias-label-primary);font-size:12.5px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;outline:none}',
       '.dsh-ext-settings-input:focus{border-color:var(--dsw-alias-state-business-primary,#4d6bfe)}',
       '.dsh-ext-settings-hint{margin:0;font-size:11.5px;line-height:17px;color:var(--dsw-alias-label-tertiary)}',
       '.dsh-ext-settings-checkrow{display:flex;align-items:flex-start;justify-content:space-between;gap:12px}',
@@ -285,24 +294,24 @@ window.__ModuleLoader__.load({
       '.dsh-ext-settings-feedback[data-kind="ok"]{color:var(--dsw-alias-state-success-primary,#22c55e)}',
       '.dsh-ext-settings-feedback[data-kind="err"]{color:var(--dsw-alias-state-error-primary,#ef4444)}',
       '.dsh-ext-settings-empty{padding:24px 16px;text-align:center;font-size:13px;color:var(--dsw-alias-label-tertiary);border:0.5px dashed var(--dsw-alias-border-l2,rgba(128,128,128,0.2));border-radius:var(--dsw-radius-xl,12px)}',
-      '.dsh-ext-settings-select{height:30px;padding:0 10px;border:0.5px solid var(--dsw-alias-border-l3,rgba(128,128,128,0.28));border-radius:var(--dsw-radius-sm,8px);background:var(--dsw-alias-bg-primary,transparent);color:var(--dsw-alias-label-primary);font-size:12px;line-height:16px;outline:none;cursor:pointer;flex:none}',
+      '.dsh-ext-settings-select{height:30px;padding:0 10px;border:0.5px solid var(--dsw-alias-border-l3,rgba(128,128,128,0.28));border-radius:var(--dsw-radius-sm,8px);background:var(--dsw-alias-bg-layer-1,transparent);color:var(--dsw-alias-label-primary);font-size:12px;line-height:16px;outline:none;cursor:pointer;flex:none}',
       '.dsh-ext-settings-select:focus{border-color:var(--dsw-alias-state-business-primary,#4d6bfe)}',
       '.dsh-ext-settings-select:disabled{opacity:0.5;cursor:default}',
-      '.dsh-ext-settings-prefs{border:0.5px solid var(--dsw-alias-settings-card-stroke,var(--dsw-alias-border-l2));background:var(--dsw-alias-settings-card-fill,var(--dsw-alias-bg-secondary));border-radius:var(--dsw-radius-xl,12px);padding:10px 14px 12px;display:flex;flex-direction:column;gap:10px}',
+      '.dsh-ext-settings-prefs{border:0.5px solid var(--dsw-alias-settings-card-stroke,var(--dsw-alias-border-l2));background:var(--dsw-alias-settings-card-fill,var(--dsw-alias-bg-layer-2));border-radius:var(--dsw-radius-xl,12px);padding:10px 14px 12px;display:flex;flex-direction:column;gap:10px}',
       '.dsh-ext-settings-prefs-bar{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}',
       '.dsh-ext-settings-prefs-title{margin:0;font-size:13px;line-height:20px;font-weight:500;color:var(--dsw-alias-label-primary);white-space:nowrap}',
       '.dsh-ext-settings-prefs-controls{display:flex;align-items:center;gap:14px;flex-wrap:wrap}',
       '.dsh-ext-settings-inline-toggle{display:inline-flex;align-items:center;gap:8px;font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary);white-space:nowrap}',
       '.dsh-ext-settings-inline-toggle[data-disabled="true"]{opacity:0.5}',
       '.dsh-ext-settings-preview-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;padding-top:10px;border-top:0.5px solid var(--dsw-alias-border-l2,rgba(128,128,128,0.16))}',
-      '.dsh-ext-settings-preview-card{border:0.5px solid var(--dsw-alias-border-l2,rgba(128,128,128,0.16));border-radius:var(--dsw-radius-md,8px);background:var(--dsw-alias-bg-primary,#fff);padding:8px 10px;display:flex;flex-direction:column;gap:6px;min-width:0}',
-      '.dsh-ext-settings-preview-caption{font-size:11px;line-height:14px;color:var(--dsw-alias-label-caption,var(--dsw-alias-label-tertiary))}',
+      '.dsh-ext-settings-preview-card{border:0.5px solid var(--dsw-alias-border-l2,rgba(128,128,128,0.16));border-radius:var(--dsw-radius-md,8px);background:var(--dsw-alias-bg-base,var(--dsw-alias-bg-layer-1,transparent));padding:8px 10px;display:flex;flex-direction:column;gap:6px;min-width:0}',
+      '.dsh-ext-settings-preview-caption{font-size:11px;line-height:14px;color:var(--dsw-alias-label-tertiary)}',
       '.dsh-ext-settings-preview-lines{display:flex;flex-direction:column;gap:4px}',
-      '.dsh-ext-settings-preview-line{height:6px;border-radius:999px;background:var(--dsw-alias-bg-tertiary,rgba(128,128,128,0.14))}',
-      '.dsh-ext-settings-preview-subcard{height:16px;border:0.5px dashed var(--dsw-alias-border-l2,rgba(128,128,128,0.22));border-radius:5px;background:var(--dsw-alias-surface-subtle,rgba(128,128,128,0.04))}',
+      '.dsh-ext-settings-preview-line{height:6px;border-radius:999px;background:var(--dsw-alias-bg-skeleton,rgba(128,128,128,0.14))}',
+      '.dsh-ext-settings-preview-subcard{height:16px;border:0.5px dashed var(--dsw-alias-border-l3,rgba(128,128,128,0.22));border-radius:5px;background:var(--dsw-alias-bg-skeleton,rgba(128,128,128,0.06))}',
       '.dsh-ext-settings-preview-actions{display:flex;align-items:center;gap:6px;color:var(--dsw-alias-label-tertiary);font-size:11px;line-height:16px;min-height:20px}',
-      '.dsh-ext-settings-preview-dot{width:11px;height:11px;border-radius:3px;background:var(--dsw-alias-bg-tertiary,rgba(128,128,128,0.18));flex:none}',
-      '.dsh-ext-settings-preview-clock{margin-left:2px;font-size:11px;color:var(--dsw-alias-label-caption,var(--dsw-alias-label-tertiary))}',
+      '.dsh-ext-settings-preview-dot{width:11px;height:11px;border-radius:3px;background:var(--dsw-alias-bg-skeleton,rgba(128,128,128,0.18));flex:none}',
+      '.dsh-ext-settings-preview-clock{margin-left:2px;font-size:11px;color:var(--dsw-alias-label-tertiary)}',
       '.dsh-ext-settings-preview-inline-icon{display:inline-flex;align-items:center;justify-content:center;width:16px;height:16px;color:var(--dsw-alias-label-tertiary)}',
       '.dsh-ext-settings-preview-inline-icon :is(svg,img){display:block;width:14px;height:14px}',
     ].join('');
@@ -894,7 +903,9 @@ window.__ModuleLoader__.load({
       if (uid.current === null) uid.current = `message_${++iconInstanceCounter}`;
       React.useEffect(() => { ensureStyles(); }, []);
       const display = normalizeDisplaySettings(driversSnapshot?.display);
-      if (display.replyBadgePlacement !== 'assistant-actions') return null;
+      const isActionStart = display.replyBadgePlacement === 'assistant-actions-start';
+      const isActionEnd = display.replyBadgePlacement === 'assistant-actions';
+      if (!isActionStart && !isActionEnd) return null;
       const resolved = resolveReplyBadgeModel(route, driversSnapshot, models.groups || [], t);
       if (!resolved) return null;
       const { identity, label } = resolved;
@@ -903,6 +914,7 @@ window.__ModuleLoader__.load({
         className: 'dsh-ext-action-agent',
         'aria-label': label,
         'data-dsh-message-agent': identity.engineKey,
+        'data-placement': isActionStart ? 'start' : 'end',
         title: Tooltip ? undefined : label,
       }, h(EngineGlyph, { engineKey: identity.engineKey, driver: identity.driver, uid: uid.current }));
       return Tooltip ? h(Tooltip, { label, side: 'top', portal: true }, badge) : badge;
@@ -1934,6 +1946,7 @@ window.__ModuleLoader__.load({
                 },
                 h('option', { value: 'turn-tail-top' }, translate('settings.replyBadge.placement.turnTailTop')),
                 h('option', { value: 'turn-tail' }, translate('settings.replyBadge.placement.turnTail')),
+                h('option', { value: 'assistant-actions-start' }, translate('settings.replyBadge.placement.assistantActionsStart')),
                 h('option', { value: 'assistant-actions' }, translate('settings.replyBadge.placement.assistantActions')),
                 h('option', { value: 'hidden' }, translate('settings.replyBadge.placement.hidden')),
               ),
@@ -2028,6 +2041,13 @@ window.__ModuleLoader__.load({
                 h(
                   'div',
                   { className: 'dsh-ext-settings-preview-actions', 'aria-hidden': 'true' },
+                  sample.visible && displaySettings.replyBadgePlacement === 'assistant-actions-start'
+                    ? h(
+                        'span',
+                        { className: 'dsh-ext-settings-preview-inline-icon' },
+                        h(EngineGlyph, { engineKey: sample.engineKey, uid: `${uidRef.current}_pvs_${sample.key}` }),
+                      )
+                    : null,
                   h('span', { className: 'dsh-ext-settings-preview-dot' }),
                   h('span', { className: 'dsh-ext-settings-preview-dot' }),
                   h('span', { className: 'dsh-ext-settings-preview-dot' }),
