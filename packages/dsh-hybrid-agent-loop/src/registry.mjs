@@ -1469,7 +1469,7 @@ export class ExternalAgentsService extends Service {
 
   /** @param {string | undefined} providerId */
   isExternalProvider(providerId) {
-    return Boolean(providerId && this.driversByProvider.has(providerId));
+    return Boolean(this.driversByProvider.get(providerId)?.disposeLlm);
   }
 
   /**

@@ -785,6 +785,7 @@ var ReactLoopAgent = class {
 		let turnEnds = null;
 		let target = "next-turn";
 		let externalDispatch = false;
+		let lastStepExternal = false;
 		try {
 			while (true) {
 				signal.throwIfAborted();
@@ -803,12 +804,43 @@ var ReactLoopAgent = class {
 					return false;
 				}
 				signal.throwIfAborted();
-				externalDispatch = decision.external;
-				const stepEnd = decision.external
-					? await executeSelectedTurn(this, decision.selection, turn, signal, decision.messages, step)
-					: await this.nativeStep(decision, phase, turn, step);
-				externalDispatch = false;
-				if (turnEnds === null || turnEnds.kind !== "max-tokens") turnEnds = stepEnd;
+				lastStepExternal = decision.external;
+				if (decision.external) {
+					externalDispatch = true;
+					const stepEnd = await executeSelectedTurn(this, decision.selection, turn, signal, decision.messages, step);
+					externalDispatch = false;
+					if (turnEnds === null || turnEnds.kind !== "max-tokens") turnEnds = stepEnd;
+				} else {
+					this.session.append("step/start", {
+						turn,
+						step
+					});
+					phase.step = step;
+					const toolRecovery = new ToolCallRecovery();
+					const stopRecovery = this.ctx.on("session/event", (session, event) => {
+						if (session === this.session) toolRecovery.observe(event);
+					});
+					try {
+						const stepEnd = await this.step(decision);
+						if (turnEnds === null || turnEnds.kind !== "max-tokens") turnEnds = stepEnd;
+					} catch (error) {
+						try {
+							for (const event of toolRecovery.results()) this.session.append("tool/result", event.data, {
+								surfaceOp: "append",
+								...event.sourceEventSeqs === void 0 ? {} : { sourceEventSeqs: event.sourceEventSeqs }
+							});
+						} catch (recoveryError) {
+							throw new AggregateError([error, recoveryError], "Step failed and its pending tool results could not be recorded", { cause: error });
+						}
+						throw error;
+					} finally {
+						stopRecovery();
+						this.session.append("step/end", {
+							turn,
+							step
+						});
+					}
+				}
 				signal.throwIfAborted();
 				if (turnEnds && this.inbox.nextStep.length === 0) {
 					await this.dispatch.serial("agent/turn-stopping", {
@@ -850,41 +882,11 @@ var ReactLoopAgent = class {
 				this.throwError(error);
 			}
 		}
-		if (signal.aborted || !this.inbox.hasPending) return false;
+		if ((lastStepExternal && signal.aborted) || !this.inbox.hasPending) return false;
 		phase.abort = new AbortController();
 		phase.wakeRequested = false;
 		phase.step = 0;
 		return true;
-	}
-	async nativeStep(decision, phase, turn, step) {
-		this.session.append("step/start", {
-			turn,
-			step
-		});
-		phase.step = step;
-		const toolRecovery = new ToolCallRecovery();
-		const stopRecovery = this.ctx.on("session/event", (session, event) => {
-			if (session === this.session) toolRecovery.observe(event);
-		});
-		try {
-			return await this.step(decision);
-		} catch (error) {
-			try {
-				for (const event of toolRecovery.results()) this.session.append("tool/result", event.data, {
-					surfaceOp: "append",
-					...event.sourceEventSeqs === void 0 ? {} : { sourceEventSeqs: event.sourceEventSeqs }
-				});
-			} catch (recoveryError) {
-				throw new AggregateError([error, recoveryError], "Step failed and its pending tool results could not be recorded", { cause: error });
-			}
-			throw error;
-		} finally {
-			stopRecovery();
-			this.session.append("step/end", {
-				turn,
-				step
-			});
-		}
 	}
 	async step(decision) {
 		/* v8 ignore next -- private callers establish the running phase before executing a step */
