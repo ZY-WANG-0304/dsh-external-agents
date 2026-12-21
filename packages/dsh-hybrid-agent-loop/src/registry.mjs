@@ -598,6 +598,25 @@ class DriverRecord {
     return defaults;
   }
 
+  /**
+   * Return explicit provider/preset overrides for class-level switches (`mcp`, `skills`)
+   * so callers can distinguish an explicit `true` from an inherited built-in default.
+   * @param {string} [presetId]
+   */
+  explicitBridgeClassOverrides(presetId) {
+    const overrides = {};
+    if (typeof this.override.bridgeMcp === 'boolean') overrides.mcp = this.override.bridgeMcp;
+    if (typeof this.override.bridgeSkills === 'boolean') overrides.skills = this.override.bridgeSkills;
+    if (typeof presetId === 'string' && presetId.trim()) {
+      const presetOverride = this.override.bridgeByPreset?.[presetId.trim()];
+      if (presetOverride && typeof presetOverride === 'object') {
+        if (typeof presetOverride.mcp === 'boolean') overrides.mcp = presetOverride.mcp;
+        if (typeof presetOverride.skills === 'boolean') overrides.skills = presetOverride.skills;
+      }
+    }
+    return Object.keys(overrides).length > 0 ? overrides : undefined;
+  }
+
   supportsBinaryPathOverride() {
     return typeof this.driver.setBinaryPath === 'function';
   }
@@ -1163,6 +1182,16 @@ export class ExternalAgentsService extends Service {
   getBridgeDefaults(providerId, presetId) {
     if (typeof providerId !== 'string' || !providerId) return undefined;
     return this.driversByProvider.get(providerId)?.effectiveBridgeDefaults(presetId);
+  }
+
+  /**
+   * Read explicit class-level bridge overrides (`mcp`, `skills`) configured for `providerId` / `presetId`.
+   * @param {string | undefined} providerId
+   * @param {string | undefined} [presetId]
+   */
+  getExplicitBridgeClassOverrides(providerId, presetId) {
+    if (typeof providerId !== 'string' || !providerId) return undefined;
+    return this.driversByProvider.get(providerId)?.explicitBridgeClassOverrides(presetId);
   }
 
   /**

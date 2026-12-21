@@ -3,7 +3,7 @@
  *
  * The host bridge hands drivers the full skill definitions selected for the turn.
  * Drivers materialize those definitions in the shape each provider understands:
- *   - Claude Code: a temporary plugin directory passed with `--plugin-dir`
+ *   - Claude Code: a temporary config home passed with `CLAUDE_CONFIG_DIR`
  *   - Codex: a temporary skill root registered through `skills/extraRoots/set`
  *   - Antigravity: a temporary `.gemini` home passed with `--gemini-dir`
  */
@@ -20,7 +20,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve, sep } from 'node:path';
 
 function yamlValue(value) {
   return JSON.stringify(String(value ?? ''));
@@ -50,9 +50,31 @@ function resourceNote(skill) {
   return '';
 }
 
-function writeSkillDir(parentDir, skill) {
+function sanitizeSkillDirName(rawName, usedNames) {
+  const base = String(rawName || '')
+    .replaceAll('\0', '')
+    .replace(/[\\/]+/g, '__')
+    .replace(/\.\.+/g, '_')
+    .replace(/^\.+/, '')
+    .trim();
+  const safe = base && base !== '.' && base !== '..' ? base : 'skill';
+  if (!usedNames) return safe;
+  let candidate = safe;
+  let suffix = 2;
+  while (usedNames.has(candidate)) {
+    candidate = `${safe}-${suffix}`;
+    suffix += 1;
+  }
+  usedNames.add(candidate);
+  return candidate;
+}
+
+function writeSkillDir(parentDir, skill, usedNames) {
   if (!skill || typeof skill.name !== 'string' || !skill.name) return;
-  const dir = join(parentDir, skill.name);
+  const safeDirName = sanitizeSkillDirName(skill.name, usedNames);
+  const resolvedParent = resolve(parentDir);
+  const dir = resolve(resolvedParent, safeDirName);
+  if (dir !== resolvedParent && !dir.startsWith(`${resolvedParent}${sep}`)) return;
   try {
     if (lstatSync(dir).isSymbolicLink()) unlinkSync(dir);
   } catch {}
@@ -85,8 +107,9 @@ function writeSkillDir(parentDir, skill) {
 /** Build a temporary root containing `<skill>/SKILL.md` trees. */
 export function createSkillRoot(skills) {
   const root = mkdtempSync(join(tmpdir(), 'dsh-external-agents-skills-'));
+  const usedNames = new Set();
   for (const skill of Array.isArray(skills) ? skills : []) {
-    if (skill && typeof skill.name === 'string' && skill.name) writeSkillDir(root, skill);
+    if (skill && typeof skill.name === 'string' && skill.name) writeSkillDir(root, skill, usedNames);
   }
   return root;
 }
@@ -144,8 +167,9 @@ export function createClaudeSkillHome(skills) {
       symlinkSync(join(realSkills, name), join(skillsDir, name));
     } catch {}
   }
+  const usedNames = new Set();
   for (const skill of Array.isArray(skills) ? skills : []) {
-    if (skill && typeof skill.name === 'string' && skill.name) writeSkillDir(skillsDir, skill);
+    if (skill && typeof skill.name === 'string' && skill.name) writeSkillDir(skillsDir, skill, usedNames);
   }
   return root;
 }
@@ -199,8 +223,9 @@ export function createAntigravitySkillHome(skills) {
   const configDir = join(root, 'config');
   const skillsDir = join(configDir, 'skills');
   mkdirSync(skillsDir, { recursive: true });
+  const usedNames = new Set();
   for (const skill of Array.isArray(skills) ? skills : []) {
-    if (skill && typeof skill.name === 'string' && skill.name) writeSkillDir(skillsDir, skill);
+    if (skill && typeof skill.name === 'string' && skill.name) writeSkillDir(skillsDir, skill, usedNames);
   }
   return root;
 }

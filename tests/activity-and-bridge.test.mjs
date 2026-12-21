@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { realpathSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { realpathSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -4738,5 +4738,188 @@ rl.on('line', (line) => {
     assert.ok(!agyEvents.some((e) => e.type === 'text_delta' && String(e.text).includes('STALE_REPLAY_SHOULD_NOT_EMIT')));
   } finally {
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('PR #35 CR regressions: tools:false survives session edits & dynamic tools, activateVisibleSkills gates & batches, historyRecall honors excludeTools, provider explicit true overrides global false, skill names sanitize, and DEFAULT_DISABLED_TOOLS stay in sync', async () => {
+  const tempRoot = mkdtempSync(join(tmpdir(), 'dsh-ext-cr35-'));
+  try {
+    // 1. DEFAULT_DISABLED_TOOLS consistency across the 3 packages.
+    const { DEFAULT_DISABLED_TOOLS: bridgeDefaults } = await import(
+      new URL('../packages/dsh-external-host-bridge/src/tool-filter.mjs', import.meta.url)
+    );
+    const registrySrc = readFileSync(
+      new URL('../packages/dsh-hybrid-agent-loop/src/registry.mjs', import.meta.url),
+      'utf8',
+    );
+    const clientSrc = readFileSync(
+      new URL('../packages/dsh-external-agent-providers/src/client.js', import.meta.url),
+      'utf8',
+    );
+    const extractToolList = (src, label) => {
+      const match = src.match(/const DEFAULT_DISABLED_TOOLS = Object\.freeze\(\[([\s\S]*?)\]\);/);
+      assert.ok(match, `${label} must define DEFAULT_DISABLED_TOOLS`);
+      return Array.from(match[1].matchAll(/'([^']+)'/g), (m) => m[1]);
+    };
+    assert.deepEqual(extractToolList(registrySrc, 'registry.mjs'), [...bridgeDefaults]);
+    assert.deepEqual(extractToolList(clientSrc, 'client.js'), [...bridgeDefaults]);
+
+    // 2. writeSkillDir / createSkillRoot sanitizes traversal & namespaced skill names safely inside root.
+    const { createSkillRoot, removeSkillRoot } = await import(
+      new URL('../packages/dsh-external-agent-providers/src/skill-delivery.mjs', import.meta.url)
+    );
+    const skillRoot = createSkillRoot([
+      { name: '../escape-attempt', description: 'Bad', content: 'escaped?' },
+      { name: 'org/nested-skill', description: 'Namespaced', content: 'hello' },
+      { name: 'org\\nested-skill', description: 'Collision', content: 'world' },
+    ]);
+    try {
+      const entries = readdirSync(skillRoot).sort();
+      assert.equal(entries.length, 3);
+      assert.ok(!existsSync(join(skillRoot, '..', 'escape-attempt')));
+      for (const entry of entries) {
+        assert.ok(existsSync(join(skillRoot, entry, 'SKILL.md')), `${entry}/SKILL.md must exist inside skillRoot`);
+      }
+    } finally {
+      removeSkillRoot(skillRoot);
+    }
+
+    // 3. Host bridge behaviors: tools:false persistence across edits + dynamic tools,
+    //    activateVisibleSkills gating + batching, historyRecall excludeTools, and
+    //    explicit provider mcp/skills:true overriding global false.
+    const bridgeIndexUrl = new URL('../packages/dsh-external-host-bridge/src/index.mjs', import.meta.url);
+    const bridgeDir = new URL('../packages/dsh-external-host-bridge/src/', import.meta.url);
+    let src = readFileSync(bridgeIndexUrl, 'utf8');
+    src = src
+      .replace(
+        "import { Service, symbols as cordisSymbols } from '@deepseek-ai/cordis';",
+        'class Service { static init = Symbol("init"); constructor(ctx) { this.ctx = ctx; } } const cordisSymbols = { scope: Symbol("scope") };',
+      )
+      .replace("import { ToolCallId } from '@deepseek-ai/dsh-llm';", 'const ToolCallId = (v) => v;')
+      .replace(
+        "import { appendPluginRecord, pluginRecordOf } from '@deepseek-ai/dsh-session';",
+        'const appendPluginRecord = () => {}; const pluginRecordOf = () => undefined;',
+      )
+      .replace(
+        "import { ToolExecutionPipeline, executeToolBatch } from '@deepseek-ai/dsh-tools/pipeline';",
+        'class ToolExecutionPipeline { constructor(ctx) { this.ctx = ctx; } } const executeToolBatch = async (input, pipeline) => pipeline.ctx.get("tools").execute(input);',
+      )
+      .replace(
+        "import z from '@deepseek-ai/schemastery';",
+        'const z = { object: () => ({}), boolean: () => ({ default: () => ({}) }), array: () => ({ default: () => ({}) }), string: () => ({}) };',
+      )
+      .replace(
+        "import { openLocalMcpBridge } from './bridge.mjs';",
+        'const openLocalMcpBridge = async ({ listTools }) => ({ config: { transport: "stdio", command: "stub", _tools: listTools() }, close: async () => {} });',
+      )
+      .replace(
+        "import {\n  buildDshHostEnvironmentBlock,\n  collectVisibleSkillDefinitions,\n  collectVisibleSkills,\n} from './host-context.mjs';",
+        'const buildDshHostEnvironmentBlock = async () => ""; const collectVisibleSkillDefinitions = async () => [{ name: "s1", content: "c1" }, { name: "s2", content: "c2" }]; const collectVisibleSkills = async () => [];',
+      )
+      .replace(
+        "export {\n  buildDshHostEnvironmentBlock,\n  collectVisibleSkillDefinitions,\n  collectVisibleSkills,\n} from './host-context.mjs';",
+        '',
+      )
+      .replace(/from '\.\/([^']+)'/g, (_, rel) => `from ${JSON.stringify(new URL(rel, bridgeDir).href)}`);
+    const modPath = join(tempRoot, 'bridge-cr35-stubbed.mjs');
+    writeFileSync(modPath, src, 'utf8');
+    const { ExternalHostBridgeService } = await import(modPath);
+
+    let activeSchemas = [{ name: 'plugin_manager', description: 'Manage plugins' }];
+    const executeBatches = [];
+    const toolsService = {
+      schemas: () => activeSchemas,
+      execute: async (input) => {
+        executeBatches.push(input.calls.map((c) => JSON.parse(c.arguments).name));
+        return { results: input.calls.map((c) => ({ id: c.id, result: { content: 'ok' } })) };
+      },
+    };
+    const session = { id: 'sess-cr35', header: { cwd: tempRoot, preset: 'standard' } };
+    const parentAgent = {
+      session,
+      model: { current: () => ({ provider: 'codex-cli', model: 'gpt-5' }) },
+      permission: { current: () => 'default' },
+      workingDirectory: { current: () => tempRoot },
+    };
+    let providerDefaults = {
+      hostContext: true,
+      historyRecall: true,
+      mcp: true,
+      skills: true,
+      tools: false,
+      disabledSkills: [],
+      disabledMcpServers: [],
+      disabledTools: [],
+    };
+    let explicitClassOverrides = { mcp: true, skills: true };
+    const hostCtx = {
+      logger: { warn: () => {}, info: () => {}, debug: () => {} },
+      get(name) {
+        if (name === 'agents') return { get: (id) => (id === 'sess-cr35' ? parentAgent : undefined) };
+        if (name === 'sessions') return { get: (id) => (id === 'sess-cr35' ? session : undefined) };
+        if (name === 'tools') return toolsService;
+        if (name === 'externalAgents') {
+          return {
+            getBridgeDefaults: () => providerDefaults,
+            getExplicitBridgeClassOverrides: () => explicitClassOverrides,
+            listDrivers: () => [{ providerId: 'codex-cli', capabilities: { mcpServers: true, skills: true } }],
+          };
+        }
+        return undefined;
+      },
+    };
+
+    const service = new ExternalHostBridgeService(hostCtx, {
+      enabled: true,
+      bridgeMcpTools: false,
+      bridgeSkills: false,
+      excludeTools: ['dsh_session_history'],
+      activateSkillGatedTools: true,
+    });
+
+    // (a) Explicit provider mcp/skills:true overrides global bridgeMcpTools/bridgeSkills:false.
+    const policy = service.resolveSessionCapabilityPolicy(parentAgent, undefined, 'standard');
+    assert.equal(policy.mcp, true);
+    assert.equal(policy.skills, true);
+
+    // (b) Toggling hostContext while providerDefaults.tools === false preserves tools:false even when new tools appear later.
+    await service.updateSessionBridgeState('sess-cr35', { hostContext: false });
+    activeSchemas = [
+      { name: 'plugin_manager', description: 'Manage plugins' },
+      { name: 'dynamic_late_tool', description: 'Registered later' },
+    ];
+    const inspected = await service.inspectSessionTools('sess-cr35');
+    assert.equal(inspected.effectiveState.tools, false);
+    assert.equal(inspected.tools.every((t) => t.enabled === false), true);
+
+    // (c) prepareTurn skips activateVisibleSkills when tools:false AND honors excludeTools for dsh_session_history.
+    const addedMcp = new Map();
+    const turnCtx = {
+      sessionId: 'sess-cr35',
+      providerId: 'codex-cli',
+      cwd: tempRoot,
+      planMode: false,
+      capabilities: { mcpServers: true, skills: true },
+      signal: new AbortController().signal,
+      addSkill: () => {},
+      addMcpServer: (name, cfg) => addedMcp.set(name, cfg),
+      appendSystemPrompt: () => {},
+      addCleanup: () => {},
+    };
+    await service.prepareTurn(turnCtx);
+    assert.equal(executeBatches.length, 0, 'activateVisibleSkills must be skipped when tools:false');
+    assert.equal(addedMcp.has('dsh_host'), false, 'dsh_host must not open when tools:false and dsh_session_history is excluded');
+
+    // (d) Enabling tools triggers batched activateVisibleSkills (single batch for s1 + s2).
+    await service.updateSessionBridgeState('sess-cr35', { tools: true });
+    addedMcp.clear();
+    await service.prepareTurn(turnCtx);
+    assert.equal(executeBatches.length, 1, 'pending skills should activate in one batch');
+    assert.deepEqual(executeBatches[0], ['s1', 's2']);
+    const exposedNames = addedMcp.get('dsh_host')._tools.map((t) => t.name);
+    assert.ok(exposedNames.includes('dynamic_late_tool'));
+    assert.ok(!exposedNames.includes('dsh_session_history'), 'excludeTools must block dsh_session_history');
+  } finally {
+    rmSync(tempRoot, { recursive: true, force: true });
   }
 });
