@@ -5528,3 +5528,91 @@ test('PR #35 CR regressions: tools:false survives session edits & dynamic tools,
     rmSync(tempRoot, { recursive: true, force: true });
   }
 });
+
+async function checkCodexResume(t, mode) {
+  const cwd = mkdtempSync(join(tmpdir(), 'codex-replay-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const binaryPath = join(cwd, 'app-server.mjs');
+  writeFileSync(binaryPath, `#!/usr/bin/env node
+import { createInterface } from 'node:readline';
+const emit = msg => process.stdout.write(JSON.stringify(msg) + '\\n');
+const delta = (threadId, turnId, text) => emit({ method: 'item/agentMessage/delta', params: { threadId, turnId, itemId: 'm', delta: text } });
+const end = turnId => emit({ method: 'turn/completed', params: { threadId: 'thread', turn: { id: turnId, status: 'completed' } } });
+let startId;
+createInterface({ input: process.stdin }).on('line', line => {
+  if (!line.trim()) return;
+  const { id, method, result } = JSON.parse(line);
+  if (method === 'initialize') emit({ id, result: {} });
+  if (method === 'thread/resume') {
+    delta('thread', 'old', 'replayed');
+    end('old');
+    emit({ id, result: { thread: { id: 'thread', turns: [{ id: 'history' }] } } });
+  }
+  if (method === 'thread/turns/list') {
+    if (${mode === 'unsupported'}) emit({ id, error: { code: -32601, message: 'unsupported' } });
+    else if (${mode === 'start reply first'}) emit({ id: startId, result: { turn: { id: 'current' } } });
+    else emit({ id, result: { data: [{ id: 'current', status: 'inProgress' }] } });
+  }
+  if (method === 'turn/start') {
+    emit({ id: 'unknown', method: 'item/commandExecution/requestApproval', params: { threadId: 'thread', turnId: 'unseen' } });
+    emit({ method: 'turn/started', params: { threadId: 'thread', turn: { id: 'late-replay' } } });
+    end('late-replay');
+    delta('thread', 'current', 'early');
+    startId = id;
+    for (const turnId of ['history', 'old']) {
+      emit({ id: 'stale-' + turnId, method: 'item/commandExecution/requestApproval', params: { threadId: 'thread', turnId } });
+    }
+    if (${mode === 'announced'}) {
+      emit({ method: 'turn/started', params: { threadId: 'thread', turn: { id: 'current' } } });
+      end('unrelated');
+      emit({ id: 'other-turn', method: 'item/commandExecution/requestApproval', params: { threadId: 'thread', turnId: 'other' } });
+    }
+    emit({ id: 'early-approval', method: 'item/commandExecution/requestApproval', params: { threadId: 'thread', turnId: 'current' } });
+  }
+  if (id === 'early-approval') {
+    setTimeout(() => {
+      if (${mode !== 'start reply first'}) emit({ id: startId, result: { turn: { id: 'current' } } });
+      if ((result?.decision === 'accept') !== ${mode !== 'unsupported'}) delta('thread', 'current', 'approval failed');
+      delta('thread', 'old', 'stale');
+      emit({ id: 'obsolete', method: 'item/commandExecution/requestApproval', params: { turnId: 'old' } });
+      delta('other', 'current', 'foreign');
+      emit({ method: 'thread/tokenUsage/updated', params: { threadId: 'other', tokenUsage: { last: { inputTokens: 1, outputTokens: 1 } } } });
+      delta('thread', 'current', 'live');
+      end('current');
+    }, 20);
+  }
+});
+`);
+  chmodSync(binaryPath, 0o755);
+  const events = [];
+  const approvals = [];
+  const driver = createCodexDriver({ binaryPath });
+  await driver.startTurn({
+    cwd,
+    prompt: 'continue',
+    externalSessionId: 'thread',
+    permission: 'default',
+    planMode: false,
+  }, {
+    emit: (ev) => events.push(ev),
+    request: (req) => {
+      approvals.push(req.rawInput.turnId);
+      return { allow: true };
+    },
+  }).done;
+  assert.deepEqual(approvals, mode === 'unsupported' ? [] : ['current']);
+  assert.deepEqual(events.filter((e) => e.type === 'text_delta').map((e) => e.text), ['early', 'live']);
+  assert.ok(!events.some((e) => e.type === 'usage'));
+}
+
+for (const mode of ['announced', 'summary', 'unsupported', 'start reply first']) {
+  test('Codex resume checks early approval ownership via ' + mode, { timeout: 8000 }, (t) =>
+    checkCodexResume(t, mode),
+  );
+}
+
+test('importBatches handles historyLength === events.length without trailing suffix', () => {
+  const events = [{ type: 'turn/start', n: 1 }, { type: 'turn/end', n: 2 }];
+  const batches = [...importBatches(events, events.length, new AbortController().signal)];
+  assert.deepEqual(batches, [events]);
+});
