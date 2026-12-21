@@ -74,7 +74,7 @@ function writeSkillDir(parentDir, skill, usedNames) {
   const safeDirName = sanitizeSkillDirName(skill.name, usedNames);
   const resolvedParent = resolve(parentDir);
   const dir = resolve(resolvedParent, safeDirName);
-  if (dir !== resolvedParent && !dir.startsWith(`${resolvedParent}${sep}`)) return;
+  if (!dir.startsWith(`${resolvedParent}${sep}`)) return;
   try {
     if (lstatSync(dir).isSymbolicLink()) unlinkSync(dir);
   } catch {}

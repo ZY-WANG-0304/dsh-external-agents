@@ -4890,6 +4890,7 @@ test('PR #35 CR regressions: tools:false survives session edits & dynamic tools,
     ];
     const inspected = await service.inspectSessionTools('sess-cr35');
     assert.equal(inspected.effectiveState.tools, false);
+    assert.equal(inspected.historyRecallSupported, false, 'excludeTools must hide historyRecallSupported in inspection');
     assert.equal(inspected.tools.every((t) => t.enabled === false), true);
 
     // (c) prepareTurn skips activateVisibleSkills when tools:false AND honors excludeTools for dsh_session_history.
@@ -4919,6 +4920,296 @@ test('PR #35 CR regressions: tools:false survives session edits & dynamic tools,
     const exposedNames = addedMcp.get('dsh_host')._tools.map((t) => t.name);
     assert.ok(exposedNames.includes('dynamic_late_tool'));
     assert.ok(!exposedNames.includes('dsh_session_history'), 'excludeTools must block dsh_session_history');
+
+    // (e) activateVisibleSkills does not mark a skill activated if its batch result is missing.
+    const partialToolsService = {
+      execute: async (input) => ({
+        results: [{ id: input.calls[0].id, result: { content: 'ok' } }],
+      }),
+    };
+    const partialAgent = { session: { id: 'sess-partial' } };
+    await service.activateVisibleSkills(
+      partialAgent,
+      partialToolsService,
+      [{ name: 'ok-skill' }, { name: 'missing-result-skill' }],
+      new AbortController().signal,
+    );
+    const activatedSet = service.activatedSkillsByAgent.get(partialAgent);
+    assert.equal(activatedSet.has('ok-skill'), true);
+    assert.equal(activatedSet.has('missing-result-skill'), false);
+
+    // (f) registry.mjs real persistence preserves explicit mcp/skills:true overrides across reload.
+    const regConfigPath = join(tempRoot, 'reg-explicit.json');
+    const prevRegCfg = process.env.DSH_EXTERNAL_AGENTS_CONFIG_PATH;
+    process.env.DSH_EXTERNAL_AGENTS_CONFIG_PATH = regConfigPath;
+    try {
+      const stubbedRegSrc = registrySrc
+        .replace(
+          "import { Service } from '@deepseek-ai/cordis';",
+          'class Service { static init = Symbol("init"); constructor(ctx) { this.ctx = ctx; } }',
+        )
+        .replace(
+          "import { LlmAdapter, LlmError, ReasoningEffortId } from '@deepseek-ai/dsh-llm';",
+          'class LlmAdapter {} class LlmError extends Error {} const ReasoningEffortId = {};',
+        )
+        .replace(
+          "from './runtime-kit.mjs';",
+          `from ${JSON.stringify(new URL('../packages/dsh-hybrid-agent-loop/src/runtime-kit.mjs', import.meta.url).href)};`,
+        )
+        .replace(
+          "from './handoff-budget.mjs';",
+          `from ${JSON.stringify(new URL('../packages/dsh-hybrid-agent-loop/src/handoff-budget.mjs', import.meta.url).href)};`,
+        );
+      const regModPath = join(tempRoot, 'reg-explicit-stub.mjs');
+      writeFileSync(regModPath, stubbedRegSrc, 'utf8');
+      const { ExternalAgentsService } = await import(regModPath);
+      const makeRegCtx = () => ({
+        emit: () => {},
+        on: () => () => {},
+        get: () => null,
+        inject: () => {},
+        llm: {
+          registerAdapter: () => {
+            const dispose = () => {};
+            dispose.replace = () => {};
+            return dispose;
+          },
+          listProviders: () => [],
+        },
+        effect: (fn) => { const cleanup = fn(); return () => { try { cleanup?.(); } catch {} }; },
+      });
+      const makeRegDriver = () => ({
+        contractVersion: 1,
+        id: 'codex',
+        provider: { id: 'local-codex', displayName: 'Codex' },
+        initialModels: [{ id: 'gpt-5', name: 'GPT-5' }],
+        isAvailable: () => true,
+        getBinaryPath: () => '/usr/local/bin/codex',
+        setBinaryPath: () => {},
+        startTurn: () => { throw new Error('unused'); },
+      });
+      const reg1 = new ExternalAgentsService(makeRegCtx());
+      reg1.registerDriver(makeRegDriver(), { discoverOnStart: false });
+      await reg1.updateDriverConfig('codex', {
+        bridgeMcp: true,
+        bridgeByPreset: { research: { skills: true } },
+      });
+      const reg2 = new ExternalAgentsService(makeRegCtx());
+      reg2.registerDriver(makeRegDriver(), { discoverOnStart: false });
+      assert.deepEqual(reg2.getExplicitBridgeClassOverrides('local-codex', 'standard'), { mcp: true });
+      assert.deepEqual(reg2.getExplicitBridgeClassOverrides('local-codex', 'research'), { mcp: true, skills: true });
+    } finally {
+      if (prevRegCfg === undefined) delete process.env.DSH_EXTERNAL_AGENTS_CONFIG_PATH;
+      else process.env.DSH_EXTERNAL_AGENTS_CONFIG_PATH = prevRegCfg;
+    }
+
+    // (g) Sidebar client.js under toolsEnabled:false renders 0 enabled tools and toggling 1 tool only enables that 1 tool.
+    const bridgeClientSrc = readFileSync(
+      new URL('../packages/dsh-external-host-bridge/src/client.js', import.meta.url),
+      'utf8',
+    );
+    const postedPatches = [];
+    const slots = new Map();
+    let stateSlots = [];
+    let stateCursor = 0;
+    const prevWindow = globalThis.window;
+    const prevDocument = globalThis.document;
+    try {
+      globalThis.document = {
+        head: { appendChild: () => {} },
+        getElementById: () => null,
+        querySelector: () => null,
+        createElement: () => ({ id: '', textContent: '', dataset: {} }),
+      };
+      const ReactMock = {
+        Fragment: Symbol('Fragment'),
+        createElement(type, props, ...children) {
+          return { type, props: { ...(props || {}), children } };
+        },
+        useState(initial) {
+          const idx = stateCursor++;
+          if (!(idx in stateSlots)) stateSlots[idx] = typeof initial === 'function' ? initial() : initial;
+          return [
+            stateSlots[idx],
+            (next) => {
+              stateSlots[idx] = typeof next === 'function' ? next(stateSlots[idx]) : next;
+            },
+          ];
+        },
+        useEffect() {},
+        useMemo(fn) {
+          return fn();
+        },
+        useSyncExternalStore(_subscribe, getSnapshot) {
+          return getSnapshot();
+        },
+      };
+      const SwitchComp = (props) => ({ type: 'Switch', props });
+      const MenuComp = (props) => ({ type: 'Menu', props });
+      const fakePrimitives = {
+        Switch: SwitchComp,
+        Menu: MenuComp,
+      };
+      globalThis.window = {
+        location: { href: 'http://localhost/' },
+        fetch: async (url, init) => {
+          const urlStr = String(url);
+          if (urlStr.includes('/api/dsh-external-agents/drivers')) {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                drivers: [{ id: 'codex', providerId: 'codex-cli', displayName: 'Codex', capabilities: { mcpServers: true, skills: true } }],
+              }),
+            };
+          }
+          if (init?.method === 'POST') {
+            postedPatches.push(JSON.parse(init.body));
+          }
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              sessionId: 'sess-ui-tools-off',
+              enabled: true,
+              hostContext: true,
+              historyRecall: true,
+              toolsEnabled: false,
+              disabledTools: ['web_search'],
+              disabledSkills: [],
+              disabledMcpServers: [],
+              classOverrides: {},
+              hasSessionOverrides: false,
+              tools: [
+                { name: 'plugin_manager', mcpName: 'plugin_manager', tag: 'plugin', description: 'Plugins', enabled: false },
+                { name: 'schedule_list', mcpName: 'schedule_list', tag: 'schedule', description: 'Schedules', enabled: false },
+                { name: 'web_search', mcpName: 'web_search', tag: 'web', description: 'Web', enabled: false },
+              ],
+              skills: [],
+              skillGroups: [],
+              mcpServers: [],
+              classPolicies: { mcp: true, skills: true },
+              presetId: 'standard',
+              planMode: false,
+              hostContextSupported: true,
+              historyRecallSupported: true,
+              globalEnabled: true,
+            }),
+          };
+        },
+        __ModuleLoader__: {
+          load(def) {
+            const plugin = def.factory((mod) => {
+              if (mod === 'react') return ReactMock;
+              if (mod === '@deepseek-ai/dsh-client-ui-primitives') return fakePrimitives;
+              throw new Error(`Unexpected require: ${mod}`);
+            });
+            const sessionsSnapshot = {
+              sessions: [
+                {
+                  id: 'sess-ui-tools-off',
+                  presetId: 'standard',
+                  model: { provider: 'codex-cli', model: 'gpt-5' },
+                  projections: {
+                    externalHostBridge: {
+                      enabled: true,
+                      hostContext: true,
+                      historyRecall: true,
+                      tools: false,
+                      disabledTools: ['web_search'],
+                      disabledSkills: [],
+                      disabledMcpServers: [],
+                      classOverrides: {},
+                    },
+                  },
+                },
+              ],
+            };
+            plugin.apply({
+              effect: () => () => {},
+              locale: { register: () => () => {}, t: (k, params) => (params ? `${k}:${JSON.stringify(params)}` : k) },
+              slots: {
+                inject: (_name, cb) => cb(),
+                register: (meta, Comp) => {
+                  slots.set(meta.name, { meta, Comp });
+                  return () => {};
+                },
+              },
+              sessions: {
+                subagentAddress: () => undefined,
+                list: {
+                  getSnapshot: () => sessionsSnapshot,
+                  subscribe: () => () => {},
+                },
+              },
+              modelDirectories: {
+                directoryFor: () => ({
+                  store: {
+                    getSnapshot: () => ({ current: { provider: 'codex-cli', model: 'gpt-5' }, groups: [] }),
+                    subscribe: () => () => {},
+                  },
+                  load: async () => {},
+                }),
+              },
+            });
+          },
+        },
+      };
+      new Function(bridgeClientSrc)();
+      const dockSlot = slots.get('conversation.composer.dock');
+      assert.ok(dockSlot, 'conversation.composer.dock slot must be registered');
+      const injected = dockSlot.meta.inject('sess-ui-tools-off');
+      await injected.driversStore.refresh();
+      await injected.sessionBridgeStore.loadSession('sess-ui-tools-off');
+      const renderTree = () => {
+        stateCursor = 0;
+        return dockSlot.Comp({ ...injected, t: (k) => k });
+      };
+      const findNodes = (node, pred, out = []) => {
+        if (!node || typeof node !== 'object') return out;
+        if (Array.isArray(node)) {
+          for (const child of node) findNodes(child, pred, out);
+          return out;
+        }
+        if (pred(node)) out.push(node);
+        if (node.props) {
+          for (const val of Object.values(node.props)) {
+            if (val && typeof val === 'object') findNodes(val, pred, out);
+          }
+        }
+        return out;
+      };
+      // First render and open popover menu, expand Tools card and Official group.
+      let tree = renderTree();
+      const triggerBtn = findNodes(tree, (n) => n.props?.['data-dsh-host-bridge-hint'] === 'true')[0];
+      triggerBtn.props.onClick();
+      tree = renderTree();
+      const toolsToggleBtn = findNodes(tree, (n) => n.props?.['data-dsh-bridge-section-toggle'] === 'tools')[0];
+      toolsToggleBtn.props.onClick({ stopPropagation() {} });
+      tree = renderTree();
+      const officialToggleBtn = findNodes(tree, (n) => n.props?.['data-dsh-bridge-tools-toggle'] === 'official')[0];
+      officialToggleBtn.props.onClick({ stopPropagation() {} });
+      tree = renderTree();
+
+      // Verify Tools master switch & individual tool switches are all OFF when toolsEnabled:false.
+      const toolsSection = findNodes(tree, (n) => n.props?.['data-dsh-bridge-section'] === 'tools')[0];
+      const toolsMasterSwitch = findNodes(toolsSection, (n) => n.type === SwitchComp)[0];
+      assert.equal(toolsMasterSwitch.props.checked, false, 'Tools master switch must be OFF when toolsEnabled:false');
+      const officialList = findNodes(tree, (n) => n.props?.['data-dsh-bridge-tool-list'] === 'official')[0];
+      const toolSwitches = findNodes(officialList, (n) => n.type === SwitchComp);
+      assert.equal(toolSwitches.length, 3);
+      assert.ok(toolSwitches.every((sw) => sw.props.checked === false), 'All tool switches must be OFF when toolsEnabled:false');
+
+      // Enabling just 1 tool (`plugin_manager`) sends { tools: true, disabledTools: ['schedule_list', 'web_search'] }.
+      toolSwitches[0].props.onChange(true);
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(postedPatches.length, 1);
+      assert.equal(postedPatches[0].tools, true);
+      assert.deepEqual([...postedPatches[0].disabledTools].sort(), ['schedule_list', 'web_search']);
+    } finally {
+      globalThis.window = prevWindow;
+      globalThis.document = prevDocument;
+    }
   } finally {
     rmSync(tempRoot, { recursive: true, force: true });
   }

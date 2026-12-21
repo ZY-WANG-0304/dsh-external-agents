@@ -749,7 +749,12 @@ export class ExternalHostBridgeService extends Service {
     };
     if (!parentAgent || presetId === 'minimal') return empty;
     const driverSupportsMcp = this.resolveDriverSupportsMcp(parentAgent);
-    const historyRecallSupported = hostContextSupported && driverSupportsMcp;
+    const historyRecallExcludedByConfig = matchesAnyToolPattern(
+      SESSION_HISTORY_TOOL_NAME,
+      Array.isArray(this.config.excludeTools) ? this.config.excludeTools : [],
+    );
+    const historyRecallSupported =
+      hostContextSupported && driverSupportsMcp && !historyRecallExcludedByConfig;
     const toolsService = this.resolveToolsService(parentAgent);
 
     let toolSet = undefined;
@@ -1819,7 +1824,7 @@ export class ExternalHostBridgeService extends Service {
       }
       for (let i = 0; i < pending.length; i += 1) {
         const outcome = resultById.get(calls[i].id) || results[i];
-        if (outcome?.result?.isError) continue;
+        if (!outcome || outcome.result?.isError) continue;
         activated.add(pending[i].name);
       }
     } catch {

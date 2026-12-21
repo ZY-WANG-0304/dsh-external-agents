@@ -118,20 +118,49 @@ function normalizeStringList(raw) {
   return out;
 }
 
+const EXPLICIT_CLASS_OVERRIDE_KEYS = new Set(['mcp', 'skills']);
+const EXPLICIT_CLASS_OVERRIDE_FIELDS = new Set(['bridgeMcp', 'bridgeSkills']);
+
 function normalizePresetBridgeOverride(raw, fallbackBase = DEFAULT_BRIDGE_DEFAULTS) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
   const out = {};
+  let hasNonClassDiff = false;
+  let allKeysPresentAndMatchBase = true;
   for (const key of PRESET_BRIDGE_BOOL_KEYS) {
-    if (typeof raw[key] === 'boolean' && raw[key] !== fallbackBase[key]) {
+    if (typeof raw[key] !== 'boolean') {
+      allKeysPresentAndMatchBase = false;
+      continue;
+    }
+    if (raw[key] !== fallbackBase[key]) {
+      allKeysPresentAndMatchBase = false;
+      if (!EXPLICIT_CLASS_OVERRIDE_KEYS.has(key)) hasNonClassDiff = true;
+      out[key] = raw[key];
+    } else if (EXPLICIT_CLASS_OVERRIDE_KEYS.has(key)) {
       out[key] = raw[key];
     }
   }
   for (const key of PRESET_BRIDGE_LIST_KEYS) {
-    if (Array.isArray(raw[key])) {
-      const list = normalizeStringList(raw[key]);
-      const baseList = Array.isArray(fallbackBase[key]) ? fallbackBase[key] : [];
-      const same = list.length === baseList.length && list.every((v, i) => v === baseList[i]);
-      if (!same) out[key] = list;
+    if (!Array.isArray(raw[key])) {
+      allKeysPresentAndMatchBase = false;
+      continue;
+    }
+    const list = normalizeStringList(raw[key]);
+    const baseList = Array.isArray(fallbackBase[key]) ? fallbackBase[key] : [];
+    const same = list.length === baseList.length && list.every((v, i) => v === baseList[i]);
+    if (!same) {
+      allKeysPresentAndMatchBase = false;
+      hasNonClassDiff = true;
+      out[key] = list;
+    }
+  }
+  if (allKeysPresentAndMatchBase) {
+    return {};
+  }
+  if (hasNonClassDiff) {
+    for (const key of EXPLICIT_CLASS_OVERRIDE_KEYS) {
+      if (out[key] === fallbackBase[key] && raw[key] === DEFAULT_BRIDGE_DEFAULTS[key] && Object.keys(raw).length === PRESET_BRIDGE_BOOL_KEYS.length + PRESET_BRIDGE_LIST_KEYS.length) {
+        delete out[key];
+      }
     }
   }
   return out;
@@ -168,7 +197,9 @@ function normalizeProviderOverride(raw) {
   }
   for (const [field, classId] of Object.entries(BRIDGE_OVERRIDE_FIELDS)) {
     if (typeof raw[field] === 'boolean') {
-      if (raw[field] !== DEFAULT_BRIDGE_DEFAULTS[classId]) entry[field] = raw[field];
+      if (EXPLICIT_CLASS_OVERRIDE_FIELDS.has(field) || raw[field] !== DEFAULT_BRIDGE_DEFAULTS[classId]) {
+        entry[field] = raw[field];
+      }
       else delete entry[field];
     }
   }
@@ -1308,7 +1339,7 @@ export class ExternalAgentsService extends Service {
       }
       for (const [field, classId] of Object.entries(BRIDGE_OVERRIDE_FIELDS)) {
         if (typeof patch[field] !== 'boolean') continue;
-        if (patch[field] === DEFAULT_BRIDGE_DEFAULTS[classId]) delete current[field];
+        if (!EXPLICIT_CLASS_OVERRIDE_FIELDS.has(field) && patch[field] === DEFAULT_BRIDGE_DEFAULTS[classId]) delete current[field];
         else current[field] = patch[field];
       }
       for (const field of Object.keys(BRIDGE_LIST_OVERRIDE_FIELDS)) {

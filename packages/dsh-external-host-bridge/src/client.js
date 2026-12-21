@@ -614,6 +614,12 @@ window.__ModuleLoader__.load({
           typeof raw?.hostContext === 'boolean' ? raw.hostContext : fallback?.hostContext !== false,
         historyRecall:
           typeof raw?.historyRecall === 'boolean' ? raw.historyRecall : fallback?.historyRecall !== false,
+        toolsEnabled:
+          typeof raw?.toolsEnabled === 'boolean'
+            ? raw.toolsEnabled
+            : typeof raw?.tools === 'boolean'
+              ? raw.tools
+              : fallback?.toolsEnabled !== false && fallback?.tools !== false,
         disabledTools: Array.isArray(raw?.disabledTools)
           ? raw.disabledTools.filter((item) => typeof item === 'string')
           : Array.isArray(fallback?.disabledTools)
@@ -745,6 +751,7 @@ window.__ModuleLoader__.load({
               enabled: true,
               hostContext: true,
               historyRecall: true,
+              toolsEnabled: true,
               disabledTools: EMPTY_TOOLS_LIST,
               disabledSkills: EMPTY_TOOLS_LIST,
               disabledMcpServers: EMPTY_TOOLS_LIST,
@@ -1079,6 +1086,8 @@ window.__ModuleLoader__.load({
       const sessionBridgeEnabled = effectiveSource?.enabled !== false;
       const hostContextEnabled = effectiveSource?.hostContext !== false;
       const historyRecallEnabled = effectiveSource?.historyRecall !== false;
+      const toolsEnabled =
+        effectiveSource?.toolsEnabled !== false && effectiveSource?.tools !== false;
       const disabledTools = Array.isArray(effectiveSource?.disabledTools)
         ? effectiveSource.disabledTools
         : EMPTY_TOOLS_LIST;
@@ -1096,6 +1105,7 @@ window.__ModuleLoader__.load({
         enabled: sessionBridgeEnabled,
         hostContext: hostContextEnabled,
         historyRecall: historyRecallEnabled,
+        toolsEnabled,
         disabledTools,
         disabledSkills,
         disabledMcpServers,
@@ -1135,7 +1145,7 @@ window.__ModuleLoader__.load({
           ? sessionTools
           : EMPTY_TOOLS_LIST;
       const enabledToolsCount = candidateTools.reduce(
-        (count, tool) => (disabledToolSet.has(tool.name) ? count : count + 1),
+        (count, tool) => (toolsEnabled && !disabledToolSet.has(tool.name) ? count + 1 : count),
         0,
       );
       const enabledSkillsCount = skillList.reduce(
@@ -1205,6 +1215,7 @@ window.__ModuleLoader__.load({
           : !sessionBridgeEnabled ||
             !hostContextEnabled ||
             !historyRecallEnabled ||
+            !toolsEnabled ||
             disabledTools.length > 0 ||
             disabledSkills.length > 0 ||
             disabledMcpServers.length > 0 ||
@@ -1306,6 +1317,18 @@ window.__ModuleLoader__.load({
 
       const handleToolToggle = (toolName, nextChecked) => {
         if (itemsDisabled || !sessionBridgeStore || !sessionId) return;
+        if (!toolsEnabled) {
+          if (!nextChecked) return;
+          const nextDisabled = candidateTools
+            .map((tool) => tool.name)
+            .filter((name) => name !== toolName);
+          void sessionBridgeStore.updateSession(
+            sessionId,
+            { tools: true, disabledTools: nextDisabled },
+            currentSessionState,
+          );
+          return;
+        }
         const nextSet = new Set(disabledTools);
         if (nextChecked) nextSet.delete(toolName);
         else nextSet.add(toolName);
@@ -1316,9 +1339,41 @@ window.__ModuleLoader__.load({
         );
       };
 
+      const handleToolsMasterToggle = (nextChecked) => {
+        if (itemsDisabled || !sessionBridgeStore || !sessionId) return;
+        if (nextChecked) {
+          const allDisabled =
+            candidateTools.length > 0 &&
+            candidateTools.every((tool) => disabledToolSet.has(tool.name));
+          void sessionBridgeStore.updateSession(
+            sessionId,
+            allDisabled ? { tools: true, disabledTools: [] } : { tools: true },
+            currentSessionState,
+          );
+          return;
+        }
+        void sessionBridgeStore.updateSession(
+          sessionId,
+          { tools: false },
+          currentSessionState,
+        );
+      };
+
       const handleToolGroupToggle = (groupTools, nextChecked) => {
         if (itemsDisabled || !sessionBridgeStore || !sessionId) return;
         const groupNames = new Set(groupTools.map((tool) => tool.name));
+        if (!toolsEnabled) {
+          if (!nextChecked) return;
+          const nextDisabled = candidateTools
+            .map((tool) => tool.name)
+            .filter((name) => !groupNames.has(name));
+          void sessionBridgeStore.updateSession(
+            sessionId,
+            { tools: true, disabledTools: nextDisabled },
+            currentSessionState,
+          );
+          return;
+        }
         let nextDisabled = disabledTools;
         if (nextChecked) {
           nextDisabled = disabledTools.filter((name) => !groupNames.has(name));
@@ -2203,7 +2258,7 @@ window.__ModuleLoader__.load({
           const groupKey = `tools:${group.key}`;
           const expanded = isSearching && !toolsCardHeaderMatch ? true : Boolean(expandedGroups[groupKey]);
           const enabledCount = group.tools.reduce(
-            (count, tool) => count + (disabledToolSet.has(tool.name) ? 0 : 1),
+            (count, tool) => count + (toolsEnabled && !disabledToolSet.has(tool.name) ? 1 : 0),
             0,
           );
           toolCardChildren.push(
@@ -2274,7 +2329,7 @@ window.__ModuleLoader__.load({
               },
               ...group.tools.map((tool) =>
                 renderToolRow(tool, {
-                  checked: !disabledToolSet.has(tool.name),
+                  checked: toolsEnabled && !disabledToolSet.has(tool.name),
                   disabled: itemsDisabled,
                   onToggle: (next) => handleToolToggle(tool.name, next),
                 }),
@@ -2342,7 +2397,7 @@ window.__ModuleLoader__.load({
                   checked: bridgeActive && candidateTools.length > 0 && enabledToolsCount > 0,
                   disabled: itemsDisabled || candidateTools.length === 0,
                   label: translate('menu.item.switchAria', { name: translate('menu.section.tools') }),
-                  onChange: (next) => handleToolGroupToggle(candidateTools, next),
+                  onChange: (next) => handleToolsMasterToggle(next),
                 }),
               ),
             ),
