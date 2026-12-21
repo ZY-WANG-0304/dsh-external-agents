@@ -1754,6 +1754,17 @@ test('settings.section & settings.section.icon render connected providers and po
     assert.ok(placementStartCall);
     assert.deepEqual(JSON.parse(placementStartCall.init.body), { display: { replyBadgePlacement: 'assistant-actions-start' } });
 
+    injected.driversStore.setDisplay({ replyBadgePlacement: 'assistant-actions-start', showNativeReplyBadge: false });
+    const startPreviewTree = sectionSlot.Comp({ ...injected, close: () => { settingsClosed = true; }, t: (k) => k });
+    const previewActions = findNodes(startPreviewTree, (n) => n.props?.className === 'dsh-ext-settings-preview-actions');
+    assert.equal(previewActions.length, 2);
+    const extActionChildren = previewActions[0].children.filter(Boolean);
+    assert.equal(extActionChildren[0].props.className, 'dsh-ext-settings-preview-inline-icon');
+    assert.equal(extActionChildren[1].props.className, 'dsh-ext-settings-preview-dot');
+    const nativeActionChildren = previewActions[1].children.filter(Boolean);
+    assert.equal(nativeActionChildren[0].props.className, 'dsh-ext-settings-preview-dot');
+    injected.driversStore.setDisplay({ replyBadgePlacement: 'turn-tail-top', showNativeReplyBadge: true });
+
     fetchCalls.length = 0;
     await placementSelect.props.onChange({ target: { value: 'assistant-actions' } });
     const placementCall = fetchCalls.find((c) => c.url === '/api/dsh-external-agents/config');
@@ -2386,6 +2397,9 @@ test('message Agent badge uses durable message routes and keeps historical attri
   assert.equal(renderAction('reply-1').props['data-dsh-message-agent'], 'codex');
   assert.equal(renderAction('reply-1').props['data-placement'], 'start');
   assert.equal(renderAction('reply-3').props['data-dsh-message-agent'], 'native');
+  props.driversStore.setDisplay({ replyBadgePlacement: 'assistant-actions-start', showNativeReplyBadge: false });
+  assert.equal(renderAction('reply-1').props['data-dsh-message-agent'], 'codex');
+  assert.equal(renderAction('reply-3'), null, 'native action-start badge hides when showNativeReplyBadge is false');
   props.driversStore.setDisplay({ replyBadgePlacement: 'hidden', showNativeReplyBadge: true });
   assert.equal(render(1, 10), null);
   assert.equal(renderTop(1, 10), null);
@@ -2581,6 +2595,51 @@ test('registry display persistence reloads across restarts and survives driver c
     });
     assert.equal(svc2.getProviderOverrides().codex?.enabled, false);
     assert.deepEqual(svc2.driverOrder.slice(0, 2), ['claude', 'codex']);
+
+    // Verify assistant-actions-start persists and reloads across restarts
+    svc2.updateDisplaySettings({ replyBadgePlacement: 'assistant-actions-start' });
+    const svc3 = new ExternalAgentsService(makeCtx());
+    assert.equal(svc3.getDisplaySettings().replyBadgePlacement, 'assistant-actions-start');
+
+    // Verify HTTP config route rejects invalid replyBadgePlacement with 400 and accepts assistant-actions-start
+    const routes = new Map();
+    const baseRouteCtx = makeCtx();
+    const routeCtx = {
+      ...baseRouteCtx,
+      inject(deps, cb) {
+        if (Array.isArray(deps) && deps.includes('connection')) {
+          cb({
+            connection: {
+              fetch: {
+                register(def) {
+                  routes.set(def.path, def);
+                },
+              },
+            },
+          });
+        }
+      },
+    };
+    const svcRoute = new ExternalAgentsService(routeCtx);
+    const initSym = Object.getOwnPropertySymbols(Object.getPrototypeOf(svcRoute)).find((s) => String(s).includes('init'));
+    assert.ok(initSym, 'Service.init symbol should exist on ExternalAgentsService prototype');
+    await svcRoute[initSym]();
+    const configRoute = routes.get('/api/dsh-external-agents/config');
+    assert.ok(configRoute, 'config route should be registered');
+    const badResp = await configRoute.fetch({
+      method: 'POST',
+      json: async () => ({ display: { replyBadgePlacement: 'not-a-valid-placement' } }),
+    });
+    assert.equal(badResp.status, 400);
+    const badBody = await badResp.json();
+    assert.match(badBody.error, /assistant-actions-start/);
+    const okResp = await configRoute.fetch({
+      method: 'POST',
+      json: async () => ({ display: { replyBadgePlacement: 'assistant-actions-start' } }),
+    });
+    assert.equal(okResp.status, 200);
+    const okBody = await okResp.json();
+    assert.equal(okBody.display.replyBadgePlacement, 'assistant-actions-start');
   } finally {
     if (prevConfigPath === undefined) delete process.env.DSH_EXTERNAL_AGENTS_CONFIG_PATH;
     else process.env.DSH_EXTERNAL_AGENTS_CONFIG_PATH = prevConfigPath;
