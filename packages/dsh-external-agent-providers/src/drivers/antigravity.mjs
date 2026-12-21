@@ -212,6 +212,8 @@ export function createAntigravityDriver(options = {}) {
     },
     capabilities: {
       resume: true,
+      fork: true,
+      forkAtTurn: false,
       steer: false,
       mcpServers: true,
       skills: true,
@@ -361,15 +363,33 @@ export function createAntigravityDriver(options = {}) {
             ? { _meta: { antigravity: { systemPrompt: { append: systemPromptAppend } } } }
             : {}),
         };
-        let sessionId = input.externalSessionId;
+        let sessionId = input.forkFromSessionId || input.externalSessionId;
         let metadata;
-        if (sessionId) {
+        if (input.forkFromSessionId) {
+          const supportsFork = Boolean(
+            info?.agentCapabilities?.sessionCapabilities?.fork ||
+              info?.agentCapabilities?.session_capabilities?.fork,
+          );
+          if (!supportsFork) {
+            throw new Error('Installed Antigravity CLI does not support session/fork');
+          }
+          loadingHistory = true;
+          try {
+            metadata = await proc.rpc('session/fork', { ...setup, sessionId: input.forkFromSessionId });
+          } finally {
+            loadingHistory = false;
+          }
+          sessionId = metadata.sessionId;
+        } else if (sessionId) {
           if (!info?.agentCapabilities?.loadSession) {
             throw new Error('Installed Antigravity CLI does not support session/load');
           }
           loadingHistory = true;
-          metadata = await proc.rpc('session/load', { ...setup, sessionId });
-          loadingHistory = false;
+          try {
+            metadata = await proc.rpc('session/load', { ...setup, sessionId });
+          } finally {
+            loadingHistory = false;
+          }
         } else {
           metadata = await proc.rpc('session/new', setup);
           sessionId = metadata.sessionId;
@@ -429,7 +449,12 @@ export function createAntigravityDriver(options = {}) {
           }
         }
         const promptPrefixes = [];
-        if (systemPromptAppend && !supportsNativeSystemPromptAppend && !input.externalSessionId) {
+        if (
+          systemPromptAppend &&
+          !supportsNativeSystemPromptAppend &&
+          !input.externalSessionId &&
+          !input.forkFromSessionId
+        ) {
           promptPrefixes.push(systemPromptAppend);
         }
         if (isPlanMode && !usedNativePlanMode) {

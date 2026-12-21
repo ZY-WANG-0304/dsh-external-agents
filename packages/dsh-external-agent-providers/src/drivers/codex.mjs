@@ -210,6 +210,8 @@ export function createCodexDriver(options = {}) {
     },
     capabilities: {
       resume: true,
+      fork: true,
+      forkAtTurn: true,
       steer: true,
       mcpServers: true,
       skills: true,
@@ -456,9 +458,15 @@ export function createCodexDriver(options = {}) {
                 ? 'on-request'
                 : 'never',
         };
-        const thread = input.externalSessionId
-          ? await proc.rpc('thread/resume', { ...setup, threadId: input.externalSessionId })
-          : await proc.rpc('thread/start', setup);
+        const thread = input.forkFromSessionId
+          ? await proc.rpc('thread/fork', {
+              ...setup,
+              threadId: input.forkFromSessionId,
+              ...(input.forkAtTurnId ? { lastTurnId: input.forkAtTurnId } : {}),
+            })
+          : input.externalSessionId
+            ? await proc.rpc('thread/resume', { ...setup, threadId: input.externalSessionId })
+            : await proc.rpc('thread/start', setup);
         activeThreadId = thread.thread.id;
         sink.emit({ type: 'session_bound', sessionId: activeThreadId });
         const baseTurnParams = {
@@ -468,12 +476,12 @@ export function createCodexDriver(options = {}) {
         };
         const resolvedModel = input.model || thread?.model || thread?.thread?.model;
         let started;
-        if (isPlanMode && resolvedModel) {
+        if ((isPlanMode || input.externalSessionId || input.forkFromSessionId) && resolvedModel) {
           try {
             started = await proc.rpc('turn/start', {
               ...baseTurnParams,
               collaborationMode: {
-                mode: 'plan',
+                mode: isPlanMode ? 'plan' : 'default',
                 settings: {
                   model: resolvedModel,
                   reasoning_effort: input.reasoningEffort || null,
@@ -490,6 +498,9 @@ export function createCodexDriver(options = {}) {
           started = await proc.rpc('turn/start', baseTurnParams);
         }
         activeTurnId = started?.turn?.id ?? null;
+        if (activeTurnId) {
+          sink.emit({ type: 'turn_bound', turnId: activeTurnId });
+        }
         bootFinished = true;
         if (completedBeforeBoot) {
           proc.complete();

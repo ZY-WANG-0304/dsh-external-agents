@@ -19,11 +19,6 @@ import z from '@deepseek-ai/schemastery';
 import { openLocalMcpBridge } from './bridge.mjs';
 import { officialToolTag } from './official-tools.mjs';
 import {
-  SESSION_HISTORY_MCP_TOOL,
-  SESSION_HISTORY_TOOL_NAME,
-  querySessionHistory,
-} from './session-history.mjs';
-import {
   buildDshHostEnvironmentBlock,
   collectVisibleSkillDefinitions,
   collectVisibleSkills,
@@ -40,6 +35,11 @@ import {
   collectDefaultDisabledTools,
   formatDshToolResultForMcp,
 } from './tool-filter.mjs';
+import {
+  SESSION_HISTORY_TOOL_DESCRIPTOR,
+  SESSION_HISTORY_TOOL_NAME,
+  executeSessionHistoryTool,
+} from './session-history-tool.mjs';
 
 export { openLocalMcpBridge } from './bridge.mjs';
 export {
@@ -55,6 +55,11 @@ export {
   normalizeSessionClassOverrides,
   resolveCapabilityPolicy,
 } from './capability-policy.mjs';
+export {
+  SESSION_HISTORY_TOOL_DESCRIPTOR,
+  SESSION_HISTORY_TOOL_NAME,
+  executeSessionHistoryTool,
+} from './session-history-tool.mjs';
 export {
   DEFAULT_DISABLED_TOOLS,
   DEFAULT_DISABLED_TOOL_PATTERNS,
@@ -1764,15 +1769,15 @@ export class ExternalHostBridgeService extends Service {
    */
   async openForCatalog({ session, parentAgent, toolsService, toolSet, catalog, includeHistoryRecall = false, signal }) {
     const pipeline = toolsService ? this.getDirectPipeline(parentAgent, toolsService) : null;
-    const exposedTools = includeHistoryRecall
-      ? [...catalog.mcpTools, SESSION_HISTORY_MCP_TOOL]
+    const exposedTools = includeHistoryRecall && !catalog.mcpToDsh.has(SESSION_HISTORY_TOOL_NAME)
+      ? [...catalog.mcpTools, SESSION_HISTORY_TOOL_DESCRIPTOR]
       : catalog.mcpTools;
     const bridge = await openLocalMcpBridge({
       serverName: HOST_MCP_SERVER_NAME,
       listTools: () => exposedTools,
       callTool: async (mcpToolName, args) => {
-        if (includeHistoryRecall && mcpToolName === SESSION_HISTORY_TOOL_NAME) {
-          return querySessionHistory(session, args);
+        if (includeHistoryRecall && mcpToolName === SESSION_HISTORY_TOOL_NAME && !catalog.mcpToDsh.has(mcpToolName)) {
+          return executeSessionHistoryTool(parentAgent?.session, args);
         }
         const dshToolName = catalog.mcpToDsh.get(mcpToolName);
         if (!dshToolName) {

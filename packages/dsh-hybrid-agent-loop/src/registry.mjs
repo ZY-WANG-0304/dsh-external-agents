@@ -27,6 +27,11 @@ import {
   spawnJsonLineProcess,
   stopProcess,
 } from './runtime-kit.mjs';
+import {
+  DEFAULT_HANDOFF_TOKEN_CAP,
+  MAX_HANDOFF_TOKEN_CAP,
+  MIN_HANDOFF_TOKEN_CAP,
+} from './handoff-budget.mjs';
 
 export const DRIVERS_LIST_PATH = '/api/dsh-external-agents/drivers';
 export const DRIVERS_REFRESH_MODELS_PATH = '/api/dsh-external-agents/refresh-models';
@@ -191,11 +196,20 @@ function normalizeProviderOverride(raw) {
 }
 
 const bundledDriverIds = ['codex', 'claude', 'antigravity'];
-const VALID_REPLY_BADGE_PLACEMENTS = new Set(['turn-tail', 'turn-tail-top', 'assistant-actions', 'hidden']);
+const VALID_REPLY_BADGE_PLACEMENTS = new Set([
+  'turn-tail',
+  'turn-tail-top',
+  'assistant-actions',
+  'assistant-actions-start',
+  'hidden',
+]);
 export const DEFAULT_DISPLAY_SETTINGS = Object.freeze({
   replyBadgePlacement: 'turn-tail-top',
   useEngineRunningIcon: true,
   showNativeReplyBadge: true,
+});
+export const DEFAULT_HANDOFF_SETTINGS = Object.freeze({
+  maxTokens: DEFAULT_HANDOFF_TOKEN_CAP,
 });
 
 function normalizeDisplaySettings(raw) {
@@ -210,11 +224,21 @@ function normalizeDisplaySettings(raw) {
   return { replyBadgePlacement, showNativeReplyBadge, useEngineRunningIcon: raw?.useEngineRunningIcon !== false };
 }
 
+function normalizeHandoffSettings(raw) {
+  const parsed = Number(raw?.maxTokens);
+  const maxTokens =
+    Number.isFinite(parsed)
+      ? Math.max(MIN_HANDOFF_TOKEN_CAP, Math.min(MAX_HANDOFF_TOKEN_CAP, Math.round(parsed)))
+      : DEFAULT_HANDOFF_SETTINGS.maxTokens;
+  return { maxTokens };
+}
+
 function readPersistedConfig(filePath) {
   const defaults = {
     providers: {},
     driverOrder: bundledDriverIds,
     display: { ...DEFAULT_DISPLAY_SETTINGS },
+    handoff: { ...DEFAULT_HANDOFF_SETTINGS },
   };
   if (!filePath || !existsSync(filePath)) return defaults;
   try {
@@ -241,7 +265,8 @@ function readPersistedConfig(filePath) {
         .sort((a, b) => rank(a) - rank(b));
     }
     const display = normalizeDisplaySettings(parsed?.display);
-    return { providers, driverOrder, display };
+    const handoff = normalizeHandoffSettings(parsed?.handoff);
+    return { providers, driverOrder, display, handoff };
   } catch {
     return defaults;
   }
@@ -324,6 +349,8 @@ export function normalizeCapabilities(rawCapabilities) {
   const cap = rawCapabilities && typeof rawCapabilities === 'object' ? rawCapabilities : {};
   return Object.freeze({
     resume: cap.resume !== false,
+    fork: Boolean(cap.fork),
+    forkAtTurn: Boolean(cap.forkAtTurn),
     steer: Boolean(cap.steer),
     mcpServers: Boolean(cap.mcpServers),
     skills: Boolean(cap.skills),
@@ -716,6 +743,8 @@ class DriverRecord {
       refreshing: this.isRefreshing(),
       capabilities: {
         resume: capabilities.resume,
+        fork: capabilities.fork,
+        forkAtTurn: capabilities.forkAtTurn,
         steer: capabilities.steer,
         mcpServers: capabilities.mcpServers,
         skills: capabilities.skills,
@@ -760,6 +789,7 @@ export class ExternalAgentsService extends Service {
     const config = readPersistedConfig(this.configFilePath);
     this.providerOverrides = config.providers;
     this.displaySettings = config.display;
+    this.handoffSettings = config.handoff;
     // Provider settings historically live under DSH home. Keep card moves in
     // their own file so a drag never rewrites another runtime's provider settings.
     const profileDir = ctx.get?.('profileContext')?.dir;
@@ -848,6 +878,7 @@ export class ExternalAgentsService extends Service {
               drivers,
               refreshing: drivers.some((d) => d.refreshing),
               display: this.getDisplaySettings(),
+              handoff: this.getHandoffSettings(),
             },
             { headers: { 'cache-control': 'no-store' } },
           );
@@ -892,6 +923,7 @@ export class ExternalAgentsService extends Service {
                 refreshing: drivers.some((d) => d.refreshing),
                 overrides: this.getProviderOverrides(),
                 display: this.getDisplaySettings(),
+                handoff: this.getHandoffSettings(),
               },
               { headers: { 'cache-control': 'no-store' } },
             );
@@ -916,7 +948,10 @@ export class ExternalAgentsService extends Service {
                 !VALID_REPLY_BADGE_PLACEMENTS.has(rawDisplay.replyBadgePlacement))
             ) {
               return Response.json(
-                { error: 'display.replyBadgePlacement must be one of turn-tail, turn-tail-top, assistant-actions, hidden' },
+                {
+                  error:
+                    'display.replyBadgePlacement must be one of turn-tail, turn-tail-top, assistant-actions, assistant-actions-start, hidden',
+                },
                 { status: 400 },
               );
             }
@@ -930,6 +965,41 @@ export class ExternalAgentsService extends Service {
               return Response.json(
                 {
                   display,
+                  drivers: this.listDrivers(),
+                },
+                { headers: { 'cache-control': 'no-store' } },
+              );
+            } catch (error) {
+              return Response.json(
+                { error: error instanceof Error ? error.message : String(error) },
+                { status: 500 },
+              );
+            }
+          }
+          if ('handoff' in body) {
+            const rawHandoff = body.handoff;
+            if (!rawHandoff || typeof rawHandoff !== 'object' || Array.isArray(rawHandoff)) {
+              return Response.json({ error: 'handoff must be an object' }, { status: 400 });
+            }
+            if (
+              !('maxTokens' in rawHandoff) ||
+              typeof rawHandoff.maxTokens !== 'number' ||
+              !Number.isInteger(rawHandoff.maxTokens) ||
+              rawHandoff.maxTokens < MIN_HANDOFF_TOKEN_CAP ||
+              rawHandoff.maxTokens > MAX_HANDOFF_TOKEN_CAP
+            ) {
+              return Response.json(
+                {
+                  error: `handoff.maxTokens must be an integer between ${MIN_HANDOFF_TOKEN_CAP} and ${MAX_HANDOFF_TOKEN_CAP}`,
+                },
+                { status: 400 },
+              );
+            }
+            try {
+              const handoff = this.updateHandoffSettings(rawHandoff);
+              return Response.json(
+                {
+                  handoff,
                   drivers: this.listDrivers(),
                 },
                 { headers: { 'cache-control': 'no-store' } },
@@ -1126,7 +1196,12 @@ export class ExternalAgentsService extends Service {
     });
     const stored = this.configFilePath
       ? readPersistedConfig(this.configFilePath)
-      : { providers: this.providerOverrides, driverOrder: this.driverOrder, display: this.displaySettings };
+      : {
+          providers: this.providerOverrides,
+          driverOrder: this.driverOrder,
+          display: this.displaySettings,
+          handoff: this.handoffSettings,
+        };
     writePersistedConfig(this.configFilePath, { ...stored, display: next });
     this.displaySettings = next;
     this.hostCtx.emit('external-agent/driver-changed', {
@@ -1134,6 +1209,32 @@ export class ExternalAgentsService extends Service {
       display: next,
     });
     return this.getDisplaySettings();
+  }
+
+  getHandoffSettings() {
+    return { ...this.handoffSettings };
+  }
+
+  updateHandoffSettings(patch = {}) {
+    const next = normalizeHandoffSettings({
+      ...this.handoffSettings,
+      ...patch,
+    });
+    const stored = this.configFilePath
+      ? readPersistedConfig(this.configFilePath)
+      : {
+          providers: this.providerOverrides,
+          driverOrder: this.driverOrder,
+          display: this.displaySettings,
+          handoff: this.handoffSettings,
+        };
+    writePersistedConfig(this.configFilePath, { ...stored, handoff: next });
+    this.handoffSettings = next;
+    this.hostCtx.emit('external-agent/driver-changed', {
+      action: 'handoff-updated',
+      handoff: next,
+    });
+    return this.getHandoffSettings();
   }
 
   /**
@@ -1150,7 +1251,12 @@ export class ExternalAgentsService extends Service {
     const prevBinaryPath = record.configuredBinaryPath();
     const prevEnabled = record.isEnabled();
     const stored = this.configFilePath ? readPersistedConfig(this.configFilePath)
-      : { providers: this.providerOverrides, driverOrder: this.driverOrder };
+      : {
+          providers: this.providerOverrides,
+          driverOrder: this.driverOrder,
+          display: this.displaySettings,
+          handoff: this.handoffSettings,
+        };
     const current =
       patch.reset === true ? {} : normalizeProviderOverride({ ...stored.providers[driverId] });
 

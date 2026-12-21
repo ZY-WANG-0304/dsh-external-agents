@@ -105,6 +105,7 @@ export const PLAN_MODE_SAFE_HOST_TOOLS = Object.freeze([
   'session_event_trace',
   'session_event_read',
   'session_read',
+  'dsh_session_history',
   'get_goal',
   'goal_get',
   'goal_list',

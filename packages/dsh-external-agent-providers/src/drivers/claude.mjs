@@ -215,6 +215,8 @@ export function createClaudeDriver(options = {}) {
     },
     capabilities: {
       resume: true,
+      fork: true,
+      forkAtTurn: false,
       steer: false,
       mcpServers: true,
       skills: true,
@@ -334,7 +336,11 @@ export function createClaudeDriver(options = {}) {
         '--permission-prompt-tool',
         'stdio',
         ...(input.model ? ['--model', input.model] : []),
-        ...(input.externalSessionId ? ['--resume', input.externalSessionId] : []),
+        ...(input.forkFromSessionId
+          ? ['--resume', input.forkFromSessionId, '--fork-session']
+          : input.externalSessionId
+            ? ['--resume', input.externalSessionId]
+            : []),
       ];
 
       let currentInputTokens = 0;

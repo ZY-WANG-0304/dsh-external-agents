@@ -43,6 +43,13 @@ export {
   readCliBinding,
   resolveCliExecutionPolicy,
 } from './external-driver.mjs';
+export {
+  DEFAULT_HANDOFF_TOKEN_CAP,
+  HISTORY_TOOL_NAME,
+  buildBudgetedHandoff,
+  computeHandoffCharBudget,
+  estimateTokens,
+} from './handoff-budget.mjs';
 
 export const DEFAULT_MAX_PARALLEL_TOOL_CALLS = 8;
 export const CONFIGURED_AGENT_IDENTITIES_KEY = 'configuredAgentIdentities';
