@@ -44,6 +44,118 @@ window.__ModuleLoader__.load({
     const DRIVERS_API_PATH = '/api/dsh-external-agents/drivers';
     const DRIVERS_REFRESH_MODELS_API_PATH = '/api/dsh-external-agents/refresh-models';
     const DRIVERS_CONFIG_API_PATH = '/api/dsh-external-agents/config';
+    const BRIDGE_CATALOG_API_PATH = '/api/dsh-external-agents/host-bridge/catalog';
+    const EMPTY_STRING_LIST = Object.freeze([]);
+    const DEFAULT_DISABLED_TOOLS = Object.freeze([
+      'create_worktree',
+      'ralph',
+      'ralph-loop',
+      'team_task_create',
+      'team_task_get',
+      'team_task_list',
+      'team_task_update',
+      'web_fetch',
+      'web_search',
+      'workflow',
+    ]);
+    const DEFAULT_BRIDGE_DRAFTS = Object.freeze({
+      hostContext: true,
+      historyRecall: true,
+      mcp: true,
+      skills: true,
+      tools: true,
+      disabledSkills: EMPTY_STRING_LIST,
+      disabledMcpServers: EMPTY_STRING_LIST,
+      disabledTools: DEFAULT_DISABLED_TOOLS,
+    });
+
+    const normalizeStringList = (raw) => {
+      if (!Array.isArray(raw) || raw.length === 0) return [];
+      const seen = new Set();
+      const out = [];
+      for (const item of raw) {
+        if (typeof item !== 'string') continue;
+        const trimmed = item.trim();
+        if (!trimmed || seen.has(trimmed)) continue;
+        seen.add(trimmed);
+        out.push(trimmed);
+      }
+      out.sort();
+      return out;
+    };
+
+    const stringListEquals = (a, b) => {
+      const left = Array.isArray(a) ? a : EMPTY_STRING_LIST;
+      const right = Array.isArray(b) ? b : EMPTY_STRING_LIST;
+      if (left.length !== right.length) return false;
+      for (let i = 0; i < left.length; i += 1) {
+        if (left[i] !== right[i]) return false;
+      }
+      return true;
+    };
+
+    const normalizeBridgeDrafts = (raw) => ({
+      hostContext: typeof raw?.hostContext === 'boolean' ? raw.hostContext : DEFAULT_BRIDGE_DRAFTS.hostContext,
+      historyRecall: typeof raw?.historyRecall === 'boolean' ? raw.historyRecall : DEFAULT_BRIDGE_DRAFTS.historyRecall,
+      mcp: typeof raw?.mcp === 'boolean' ? raw.mcp : DEFAULT_BRIDGE_DRAFTS.mcp,
+      skills: typeof raw?.skills === 'boolean' ? raw.skills : DEFAULT_BRIDGE_DRAFTS.skills,
+      tools: typeof raw?.tools === 'boolean' ? raw.tools : DEFAULT_BRIDGE_DRAFTS.tools,
+      disabledSkills: normalizeStringList(raw?.disabledSkills),
+      disabledMcpServers: normalizeStringList(raw?.disabledMcpServers),
+      disabledTools: Array.isArray(raw?.disabledTools)
+        ? normalizeStringList(raw.disabledTools)
+        : [...DEFAULT_BRIDGE_DRAFTS.disabledTools],
+    });
+
+    const bridgeDraftsKey = (raw) => {
+      const n = normalizeBridgeDrafts(raw);
+      return JSON.stringify(n);
+    };
+
+    const bridgeDraftsEqual = (a, b) => {
+      const left = normalizeBridgeDrafts(a);
+      const right = normalizeBridgeDrafts(b);
+      return (
+        left.hostContext === right.hostContext &&
+        left.historyRecall === right.historyRecall &&
+        left.mcp === right.mcp &&
+        left.skills === right.skills &&
+        left.tools === right.tools &&
+        stringListEquals(left.disabledSkills, right.disabledSkills) &&
+        stringListEquals(left.disabledMcpServers, right.disabledMcpServers) &&
+        stringListEquals(left.disabledTools, right.disabledTools)
+      );
+    };
+
+    const resolvePresetBaseBridgeDrafts = (bridgeDefaults, presetId) => {
+      const fallback = normalizeBridgeDrafts(bridgeDefaults);
+      const byPreset = bridgeDefaults?.byPreset;
+      if (presetId && byPreset && typeof byPreset === 'object' && byPreset[presetId]) {
+        return normalizeBridgeDrafts({ ...fallback, ...byPreset[presetId] });
+      }
+      return fallback;
+    };
+
+    const normalizePresetBridgeDraftsMap = (bridgeDefaults) => {
+      const byPreset = bridgeDefaults?.byPreset;
+      const out = {};
+      if (byPreset && typeof byPreset === 'object' && !Array.isArray(byPreset)) {
+        for (const [presetId, entry] of Object.entries(byPreset)) {
+          if (!presetId) continue;
+          out[presetId] = resolvePresetBaseBridgeDrafts(bridgeDefaults, presetId);
+        }
+      }
+      return out;
+    };
+
+    const bridgeDefaultsSignature = (bridgeDefaults) => {
+      const base = normalizeBridgeDrafts(bridgeDefaults);
+      const byPreset = normalizePresetBridgeDraftsMap(bridgeDefaults);
+      const sortedPresetKeys = Object.keys(byPreset).sort();
+      const orderedByPreset = {};
+      for (const key of sortedPresetKeys) orderedByPreset[key] = byPreset[key];
+      return JSON.stringify({ base, byPreset: orderedByPreset });
+    };
     const SETTINGS_SECTION_ID = 'external-agents';
     const BUILD_DRIVER_DOC_URL =
       'https://github.com/ZY-WANG-0304/dsh-external-agents/blob/main/docs/build-a-driver.md';
@@ -106,6 +218,63 @@ window.__ModuleLoader__.load({
         'settings.binaryPath.hint': '留空时自动在 PATH、~/.local/bin、Homebrew 中探测；填写绝对路径可固定指定版本。',
         'settings.exposeUnavailable.label': '未检测到 CLI 时仍显示路由',
         'settings.exposeUnavailable.hint': '开启后，即使本机未检测到可执行文件，也会在模型列表中保留占位项。',
+        'settings.bridge.title': '桥接默认值',
+        'settings.bridge.hint': '按 Agent 模式配置该 Provider 的默认桥接策略；会话中仍可微调。',
+        'settings.bridge.presetLabel': 'Agent 模式',
+        'settings.bridge.presetDefault': '默认',
+        'settings.bridge.reset': '重置为预设',
+        'settings.bridge.resetTitle': '将当前模式的桥接配置重置为插件预设默认值',
+        'settings.bridge.minimalUnsupported': '极简模式不支持宿主能力桥接；该模式下不会向外部智能体传递宿主上下文、技能、MCP 或 DSH 工具。',
+        'settings.bridge.scopeNote': '仅展示当前模式的全局静态可见能力；项目目录（cwd）级技能与会话动态工具在会话侧边栏实时展示。',
+        'settings.bridge.searchPlaceholder': '搜索技能、MCP、工具或上下文',
+        'settings.bridge.searchEmpty': '没有匹配的技能、MCP 或工具。',
+        'settings.bridge.loading': '正在读取 DSH 能力清单…',
+        'settings.bridge.hostContext': '宿主上下文',
+        'settings.bridge.hostContextHint': '为外部智能体提供 DSH 宿主环境与会话历史上下文。',
+        'settings.bridge.hostInfo': '宿主信息注入',
+        'settings.bridge.hostInfoHint': '主动注入当前工作区、配置与预设说明。',
+        'settings.bridge.historyRecall': '会话历史召回',
+        'settings.bridge.historyRecallHint': '允许外部智能体按需查阅当前会话历史。',
+        'settings.bridge.showOptions': '查看选项',
+        'settings.bridge.hideOptions': '收起选项',
+        'settings.bridge.mcp': 'MCP',
+        'settings.bridge.mcpHint': 'DSH 配置的 MCP server 交给 provider 自己的 MCP client 连接；按 server 开关。',
+        'settings.bridge.mcpCount': '{enabled}/{total} server',
+        'settings.bridge.mcpShowServers': '查看服务',
+        'settings.bridge.mcpHideServers': '收起服务',
+        'settings.bridge.mcpShowInterfaces': '查看接口',
+        'settings.bridge.mcpHideInterfaces': '收起接口',
+        'settings.bridge.mcpInterfacesEmpty': '当前 DSH 视野里没有可展示的接口。',
+        'settings.bridge.mcpToolCount': '{count} 工具',
+        'settings.bridge.mcpEmpty': '当前 profile 没有配置 MCP server。',
+        'settings.bridge.skills': '技能',
+        'settings.bridge.skillsHint': 'DSH 技能交给 provider 原生加载；可按分组或单条 skill 开关。',
+        'settings.bridge.skillsShowGroups': '查看分组',
+        'settings.bridge.skillsHideGroups': '收起分组',
+        'settings.bridge.skillsShowItems': '查看技能',
+        'settings.bridge.skillsHideItems': '收起技能',
+        'settings.bridge.skillsCount': '{enabled}/{total} 技能',
+        'settings.bridge.skillsEmpty': '当前 profile 没有可传递的 DSH 技能。',
+        'settings.bridge.tools': '工具',
+        'settings.bridge.toolsHint': 'DSH 宿主工具；分为官方工具与用户插件工具，可按组或逐项开关。',
+        'settings.bridge.toolsShowGroups': '查看分组',
+        'settings.bridge.toolsHideGroups': '收起分组',
+        'settings.bridge.toolsShowItems': '查看工具',
+        'settings.bridge.toolsHideItems': '收起工具',
+        'settings.bridge.officialTools': '官方工具',
+        'settings.bridge.officialToolsHint': 'DSH 官方预装工具；组内按 DSH 注册顺序。',
+        'settings.bridge.userTools': '用户插件工具',
+        'settings.bridge.userToolsHint': '用户安装插件注册的工具；组内按 DSH 注册顺序。',
+        'settings.bridge.toolsEmpty': '当前没有可桥接的 DSH 宿主工具。',
+        'settings.bridge.unsupportedMcp': '当前 provider 不支持 MCP 桥接。',
+        'settings.bridge.unsupportedSkills': '当前 provider 不支持原生技能。',
+        'settings.bridge.mcpReason.server-disabled': 'DSH 中已禁用',
+        'settings.bridge.mcpReason.credential-managed': '凭据由 DSH 管理',
+        'settings.bridge.mcpReason.unsupported': '传输方式不支持',
+        'settings.bridge.subagents': '子智能体',
+        'settings.bridge.subagentsHint': '使用 DSH 模型路由与审批的子智能体工具。',
+        'settings.bridge.web': '联网工具',
+        'settings.bridge.webHint': 'DSH 的 web_search / web_fetch；外部 CLI 通常自带联网。',
         'settings.save': '保存',
         'settings.saving': '保存中…',
         'settings.reset': '恢复默认',
@@ -165,6 +334,63 @@ window.__ModuleLoader__.load({
         'settings.binaryPath.hint': 'Auto-detects from PATH, ~/.local/bin, and Homebrew when empty. Set an absolute path to pin a specific binary.',
         'settings.exposeUnavailable.label': 'Show route when CLI is unavailable',
         'settings.exposeUnavailable.hint': 'Keep a placeholder entry in the model picker even when the binary is not detected locally.',
+        'settings.bridge.title': 'Bridge defaults',
+        'settings.bridge.hint': 'Per-preset bridge defaults for this provider; each session can still override them.',
+        'settings.bridge.presetLabel': 'Agent mode',
+        'settings.bridge.presetDefault': 'Default',
+        'settings.bridge.reset': 'Reset defaults',
+        'settings.bridge.resetTitle': 'Reset this mode’s bridge settings to plugin built-in defaults',
+        'settings.bridge.minimalUnsupported': 'Minimal mode does not support Harness host bridging; no host context, skills, MCP servers, or DSH tools are passed.',
+        'settings.bridge.scopeNote': 'Shows static capabilities visible to this preset; project (cwd) skills and dynamic session tools are adjusted live in the session sidebar.',
+        'settings.bridge.searchPlaceholder': 'Search skills, MCP, tools, or context',
+        'settings.bridge.searchEmpty': 'No matching skills, MCP servers, or tools.',
+        'settings.bridge.loading': 'Loading DSH capability catalog…',
+        'settings.bridge.hostContext': 'Host context',
+        'settings.bridge.hostContextHint': 'Provide DSH host environment and session history context.',
+        'settings.bridge.hostInfo': 'Host info injection',
+        'settings.bridge.hostInfoHint': 'Inject workspace, config, and preset guidance.',
+        'settings.bridge.historyRecall': 'Session history recall',
+        'settings.bridge.historyRecallHint': 'Allow querying earlier turns in this session on demand.',
+        'settings.bridge.showOptions': 'Show options',
+        'settings.bridge.hideOptions': 'Hide options',
+        'settings.bridge.mcp': 'MCP',
+        'settings.bridge.mcpHint': 'DSH MCP server configs are connected by the provider\'s own MCP client; server-level switches.',
+        'settings.bridge.mcpCount': '{enabled}/{total} servers',
+        'settings.bridge.mcpShowServers': 'Show servers',
+        'settings.bridge.mcpHideServers': 'Hide servers',
+        'settings.bridge.mcpShowInterfaces': 'Show interfaces',
+        'settings.bridge.mcpHideInterfaces': 'Hide interfaces',
+        'settings.bridge.mcpInterfacesEmpty': 'No visible interfaces in DSH.',
+        'settings.bridge.mcpToolCount': '{count} tools',
+        'settings.bridge.mcpEmpty': 'No MCP servers configured in this profile.',
+        'settings.bridge.skills': 'Skills',
+        'settings.bridge.skillsHint': 'DSH skills are loaded natively by the provider; toggle by group or individual skill.',
+        'settings.bridge.skillsShowGroups': 'Show groups',
+        'settings.bridge.skillsHideGroups': 'Hide groups',
+        'settings.bridge.skillsShowItems': 'Show skills',
+        'settings.bridge.skillsHideItems': 'Hide skills',
+        'settings.bridge.skillsCount': '{enabled}/{total} skills',
+        'settings.bridge.skillsEmpty': 'No DSH skills available in this profile.',
+        'settings.bridge.tools': 'Tools',
+        'settings.bridge.toolsHint': 'DSH host tools grouped into official and user-plugin tools; toggle by group or tool.',
+        'settings.bridge.toolsShowGroups': 'Show groups',
+        'settings.bridge.toolsHideGroups': 'Hide groups',
+        'settings.bridge.toolsShowItems': 'Show tools',
+        'settings.bridge.toolsHideItems': 'Hide tools',
+        'settings.bridge.officialTools': 'Official tools',
+        'settings.bridge.officialToolsHint': 'Tools from DSH official preinstalled packages; DSH registration order.',
+        'settings.bridge.userTools': 'User plugin tools',
+        'settings.bridge.userToolsHint': 'Tools registered by user-installed plugins; DSH registration order.',
+        'settings.bridge.toolsEmpty': 'No bridgeable DSH host tools available.',
+        'settings.bridge.unsupportedMcp': 'This provider does not support MCP bridging.',
+        'settings.bridge.unsupportedSkills': 'This provider does not support native skills.',
+        'settings.bridge.mcpReason.server-disabled': 'Disabled in DSH',
+        'settings.bridge.mcpReason.credential-managed': 'DSH credential-managed',
+        'settings.bridge.mcpReason.unsupported': 'Unsupported transport',
+        'settings.bridge.subagents': 'Subagents',
+        'settings.bridge.subagentsHint': 'Subagent tools that use DSH model routes and approvals.',
+        'settings.bridge.web': 'Web tools',
+        'settings.bridge.webHint': 'DSH web_search / web_fetch; external CLIs usually bring their own web access.',
         'settings.save': 'Save',
         'settings.saving': 'Saving…',
         'settings.reset': 'Reset',
@@ -265,10 +491,68 @@ window.__ModuleLoader__.load({
       '.dsh-ext-settings-btn-primary{background:var(--dsw-alias-state-business-primary,#4d6bfe);border-color:transparent;color:#fff}',
       '@media (hover:hover){.dsh-ext-settings-btn-primary:hover:not(:disabled){background:var(--dsw-alias-state-business-primary,#4d6bfe);filter:brightness(1.06)}}',
       '.dsh-ext-settings-switch{position:relative;display:inline-flex;align-items:center;width:36px;height:20px;padding:2px;border:none;border-radius:999px;background:var(--dsw-alias-border-l3,rgba(128,128,128,0.35));cursor:pointer;transition:background-color 140ms ease;flex:none}',
-      '.dsh-ext-settings-switch[aria-checked="true"]{background:var(--dsw-alias-state-business-primary,#4d6bfe)}',
+      '.dsh-ext-settings-switch[aria-checked="true"]{background:var(--dsw-alias-brand-primary,var(--dsw-alias-label-primary,#18181b))}',
       '.dsh-ext-settings-switch:disabled{opacity:0.5;cursor:default}',
-      '.dsh-ext-settings-switch-thumb{width:16px;height:16px;border-radius:50%;background:#fff;transition:transform 140ms ease;transform:translateX(0)}',
+      '.dsh-ext-settings-switch-thumb{width:16px;height:16px;border-radius:50%;background:var(--dsw-alias-bg-layer-1,#fff);transition:transform 140ms ease;transform:translateX(0)}',
       '.dsh-ext-settings-switch[aria-checked="true"] .dsh-ext-settings-switch-thumb{transform:translateX(16px)}',
+      '.dsh-ext-settings-switch[data-size="md"]{width:32px;height:18px;padding:2px}',
+      '.dsh-ext-settings-switch[data-size="md"] .dsh-ext-settings-switch-thumb{width:14px;height:14px}',
+      '.dsh-ext-settings-switch[data-size="md"][aria-checked="true"] .dsh-ext-settings-switch-thumb{transform:translateX(14px)}',
+      '.dsh-ext-settings-switch[data-size="sm"]{width:28px;height:16px;padding:2px}',
+      '.dsh-ext-settings-switch[data-size="sm"] .dsh-ext-settings-switch-thumb{width:12px;height:12px}',
+      '.dsh-ext-settings-switch[data-size="sm"][aria-checked="true"] .dsh-ext-settings-switch-thumb{transform:translateX(12px)}',
+      '.dsh-ext-bridge-panel{display:flex;flex-direction:column;gap:8px;padding-top:4px;border-top:0.5px solid var(--dsw-alias-border-l2,rgba(128,128,128,0.16))}',
+      '.dsh-ext-bridge-head{display:flex;align-items:flex-end;justify-content:space-between;gap:10px;flex-wrap:wrap}',
+      '.dsh-ext-bridge-toolbar{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}',
+      '.dsh-ext-bridge-preset-bar{display:inline-flex;align-items:center;gap:6px;flex:none}',
+      '.dsh-ext-bridge-head-controls{display:inline-flex;align-items:center;gap:8px;flex-wrap:wrap;flex:none}',
+      '.dsh-ext-bridge-reset-btn{appearance:none;display:inline-flex;align-items:center;justify-content:center;height:26px;padding:0 9px;border:0.5px solid var(--dsw-alias-border-l2,rgba(128,128,128,0.22));border-radius:var(--dsw-radius-sm,8px);background:transparent;color:var(--dsw-alias-label-secondary);font:inherit;font-size:11.5px;line-height:16px;font-weight:500;cursor:pointer;white-space:nowrap;transition:background-color 100ms ease,color 100ms ease,border-color 100ms ease,opacity 100ms ease}',
+      '@media (hover:hover){.dsh-ext-bridge-reset-btn:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary);border-color:var(--dsw-alias-border-l3,rgba(128,128,128,0.35))}}',
+      '.dsh-ext-bridge-reset-btn:focus-visible{outline:none;box-shadow:0 0 0 2px var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary,#4d6bfe))}',
+      '.dsh-ext-bridge-reset-btn:disabled{opacity:0.42;cursor:default}',
+      '.dsh-ext-bridge-preset-label{font-size:11.5px;line-height:16px;color:var(--dsw-alias-label-tertiary);white-space:nowrap}',
+      '.dsh-ext-bridge-preset-tabs{display:inline-flex;align-items:center;gap:2px;padding:2px;border:0.5px solid var(--dsw-alias-border-l2,rgba(128,128,128,0.2));border-radius:var(--dsw-radius-sm,8px);background:var(--dsw-alias-bg-module-platform,rgba(128,128,128,0.06))}',
+      '.dsh-ext-bridge-preset-tab{appearance:none;display:inline-flex;align-items:center;gap:4px;height:22px;padding:0 8px;border:none;border-radius:6px;background:transparent;color:var(--dsw-alias-label-secondary);font:inherit;font-size:11.5px;line-height:16px;font-weight:500;cursor:pointer;white-space:nowrap;transition:background-color 100ms ease,color 100ms ease}',
+      '@media (hover:hover){.dsh-ext-bridge-preset-tab:hover{color:var(--dsw-alias-label-primary)}}',
+      '.dsh-ext-bridge-preset-tab[data-active="true"]{background:var(--dsw-alias-bg-layer-1,#fff);color:var(--dsw-alias-label-primary);box-shadow:0 1px 2px rgba(0,0,0,0.06)}',
+      '.dsh-ext-bridge-preset-select{height:28px;padding:0 8px;border:0.5px solid var(--dsw-alias-border-l2,rgba(128,128,128,0.22));border-radius:var(--dsw-radius-sm,8px);background:var(--dsw-alias-bg-layer-1,transparent);color:var(--dsw-alias-label-primary);font:inherit;font-size:12px;line-height:16px;outline:none;cursor:pointer}',
+      '.dsh-ext-bridge-preset-select:focus{border-color:var(--dsw-alias-border-l3,rgba(128,128,128,0.45))}',
+      '.dsh-ext-bridge-minimal{padding:12px 14px;border:0.5px solid var(--dsw-alias-border-l2,rgba(128,128,128,0.18));border-radius:var(--dsw-radius-md,10px);background:var(--dsw-alias-bg-module-platform,rgba(128,128,128,0.05));font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary)}',
+      '.dsh-ext-bridge-note{margin:0;font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary)}',
+      '.dsh-ext-bridge-search-wrap{position:relative;display:flex;align-items:center;min-width:200px;flex:1;max-width:260px}',
+      '.dsh-ext-bridge-search-icon{position:absolute;left:9px;width:13px;height:13px;color:var(--dsw-alias-label-tertiary);pointer-events:none;flex:none}',
+      '.dsh-ext-bridge-search{width:100%;box-sizing:border-box;height:28px;padding:0 26px 0 28px;border:0.5px solid var(--dsw-alias-border-l2,rgba(128,128,128,0.22));border-radius:var(--dsw-radius-sm,8px);background:var(--dsw-alias-bg-layer-1,transparent);color:var(--dsw-alias-label-primary);font-size:12px;line-height:16px;outline:none;transition:border-color 120ms ease}',
+      '.dsh-ext-bridge-search::placeholder{color:var(--dsw-alias-label-tertiary)}',
+      '.dsh-ext-bridge-search:focus{border-color:var(--dsw-alias-border-l3,rgba(128,128,128,0.45))}',
+      '.dsh-ext-bridge-search-clear{position:absolute;right:5px;display:inline-flex;align-items:center;justify-content:center;width:18px;height:18px;border:none;border-radius:999px;background:transparent;color:var(--dsw-alias-label-tertiary);font-size:13px;line-height:1;cursor:pointer;padding:0}',
+      '@media (hover:hover){.dsh-ext-bridge-search-clear:hover{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}}',
+      '.dsh-ext-bridge-cards{display:flex;flex-direction:column;gap:6px}',
+      '.dsh-ext-bridge-card{border:0.5px solid var(--dsw-alias-border-l2,rgba(128,128,128,0.18));border-radius:var(--dsw-radius-md,10px);background:var(--dsw-alias-bg-layer-1,transparent);overflow:hidden}',
+      '.dsh-ext-bridge-card-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;padding:10px 12px}',
+      '.dsh-ext-bridge-card-main{display:flex;flex-direction:column;gap:3px;min-width:0;flex:1}',
+      '.dsh-ext-bridge-card-title-row{display:flex;align-items:center;gap:6px;flex-wrap:wrap}',
+      '.dsh-ext-bridge-card-title{font-size:12.5px;line-height:18px;font-weight:600;color:var(--dsw-alias-label-primary)}',
+      '.dsh-ext-bridge-pill{display:inline-flex;align-items:center;padding:1px 6px;border-radius:var(--dsw-radius-xs,4px);background:var(--dsw-alias-bg-module-platform,rgba(128,128,128,0.1));font-size:11px;line-height:15px;font-variant-numeric:tabular-nums;color:var(--dsw-alias-label-secondary)}',
+      '.dsh-ext-bridge-card-desc{margin:0;font-size:11.5px;line-height:16px;color:var(--dsw-alias-label-tertiary)}',
+      '.dsh-ext-bridge-disclosure{appearance:none;display:inline-flex;align-items:center;gap:4px;align-self:flex-start;margin-top:2px;margin-left:-6px;padding:2px 6px;border:none;border-radius:var(--dsw-radius-xs,4px);background:transparent;color:var(--dsw-alias-label-secondary);font:inherit;font-size:11.5px;line-height:16px;font-weight:500;cursor:pointer;transition:background-color 100ms ease,color 100ms ease}',
+      '@media (hover:hover){.dsh-ext-bridge-disclosure:hover{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}}',
+      '.dsh-ext-bridge-chevron{display:inline-block;width:12px;height:12px;transition:transform 140ms ease;transform:rotate(0deg)}',
+      '.dsh-ext-bridge-disclosure[aria-expanded="true"] .dsh-ext-bridge-chevron{transform:rotate(90deg)}',
+      '.dsh-ext-bridge-card-body{border-top:0.5px solid var(--dsw-alias-border-l2,rgba(128,128,128,0.14));display:flex;flex-direction:column}',
+      '.dsh-ext-bridge-subrow{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;padding:8px 12px}',
+      '.dsh-ext-bridge-subrow+.dsh-ext-bridge-subrow{border-top:0.5px solid var(--dsw-alias-border-l2,rgba(128,128,128,0.12))}',
+      '.dsh-ext-bridge-subrow-main{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1}',
+      '.dsh-ext-bridge-subrow-title{display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:12px;line-height:17px;font-weight:500;color:var(--dsw-alias-label-primary)}',
+      '.dsh-ext-bridge-subrow-desc{margin:0;font-size:11px;line-height:15px;color:var(--dsw-alias-label-tertiary);overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical}',
+      '.dsh-ext-bridge-meta-line{display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary)}',
+      '.dsh-ext-bridge-status-dot{width:6px;height:6px;border-radius:50%;flex:none;background:var(--dsw-alias-label-dimmed,#888)}',
+      '.dsh-ext-bridge-status-dot[data-state="connected"]{background:var(--dsw-alias-state-success-primary,#22c55e)}',
+      '.dsh-ext-bridge-status-dot[data-state="error"]{background:var(--dsw-alias-state-error-primary,#ef4444)}',
+      '.dsh-ext-bridge-nested{background:var(--dsw-alias-bg-module-platform,rgba(128,128,128,0.06));border-top:0.5px solid var(--dsw-alias-border-l2,rgba(128,128,128,0.12));max-height:220px;overflow-y:auto}',
+      '.dsh-ext-bridge-item{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;padding:7px 12px 7px 16px}',
+      '.dsh-ext-bridge-item+.dsh-ext-bridge-item{border-top:0.5px solid var(--dsw-alias-border-l2,rgba(128,128,128,0.1))}',
+      '.dsh-ext-bridge-item-name{font-size:11.5px;line-height:16px;font-weight:500;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--dsw-alias-label-primary);word-break:break-word}',
+      '.dsh-ext-bridge-empty{padding:10px 12px;font-size:11.5px;line-height:16px;color:var(--dsw-alias-label-tertiary)}',
       '.dsh-ext-settings-editor{border-top:0.5px solid var(--dsw-alias-border-l2,rgba(128,128,128,0.16));padding-top:10px;display:flex;flex-direction:column;gap:10px}',
       '.dsh-ext-settings-meta{display:grid;grid-template-columns:88px 1fr;gap:4px 10px;font-size:12px;line-height:18px}',
       '.dsh-ext-settings-meta-key{color:var(--dsw-alias-label-tertiary)}',
@@ -496,6 +780,1029 @@ window.__ModuleLoader__.load({
         },
         refresh,
       };
+    }
+
+    const EMPTY_BRIDGE_CATALOG = Object.freeze({
+      loaded: false,
+      loading: false,
+      globalEnabled: true,
+      defaultPresetId: 'standard',
+      presets: [],
+      byPreset: {},
+      skills: [],
+      skillGroups: [],
+      mcpServers: [],
+      tools: [],
+    });
+
+    function createBridgeCatalogStore() {
+      let snapshot = EMPTY_BRIDGE_CATALOG;
+      const inFlightByKey = new Map();
+      const listeners = new Set();
+      const notify = () => {
+        for (const listener of listeners) {
+          try { listener(); } catch {}
+        }
+      };
+      const refresh = (presetId) => {
+        const requested = typeof presetId === 'string' && presetId.trim() ? presetId.trim() : '';
+        const key = requested || '__default__';
+        if (typeof window === 'undefined' || typeof window.fetch !== 'function') {
+          if (!snapshot.loaded) {
+            snapshot = { ...EMPTY_BRIDGE_CATALOG, loaded: true, loading: false };
+            notify();
+          }
+          return Promise.resolve(snapshot);
+        }
+        if (inFlightByKey.has(key)) return inFlightByKey.get(key);
+        const prevEntry = requested ? snapshot.byPreset[requested] : null;
+        snapshot = {
+          ...snapshot,
+          loading: true,
+          ...(requested
+            ? {
+                byPreset: {
+                  ...snapshot.byPreset,
+                  [requested]: { ...(prevEntry || {}), loading: true },
+                },
+              }
+            : {}),
+        };
+        notify();
+        const apiUrl = requested
+          ? `${resolveApiUrl(BRIDGE_CATALOG_API_PATH)}?presetId=${encodeURIComponent(requested)}`
+          : resolveApiUrl(BRIDGE_CATALOG_API_PATH);
+        const req = window
+          .fetch(apiUrl, { method: 'GET', credentials: 'same-origin' })
+          .then((res) => (res && res.ok ? res.json() : null))
+          .then((payload) => {
+            if (payload && typeof payload === 'object') {
+              const resolvedPresetId =
+                (typeof payload.presetId === 'string' && payload.presetId.trim()) ||
+                requested ||
+                snapshot.defaultPresetId ||
+                'standard';
+              const defaultPresetId =
+                (typeof payload.defaultPresetId === 'string' && payload.defaultPresetId.trim()) ||
+                snapshot.defaultPresetId ||
+                resolvedPresetId;
+              const presets = Array.isArray(payload.presets) && payload.presets.length > 0
+                ? payload.presets
+                : snapshot.presets;
+              const entry = {
+                loaded: true,
+                loading: false,
+                presetId: resolvedPresetId,
+                bridgeSupported: payload.bridgeSupported !== false && resolvedPresetId !== 'minimal',
+                skills: Array.isArray(payload.skills) ? payload.skills : [],
+                skillGroups: Array.isArray(payload.skillGroups) ? payload.skillGroups : [],
+                mcpServers: Array.isArray(payload.mcpServers) ? payload.mcpServers : [],
+                tools: Array.isArray(payload.tools) ? payload.tools : [],
+              };
+              snapshot = {
+                loaded: true,
+                loading: false,
+                globalEnabled: payload.globalEnabled !== false,
+                defaultPresetId,
+                presets,
+                byPreset: {
+                  ...snapshot.byPreset,
+                  [resolvedPresetId]: entry,
+                },
+                skills: entry.skills,
+                skillGroups: entry.skillGroups,
+                mcpServers: entry.mcpServers,
+                tools: entry.tools,
+              };
+            } else {
+              snapshot = { ...snapshot, loaded: true, loading: false };
+            }
+            notify();
+            return snapshot;
+          })
+          .catch(() => {
+            snapshot = {
+              ...snapshot,
+              loaded: true,
+              loading: false,
+              ...(requested
+                ? {
+                    byPreset: {
+                      ...snapshot.byPreset,
+                      [requested]: { ...(snapshot.byPreset[requested] || {}), loaded: true, loading: false },
+                    },
+                  }
+                : {}),
+            };
+            notify();
+            return snapshot;
+          })
+          .finally(() => {
+            inFlightByKey.delete(key);
+          });
+        inFlightByKey.set(key, req);
+        return req;
+      };
+      return {
+        getSnapshot: () => snapshot,
+        subscribe: (cb) => {
+          listeners.add(cb);
+          return () => listeners.delete(cb);
+        },
+        refresh,
+      };
+    }
+
+    function BridgeChevronIcon() {
+      return h(
+        'svg',
+        {
+          className: 'dsh-ext-bridge-chevron',
+          viewBox: '0 0 12 12',
+          fill: 'none',
+          stroke: 'currentColor',
+          strokeWidth: '1.5',
+          strokeLinecap: 'round',
+          strokeLinejoin: 'round',
+          'aria-hidden': 'true',
+        },
+        h('path', { d: 'M4.5 2.5 8 6 4.5 9.5' }),
+      );
+    }
+
+    function BridgeSearchIcon() {
+      return h(
+        'svg',
+        {
+          className: 'dsh-ext-bridge-search-icon',
+          viewBox: '0 0 16 16',
+          fill: 'none',
+          stroke: 'currentColor',
+          strokeWidth: '1.5',
+          strokeLinecap: 'round',
+          strokeLinejoin: 'round',
+          'aria-hidden': 'true',
+        },
+        h('circle', { cx: 7, cy: 7, r: 4.5 }),
+        h('path', { d: 'm10.5 10.5 3 3' }),
+      );
+    }
+
+    function SettingsSwitch({ checked, label, disabled, size, onClick, testAttr }) {
+      return h(
+        'button',
+        {
+          type: 'button',
+          role: 'switch',
+          className: 'dsh-ext-settings-switch',
+          'data-size': size || undefined,
+          'aria-checked': Boolean(checked),
+          'aria-label': label,
+          disabled: Boolean(disabled),
+          onClick,
+          ...(testAttr || {}),
+        },
+        h('span', { className: 'dsh-ext-settings-switch-thumb', 'aria-hidden': 'true' }),
+      );
+    }
+
+    function ProviderBridgeDefaultsEditor({
+      driver,
+      catalog,
+      presets,
+      selectedPresetId,
+      onSelectPreset,
+      drafts,
+      setDrafts,
+      canResetPreset,
+      onResetPreset,
+      onDirty,
+      t,
+    }) {
+      const [query, setQuery] = React.useState('');
+      const [openHostContext, setOpenHostContext] = React.useState(false);
+      const [openSkills, setOpenSkills] = React.useState(false);
+      const [openSkillGroups, setOpenSkillGroups] = React.useState(() => ({}));
+      const [openMcp, setOpenMcp] = React.useState(false);
+      const [openMcpServers, setOpenMcpServers] = React.useState(() => ({}));
+      const [openTools, setOpenTools] = React.useState(false);
+      const [openToolGroups, setOpenToolGroups] = React.useState(() => ({}));
+
+      const presetList = Array.isArray(presets) ? presets : [];
+      const bridgeSupported =
+        selectedPresetId !== 'minimal' && catalog?.bridgeSupported !== false;
+
+      const normalizedQuery = query.trim().toLowerCase();
+      const searching = normalizedQuery.length > 0;
+      const matchesText = (...values) =>
+        !searching ||
+        values.some((v) => typeof v === 'string' && v.toLowerCase().includes(normalizedQuery));
+
+      const updateDrafts = (updater) => {
+        setDrafts((prev) => updater(prev));
+        if (typeof onDirty === 'function') onDirty();
+      };
+
+      const supportsMcp = driver.capabilities?.mcpServers !== false;
+      const supportsSkills = driver.capabilities?.skills !== false;
+
+      const disabledSkillsSet = new Set(drafts.disabledSkills || EMPTY_STRING_LIST);
+      const disabledMcpSet = new Set(drafts.disabledMcpServers || EMPTY_STRING_LIST);
+      const disabledToolsSet = new Set(drafts.disabledTools || EMPTY_STRING_LIST);
+
+      const skillGroups = Array.isArray(catalog?.skillGroups) ? catalog.skillGroups : [];
+      const allSkills = Array.isArray(catalog?.skills) ? catalog.skills : [];
+      const mcpServers = Array.isArray(catalog?.mcpServers) ? catalog.mcpServers : [];
+      const allTools = Array.isArray(catalog?.tools) ? catalog.tools : [];
+      const officialTools = allTools.filter((tool) => Boolean(tool?.tag));
+      const userTools = allTools.filter((tool) => !tool?.tag);
+
+      const hostContextOptionsCount = 2;
+      const hostContextEnabledCount = (drafts.hostContext ? 1 : 0) + (drafts.historyRecall ? 1 : 0);
+      const hostContextCardChecked = drafts.hostContext || drafts.historyRecall;
+
+      const enabledSkillsCount = drafts.skills
+        ? allSkills.filter((skill) => !disabledSkillsSet.has(skill.name)).length
+        : 0;
+      const enabledMcpCount = drafts.mcp
+        ? mcpServers.filter((srv) => srv.enabled !== false && !disabledMcpSet.has(srv.name)).length
+        : 0;
+      const enabledToolsCount = drafts.tools
+        ? allTools.filter((tool) => !disabledToolsSet.has(tool.name)).length
+        : 0;
+
+      const toggleListNames = (field, names, enable) => {
+        updateDrafts((prev) => {
+          const nextSet = new Set(prev[field] || EMPTY_STRING_LIST);
+          for (const name of names) {
+            if (enable) nextSet.delete(name);
+            else nextSet.add(name);
+          }
+          const nextList = Array.from(nextSet).sort();
+          const next = { ...prev, [field]: nextList };
+          if (field === 'disabledSkills' && enable && !prev.skills) next.skills = true;
+          if (field === 'disabledMcpServers' && enable && !prev.mcp) next.mcp = true;
+          if (field === 'disabledTools' && enable && !prev.tools) next.tools = true;
+          return next;
+        });
+      };
+
+      const showHostContextCard =
+        !searching ||
+        matchesText(
+          t('settings.bridge.hostContext'),
+          t('settings.bridge.hostContextHint'),
+          t('settings.bridge.hostInfo'),
+          t('settings.bridge.hostInfoHint'),
+          t('settings.bridge.historyRecall'),
+          t('settings.bridge.historyRecallHint'),
+        );
+
+      const filteredSkillGroups = skillGroups
+        .map((group) => {
+          const groupMatch = matchesText(group.label, group.id);
+          const items = (group.skills || []).filter(
+            (skill) => groupMatch || matchesText(skill.name, skill.description, skill.source),
+          );
+          if (!searching) return { ...group, filteredSkills: group.skills || [] };
+          return items.length > 0 ? { ...group, filteredSkills: items } : null;
+        })
+        .filter(Boolean);
+      const showSkillsCard =
+        !searching ||
+        matchesText(t('settings.bridge.skills'), t('settings.bridge.skillsHint')) ||
+        filteredSkillGroups.length > 0;
+
+      const filteredMcpServers = mcpServers
+        .map((srv) => {
+          const srvMatch = matchesText(srv.name, srv.transport, srv.status);
+          const interfaces = (srv.tools || []).filter(
+            (item) => srvMatch || matchesText(item.name, item.description),
+          );
+          if (!searching) return { ...srv, filteredTools: srv.tools || [] };
+          return srvMatch || interfaces.length > 0 ? { ...srv, filteredTools: interfaces } : null;
+        })
+        .filter(Boolean);
+      const showMcpCard =
+        !searching ||
+        matchesText(t('settings.bridge.mcp'), t('settings.bridge.mcpHint')) ||
+        filteredMcpServers.length > 0;
+
+      const toolGroups = [
+        {
+          id: 'official',
+          label: t('settings.bridge.officialTools'),
+          hint: t('settings.bridge.officialToolsHint'),
+          tools: officialTools,
+        },
+        {
+          id: 'user',
+          label: t('settings.bridge.userTools'),
+          hint: t('settings.bridge.userToolsHint'),
+          tools: userTools,
+        },
+      ].filter((group) => group.tools.length > 0);
+
+      const filteredToolGroups = toolGroups
+        .map((group) => {
+          const groupMatch = matchesText(group.label, group.hint);
+          const items = group.tools.filter(
+            (tool) => groupMatch || matchesText(tool.name, tool.description, tool.tag),
+          );
+          if (!searching) return { ...group, filteredTools: group.tools };
+          return items.length > 0 ? { ...group, filteredTools: items } : null;
+        })
+        .filter(Boolean);
+      const showToolsCard =
+        !searching ||
+        matchesText(t('settings.bridge.tools'), t('settings.bridge.toolsHint')) ||
+        filteredToolGroups.length > 0;
+
+      const anyVisibleCard = showHostContextCard || showSkillsCard || showMcpCard || showToolsCard;
+      const useTabs = presetList.length > 1 && presetList.length <= 4;
+      const useSelect = presetList.length > 4;
+
+      return h(
+        'div',
+        { className: 'dsh-ext-bridge-panel', 'data-dsh-settings-bridge-defaults': driver.id },
+        h(
+          'div',
+          { className: 'dsh-ext-bridge-head' },
+          h(
+            'div',
+            { className: 'dsh-ext-settings-field' },
+            h('span', { className: 'dsh-ext-settings-label' }, t('settings.bridge.title')),
+            h('p', { className: 'dsh-ext-settings-hint' }, t('settings.bridge.hint')),
+          ),
+          h(
+            'div',
+            { className: 'dsh-ext-bridge-head-controls' },
+            presetList.length > 1
+            ? h(
+                'div',
+                { className: 'dsh-ext-bridge-preset-bar' },
+                h('span', { className: 'dsh-ext-bridge-preset-label' }, t('settings.bridge.presetLabel')),
+                useTabs
+                  ? h(
+                      'div',
+                      {
+                        className: 'dsh-ext-bridge-preset-tabs',
+                        role: 'tablist',
+                        'aria-label': t('settings.bridge.presetLabel'),
+                        'data-dsh-settings-bridge-presets': driver.id,
+                      },
+                      presetList.map((preset) => {
+                        const active = preset.id === selectedPresetId;
+                        const label = preset.isDefault
+                          ? `${preset.name || preset.id} (${t('settings.bridge.presetDefault')})`
+                          : preset.name || preset.id;
+                        return h(
+                          'button',
+                          {
+                            key: preset.id,
+                            type: 'button',
+                            role: 'tab',
+                            className: 'dsh-ext-bridge-preset-tab',
+                            'aria-selected': active,
+                            'data-active': active ? 'true' : undefined,
+                            'data-dsh-settings-bridge-preset': preset.id,
+                            onClick: () => onSelectPreset(preset.id),
+                          },
+                          label,
+                        );
+                      }),
+                    )
+                  : useSelect
+                    ? h(
+                        'select',
+                        {
+                          className: 'dsh-ext-bridge-preset-select',
+                          'aria-label': t('settings.bridge.presetLabel'),
+                          'data-dsh-settings-bridge-preset-select': driver.id,
+                          value: selectedPresetId,
+                          onChange: (event) => onSelectPreset(event.target.value),
+                        },
+                        presetList.map((preset) =>
+                          h(
+                            'option',
+                            { key: preset.id, value: preset.id },
+                            preset.isDefault
+                              ? `${preset.name || preset.id} (${t('settings.bridge.presetDefault')})`
+                              : preset.name || preset.id,
+                          ),
+                        ),
+                      )
+                    : null,
+              )
+            : null,
+            bridgeSupported && typeof onResetPreset === 'function'
+              ? h(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'dsh-ext-bridge-reset-btn',
+                    'data-dsh-settings-bridge-reset': driver.id,
+                    title: t('settings.bridge.resetTitle'),
+                    disabled: !canResetPreset,
+                    onClick: onResetPreset,
+                  },
+                  t('settings.bridge.reset'),
+                )
+              : null,
+          ),
+        ),
+        !bridgeSupported
+          ? h(
+              'div',
+              {
+                className: 'dsh-ext-bridge-minimal',
+                'data-dsh-settings-bridge-minimal': 'true',
+              },
+              t('settings.bridge.minimalUnsupported'),
+            )
+          : h(
+              React.Fragment,
+              null,
+              h(
+                'div',
+                { className: 'dsh-ext-bridge-toolbar' },
+                h('p', { className: 'dsh-ext-bridge-note' }, t('settings.bridge.scopeNote')),
+                h(
+                  'div',
+                  { className: 'dsh-ext-bridge-search-wrap' },
+                  h(BridgeSearchIcon),
+                  h('input', {
+                    type: 'text',
+                    className: 'dsh-ext-bridge-search',
+                    'data-dsh-settings-bridge-search': driver.id,
+                    value: query,
+                    placeholder: t('settings.bridge.searchPlaceholder'),
+                    'aria-label': t('settings.bridge.searchPlaceholder'),
+                    onChange: (event) => setQuery(event.target.value),
+                  }),
+                  query
+                    ? h(
+                        'button',
+                        {
+                          type: 'button',
+                          className: 'dsh-ext-bridge-search-clear',
+                          'aria-label': 'Clear',
+                          onClick: () => setQuery(''),
+                        },
+                        '×',
+                      )
+                    : null,
+                ),
+              ),
+              !anyVisibleCard
+                ? h('div', { className: 'dsh-ext-bridge-empty' }, t('settings.bridge.searchEmpty'))
+                : h(
+                    'div',
+                    { className: 'dsh-ext-bridge-cards' },
+                    showHostContextCard
+                      ? h(
+                    'div',
+                    { className: 'dsh-ext-bridge-card', 'data-dsh-bridge-card': 'host-context' },
+                    h(
+                      'div',
+                      { className: 'dsh-ext-bridge-card-head' },
+                      h(
+                        'div',
+                        { className: 'dsh-ext-bridge-card-main' },
+                        h(
+                          'div',
+                          { className: 'dsh-ext-bridge-card-title-row' },
+                          h('span', { className: 'dsh-ext-bridge-card-title' }, t('settings.bridge.hostContext')),
+                          h('span', { className: 'dsh-ext-bridge-pill' }, `${hostContextEnabledCount}/${hostContextOptionsCount}`),
+                        ),
+                        h('p', { className: 'dsh-ext-bridge-card-desc' }, t('settings.bridge.hostContextHint')),
+                        h(
+                          'button',
+                          {
+                            type: 'button',
+                            className: 'dsh-ext-bridge-disclosure',
+                            'aria-expanded': searching || openHostContext,
+                            onClick: () => setOpenHostContext((prev) => !prev),
+                          },
+                          h(BridgeChevronIcon),
+                          searching || openHostContext
+                            ? t('settings.bridge.hideOptions')
+                            : t('settings.bridge.showOptions'),
+                        ),
+                      ),
+                      h(SettingsSwitch, {
+                        checked: hostContextCardChecked,
+                        label: t('settings.bridge.hostContext'),
+                        size: 'md',
+                        testAttr: { 'data-dsh-settings-bridge-toggle': 'host-context' },
+                        onClick: () =>
+                          updateDrafts((prev) => {
+                            const nextOn = !(prev.hostContext || prev.historyRecall);
+                            return { ...prev, hostContext: nextOn, historyRecall: nextOn };
+                          }),
+                      }),
+                    ),
+                    searching || openHostContext
+                      ? h(
+                          'div',
+                          { className: 'dsh-ext-bridge-card-body' },
+                          h(
+                            'div',
+                            { className: 'dsh-ext-bridge-subrow' },
+                            h(
+                              'div',
+                              { className: 'dsh-ext-bridge-subrow-main' },
+                              h('span', { className: 'dsh-ext-bridge-subrow-title' }, t('settings.bridge.hostInfo')),
+                              h('p', { className: 'dsh-ext-bridge-subrow-desc' }, t('settings.bridge.hostInfoHint')),
+                            ),
+                            h(SettingsSwitch, {
+                              checked: drafts.hostContext,
+                              label: t('settings.bridge.hostInfo'),
+                              size: 'sm',
+                              testAttr: { 'data-dsh-settings-bridge-toggle': 'host-info' },
+                              onClick: () => updateDrafts((prev) => ({ ...prev, hostContext: !prev.hostContext })),
+                            }),
+                          ),
+                          h(
+                            'div',
+                            { className: 'dsh-ext-bridge-subrow' },
+                            h(
+                              'div',
+                              { className: 'dsh-ext-bridge-subrow-main' },
+                              h('span', { className: 'dsh-ext-bridge-subrow-title' }, t('settings.bridge.historyRecall')),
+                              h('p', { className: 'dsh-ext-bridge-subrow-desc' }, t('settings.bridge.historyRecallHint')),
+                            ),
+                            h(SettingsSwitch, {
+                              checked: drafts.historyRecall,
+                              label: t('settings.bridge.historyRecall'),
+                              size: 'sm',
+                              disabled: !supportsMcp,
+                              testAttr: { 'data-dsh-settings-bridge-toggle': 'history-recall' },
+                              onClick: () => updateDrafts((prev) => ({ ...prev, historyRecall: !prev.historyRecall })),
+                            }),
+                          ),
+                        )
+                      : null,
+                  )
+                : null,
+              showSkillsCard
+                ? h(
+                    'div',
+                    { className: 'dsh-ext-bridge-card', 'data-dsh-bridge-card': 'skills' },
+                    h(
+                      'div',
+                      { className: 'dsh-ext-bridge-card-head' },
+                      h(
+                        'div',
+                        { className: 'dsh-ext-bridge-card-main' },
+                        h(
+                          'div',
+                          { className: 'dsh-ext-bridge-card-title-row' },
+                          h('span', { className: 'dsh-ext-bridge-card-title' }, t('settings.bridge.skills')),
+                          allSkills.length > 0
+                            ? h('span', { className: 'dsh-ext-bridge-pill' }, `${enabledSkillsCount}/${allSkills.length}`)
+                            : null,
+                        ),
+                        h(
+                          'p',
+                          { className: 'dsh-ext-bridge-card-desc' },
+                          supportsSkills ? t('settings.bridge.skillsHint') : t('settings.bridge.unsupportedSkills'),
+                        ),
+                        supportsSkills && filteredSkillGroups.length > 0
+                          ? h(
+                              'button',
+                              {
+                                type: 'button',
+                                className: 'dsh-ext-bridge-disclosure',
+                                'aria-expanded': searching || openSkills,
+                                onClick: () => setOpenSkills((prev) => !prev),
+                              },
+                              h(BridgeChevronIcon),
+                              searching || openSkills
+                                ? t('settings.bridge.skillsHideGroups')
+                                : t('settings.bridge.skillsShowGroups'),
+                            )
+                          : null,
+                      ),
+                      h(SettingsSwitch, {
+                        checked: supportsSkills && drafts.skills,
+                        label: t('settings.bridge.skills'),
+                        disabled: !supportsSkills,
+                        size: 'md',
+                        testAttr: { 'data-dsh-settings-bridge-toggle': 'skills' },
+                        onClick: () => updateDrafts((prev) => ({ ...prev, skills: !prev.skills })),
+                      }),
+                    ),
+                    supportsSkills && (searching || openSkills)
+                      ? h(
+                          'div',
+                          { className: 'dsh-ext-bridge-card-body' },
+                          catalog?.loading && !catalog?.loaded
+                            ? h('div', { className: 'dsh-ext-bridge-empty' }, t('settings.bridge.loading'))
+                            : filteredSkillGroups.length === 0
+                              ? h('div', { className: 'dsh-ext-bridge-empty' }, t('settings.bridge.skillsEmpty'))
+                              : filteredSkillGroups.map((group) => {
+                                  const groupNames = (group.skills || []).map((s) => s.name);
+                                  const groupEnabledCount = drafts.skills
+                                    ? groupNames.filter((name) => !disabledSkillsSet.has(name)).length
+                                    : 0;
+                                  const groupOpen = searching || Boolean(openSkillGroups[group.id]);
+                                  return h(
+                                    'div',
+                                    { key: group.id, className: 'dsh-ext-bridge-subrow', style: { flexDirection: 'column', gap: 0, padding: 0 } },
+                                    h(
+                                      'div',
+                                      { className: 'dsh-ext-bridge-subrow', style: { width: '100%', boxSizing: 'border-box' } },
+                                      h(
+                                        'div',
+                                        { className: 'dsh-ext-bridge-subrow-main' },
+                                        h(
+                                          'div',
+                                          { className: 'dsh-ext-bridge-subrow-title' },
+                                          h('span', null, group.label),
+                                          h(
+                                            'span',
+                                            { className: 'dsh-ext-bridge-pill' },
+                                            t('settings.bridge.skillsCount', {
+                                              enabled: groupEnabledCount,
+                                              total: groupNames.length,
+                                            }),
+                                          ),
+                                        ),
+                                        h(
+                                          'button',
+                                          {
+                                            type: 'button',
+                                            className: 'dsh-ext-bridge-disclosure',
+                                            'aria-expanded': groupOpen,
+                                            onClick: () =>
+                                              setOpenSkillGroups((prev) => ({ ...prev, [group.id]: !prev[group.id] })),
+                                          },
+                                          h(BridgeChevronIcon),
+                                          groupOpen
+                                            ? t('settings.bridge.skillsHideItems')
+                                            : t('settings.bridge.skillsShowItems'),
+                                        ),
+                                      ),
+                                      h(SettingsSwitch, {
+                                        checked: drafts.skills && groupEnabledCount > 0,
+                                        label: group.label,
+                                        size: 'sm',
+                                        disabled: !drafts.skills,
+                                        onClick: () => toggleListNames('disabledSkills', groupNames, groupEnabledCount === 0),
+                                      }),
+                                    ),
+                                    groupOpen
+                                      ? h(
+                                          'div',
+                                          { className: 'dsh-ext-bridge-nested', style: { width: '100%' } },
+                                          (group.filteredSkills || []).map((skill) => {
+                                            const skillOn = drafts.skills && !disabledSkillsSet.has(skill.name);
+                                            return h(
+                                              'div',
+                                              { key: skill.name, className: 'dsh-ext-bridge-item' },
+                                              h(
+                                                'div',
+                                                { className: 'dsh-ext-bridge-subrow-main' },
+                                                h(
+                                                  'div',
+                                                  { className: 'dsh-ext-bridge-subrow-title' },
+                                                  h('span', { className: 'dsh-ext-bridge-item-name' }, skill.name),
+                                                  skill.source
+                                                    ? h('span', { className: 'dsh-ext-bridge-pill' }, skill.source)
+                                                    : null,
+                                                ),
+                                                skill.description
+                                                  ? h('p', { className: 'dsh-ext-bridge-subrow-desc' }, skill.description)
+                                                  : null,
+                                              ),
+                                              h(SettingsSwitch, {
+                                                checked: skillOn,
+                                                label: skill.name,
+                                                size: 'sm',
+                                                disabled: !drafts.skills,
+                                                testAttr: { 'data-dsh-settings-skill-toggle': skill.name },
+                                                onClick: () => toggleListNames('disabledSkills', [skill.name], !skillOn),
+                                              }),
+                                            );
+                                          }),
+                                        )
+                                      : null,
+                                  );
+                                }),
+                        )
+                      : null,
+                  )
+                : null,
+              showMcpCard
+                ? h(
+                    'div',
+                    { className: 'dsh-ext-bridge-card', 'data-dsh-bridge-card': 'mcp' },
+                    h(
+                      'div',
+                      { className: 'dsh-ext-bridge-card-head' },
+                      h(
+                        'div',
+                        { className: 'dsh-ext-bridge-card-main' },
+                        h(
+                          'div',
+                          { className: 'dsh-ext-bridge-card-title-row' },
+                          h('span', { className: 'dsh-ext-bridge-card-title' }, t('settings.bridge.mcp')),
+                          mcpServers.length > 0
+                            ? h(
+                                'span',
+                                { className: 'dsh-ext-bridge-pill' },
+                                t('settings.bridge.mcpCount', {
+                                  enabled: enabledMcpCount,
+                                  total: mcpServers.length,
+                                }),
+                              )
+                            : null,
+                        ),
+                        h(
+                          'p',
+                          { className: 'dsh-ext-bridge-card-desc' },
+                          supportsMcp ? t('settings.bridge.mcpHint') : t('settings.bridge.unsupportedMcp'),
+                        ),
+                        supportsMcp && filteredMcpServers.length > 0
+                          ? h(
+                              'button',
+                              {
+                                type: 'button',
+                                className: 'dsh-ext-bridge-disclosure',
+                                'aria-expanded': searching || openMcp,
+                                onClick: () => setOpenMcp((prev) => !prev),
+                              },
+                              h(BridgeChevronIcon),
+                              searching || openMcp
+                                ? t('settings.bridge.mcpHideServers')
+                                : t('settings.bridge.mcpShowServers'),
+                            )
+                          : null,
+                      ),
+                      h(SettingsSwitch, {
+                        checked: supportsMcp && drafts.mcp,
+                        label: t('settings.bridge.mcp'),
+                        disabled: !supportsMcp,
+                        size: 'md',
+                        testAttr: { 'data-dsh-settings-bridge-toggle': 'mcp' },
+                        onClick: () => updateDrafts((prev) => ({ ...prev, mcp: !prev.mcp })),
+                      }),
+                    ),
+                    supportsMcp && (searching || openMcp)
+                      ? h(
+                          'div',
+                          { className: 'dsh-ext-bridge-card-body' },
+                          catalog?.loading && !catalog?.loaded
+                            ? h('div', { className: 'dsh-ext-bridge-empty' }, t('settings.bridge.loading'))
+                            : filteredMcpServers.length === 0
+                              ? h('div', { className: 'dsh-ext-bridge-empty' }, t('settings.bridge.mcpEmpty'))
+                              : filteredMcpServers.map((srv) => {
+                                  const srvUsable = srv.enabled !== false;
+                                  const srvOn = drafts.mcp && srvUsable && !disabledMcpSet.has(srv.name);
+                                  const srvOpen = searching || Boolean(openMcpServers[srv.name]);
+                                  const count = typeof srv.toolCount === 'number' ? srv.toolCount : (srv.tools || []).length;
+                                  const reasonText = srv.disabledReason
+                                    ? t(`settings.bridge.mcpReason.${srv.disabledReason}`)
+                                    : null;
+                                  return h(
+                                    'div',
+                                    { key: srv.name, className: 'dsh-ext-bridge-subrow', style: { flexDirection: 'column', gap: 0, padding: 0 } },
+                                    h(
+                                      'div',
+                                      { className: 'dsh-ext-bridge-subrow', style: { width: '100%', boxSizing: 'border-box' } },
+                                      h(
+                                        'div',
+                                        { className: 'dsh-ext-bridge-subrow-main' },
+                                        h(
+                                          'div',
+                                          { className: 'dsh-ext-bridge-subrow-title' },
+                                          h('span', null, srv.name),
+                                          h('span', { className: 'dsh-ext-bridge-pill' }, srv.transport || 'stdio'),
+                                          count > 0
+                                            ? h('span', { className: 'dsh-ext-bridge-pill' }, t('settings.bridge.mcpToolCount', { count }))
+                                            : null,
+                                        ),
+                                        h(
+                                          'div',
+                                          { className: 'dsh-ext-bridge-meta-line' },
+                                          srv.status
+                                            ? h(
+                                                React.Fragment,
+                                                null,
+                                                h('span', { className: 'dsh-ext-bridge-status-dot', 'data-state': srv.status, 'aria-hidden': 'true' }),
+                                                h('span', null, srv.status),
+                                              )
+                                            : null,
+                                          reasonText ? h('span', null, reasonText) : null,
+                                          (srv.filteredTools || []).length > 0
+                                            ? h(
+                                                'button',
+                                                {
+                                                  type: 'button',
+                                                  className: 'dsh-ext-bridge-disclosure',
+                                                  style: { marginTop: 0, marginLeft: 0 },
+                                                  'aria-expanded': srvOpen,
+                                                  onClick: () =>
+                                                    setOpenMcpServers((prev) => ({ ...prev, [srv.name]: !prev[srv.name] })),
+                                                },
+                                                h(BridgeChevronIcon),
+                                                srvOpen
+                                                  ? t('settings.bridge.mcpHideInterfaces')
+                                                  : t('settings.bridge.mcpShowInterfaces'),
+                                              )
+                                            : null,
+                                        ),
+                                      ),
+                                      h(SettingsSwitch, {
+                                        checked: srvOn,
+                                        label: srv.name,
+                                        size: 'sm',
+                                        disabled: !drafts.mcp || !srvUsable,
+                                        testAttr: { 'data-dsh-settings-mcp-toggle': srv.name },
+                                        onClick: () => toggleListNames('disabledMcpServers', [srv.name], !srvOn),
+                                      }),
+                                    ),
+                                    srvOpen
+                                      ? h(
+                                          'div',
+                                          { className: 'dsh-ext-bridge-nested', style: { width: '100%' } },
+                                          (srv.filteredTools || []).length === 0
+                                            ? h('div', { className: 'dsh-ext-bridge-empty' }, t('settings.bridge.mcpInterfacesEmpty'))
+                                            : (srv.filteredTools || []).map((item) =>
+                                                h(
+                                                  'div',
+                                                  { key: item.fullName || item.name, className: 'dsh-ext-bridge-item' },
+                                                  h(
+                                                    'div',
+                                                    { className: 'dsh-ext-bridge-subrow-main' },
+                                                    h('span', { className: 'dsh-ext-bridge-item-name' }, item.name),
+                                                    item.description
+                                                      ? h('p', { className: 'dsh-ext-bridge-subrow-desc' }, item.description)
+                                                      : null,
+                                                  ),
+                                                ),
+                                              ),
+                                        )
+                                      : null,
+                                  );
+                                }),
+                        )
+                      : null,
+                  )
+                : null,
+              showToolsCard
+                ? h(
+                    'div',
+                    { className: 'dsh-ext-bridge-card', 'data-dsh-bridge-card': 'tools' },
+                    h(
+                      'div',
+                      { className: 'dsh-ext-bridge-card-head' },
+                      h(
+                        'div',
+                        { className: 'dsh-ext-bridge-card-main' },
+                        h(
+                          'div',
+                          { className: 'dsh-ext-bridge-card-title-row' },
+                          h('span', { className: 'dsh-ext-bridge-card-title' }, t('settings.bridge.tools')),
+                          allTools.length > 0
+                            ? h('span', { className: 'dsh-ext-bridge-pill' }, `${enabledToolsCount}/${allTools.length}`)
+                            : null,
+                        ),
+                        h(
+                          'p',
+                          { className: 'dsh-ext-bridge-card-desc' },
+                          supportsMcp ? t('settings.bridge.toolsHint') : t('settings.bridge.unsupportedMcp'),
+                        ),
+                        supportsMcp && filteredToolGroups.length > 0
+                          ? h(
+                              'button',
+                              {
+                                type: 'button',
+                                className: 'dsh-ext-bridge-disclosure',
+                                'aria-expanded': searching || openTools,
+                                onClick: () => setOpenTools((prev) => !prev),
+                              },
+                              h(BridgeChevronIcon),
+                              searching || openTools
+                                ? t('settings.bridge.toolsHideGroups')
+                                : t('settings.bridge.toolsShowGroups'),
+                            )
+                          : null,
+                      ),
+                      h(SettingsSwitch, {
+                        checked: supportsMcp && drafts.tools && (allTools.length === 0 || enabledToolsCount > 0),
+                        label: t('settings.bridge.tools'),
+                        disabled: !supportsMcp,
+                        size: 'md',
+                        testAttr: { 'data-dsh-settings-bridge-toggle': 'tools' },
+                        onClick: () =>
+                          updateDrafts((prev) => {
+                            const currentlyOn = prev.tools && (allTools.length === 0 || enabledToolsCount > 0);
+                            return currentlyOn
+                              ? { ...prev, tools: false }
+                              : { ...prev, tools: true, disabledTools: [] };
+                          }),
+                      }),
+                    ),
+                    supportsMcp && (searching || openTools)
+                      ? h(
+                          'div',
+                          { className: 'dsh-ext-bridge-card-body' },
+                          catalog?.loading && !catalog?.loaded
+                            ? h('div', { className: 'dsh-ext-bridge-empty' }, t('settings.bridge.loading'))
+                            : filteredToolGroups.length === 0
+                              ? h('div', { className: 'dsh-ext-bridge-empty' }, t('settings.bridge.toolsEmpty'))
+                              : filteredToolGroups.map((group) => {
+                                  const groupNames = group.tools.map((tool) => tool.name);
+                                  const groupEnabledCount = drafts.tools
+                                    ? groupNames.filter((name) => !disabledToolsSet.has(name)).length
+                                    : 0;
+                                  const groupOpen = searching || Boolean(openToolGroups[group.id]);
+                                  return h(
+                                    'div',
+                                    { key: group.id, className: 'dsh-ext-bridge-subrow', style: { flexDirection: 'column', gap: 0, padding: 0 } },
+                                    h(
+                                      'div',
+                                      { className: 'dsh-ext-bridge-subrow', style: { width: '100%', boxSizing: 'border-box' } },
+                                      h(
+                                        'div',
+                                        { className: 'dsh-ext-bridge-subrow-main' },
+                                        h(
+                                          'div',
+                                          { className: 'dsh-ext-bridge-subrow-title' },
+                                          h('span', null, group.label),
+                                          h('span', { className: 'dsh-ext-bridge-pill' }, `${groupEnabledCount}/${groupNames.length}`),
+                                        ),
+                                        h('p', { className: 'dsh-ext-bridge-subrow-desc' }, group.hint),
+                                        h(
+                                          'button',
+                                          {
+                                            type: 'button',
+                                            className: 'dsh-ext-bridge-disclosure',
+                                            'aria-expanded': groupOpen,
+                                            onClick: () =>
+                                              setOpenToolGroups((prev) => ({ ...prev, [group.id]: !prev[group.id] })),
+                                          },
+                                          h(BridgeChevronIcon),
+                                          groupOpen
+                                            ? t('settings.bridge.toolsHideItems')
+                                            : t('settings.bridge.toolsShowItems'),
+                                        ),
+                                      ),
+                                      h(SettingsSwitch, {
+                                        checked: drafts.tools && groupEnabledCount > 0,
+                                        label: group.label,
+                                        size: 'sm',
+                                        disabled: !drafts.tools,
+                                        onClick: () => toggleListNames('disabledTools', groupNames, groupEnabledCount === 0),
+                                      }),
+                                    ),
+                                    groupOpen
+                                      ? h(
+                                          'div',
+                                          { className: 'dsh-ext-bridge-nested', style: { width: '100%' } },
+                                          (group.filteredTools || []).map((tool) => {
+                                            const toolOn = drafts.tools && !disabledToolsSet.has(tool.name);
+                                            return h(
+                                              'div',
+                                              { key: tool.name, className: 'dsh-ext-bridge-item' },
+                                              h(
+                                                'div',
+                                                { className: 'dsh-ext-bridge-subrow-main' },
+                                                h(
+                                                  'div',
+                                                  { className: 'dsh-ext-bridge-subrow-title' },
+                                                  h('span', { className: 'dsh-ext-bridge-item-name' }, tool.name),
+                                                  tool.tag
+                                                    ? h('span', { className: 'dsh-ext-bridge-pill' }, tool.tag)
+                                                    : null,
+                                                ),
+                                                tool.description
+                                                  ? h('p', { className: 'dsh-ext-bridge-subrow-desc' }, tool.description)
+                                                  : null,
+                                              ),
+                                              h(SettingsSwitch, {
+                                                checked: toolOn,
+                                                label: tool.name,
+                                                size: 'sm',
+                                                disabled: !drafts.tools,
+                                                testAttr: { 'data-dsh-settings-tool-toggle': tool.name },
+                                                onClick: () => toggleListNames('disabledTools', [tool.name], !toolOn),
+                                              }),
+                                            );
+                                          }),
+                                        )
+                                      : null,
+                                  );
+                                }),
+                        )
+                      : null,
+                  )
+                : null,
+            ),
+          ),
+      );
     }
 
     function GenericTerminalIcon() {
@@ -1324,19 +2631,64 @@ window.__ModuleLoader__.load({
     }
 
     function ExternalAgentProviderCard(props) {
-      const { driver, driversStore, t, uid, onCloseSettings } = props;
+      const { driver, driversStore, bridgeCatalogStore, t, uid, onCloseSettings } = props;
       const [expanded, setExpanded] = React.useState(false);
       const [binaryPathDraft, setBinaryPathDraft] = React.useState(driver.configuredBinaryPath || '');
       const [exposeDraft, setExposeDraft] = React.useState(Boolean(driver.exposeUnavailable));
+      const [selectedPresetId, setSelectedPresetId] = React.useState('');
+      const [bridgeDraftsByPreset, setBridgeDraftsByPreset] = React.useState(() =>
+        normalizePresetBridgeDraftsMap(driver.bridgeDefaults),
+      );
       const [saving, setSaving] = React.useState(false);
       const [toggling, setToggling] = React.useState(false);
       const [refreshingLocal, setRefreshingLocal] = React.useState(false);
       const [feedback, setFeedback] = React.useState(null);
+      const bridgeCatalog = React.useSyncExternalStore(
+        (cb) => (bridgeCatalogStore ? bridgeCatalogStore.subscribe(cb) : () => {}),
+        () => (bridgeCatalogStore ? bridgeCatalogStore.getSnapshot() : EMPTY_BRIDGE_CATALOG),
+      );
 
+      const defaultPresetId = bridgeCatalog.defaultPresetId || 'standard';
+      const activePresetId = selectedPresetId || defaultPresetId;
+      const activePresetCatalog = bridgeCatalog.byPreset?.[activePresetId];
+
+      React.useEffect(() => {
+        if (!selectedPresetId && bridgeCatalog.loaded && bridgeCatalog.defaultPresetId) {
+          setSelectedPresetId(bridgeCatalog.defaultPresetId);
+        }
+      }, [selectedPresetId, bridgeCatalog.loaded, bridgeCatalog.defaultPresetId]);
+
+      React.useEffect(() => {
+        if (!expanded || !bridgeCatalogStore) return;
+        if (!bridgeCatalog.loaded) {
+          if (!bridgeCatalog.loading) void bridgeCatalogStore.refresh(selectedPresetId || undefined);
+          return;
+        }
+        if (!activePresetCatalog?.loaded && !activePresetCatalog?.loading) {
+          void bridgeCatalogStore.refresh(activePresetId);
+        }
+      }, [
+        expanded,
+        bridgeCatalogStore,
+        bridgeCatalog.loaded,
+        bridgeCatalog.loading,
+        selectedPresetId,
+        activePresetId,
+        activePresetCatalog?.loaded,
+        activePresetCatalog?.loading,
+      ]);
+
+      const driverBridgeKey = bridgeDefaultsSignature(driver.bridgeDefaults);
       React.useEffect(() => {
         setBinaryPathDraft(driver.configuredBinaryPath || '');
         setExposeDraft(Boolean(driver.exposeUnavailable));
-      }, [driver.id, driver.configuredBinaryPath, driver.exposeUnavailable]);
+        setBridgeDraftsByPreset(normalizePresetBridgeDraftsMap(driver.bridgeDefaults));
+      }, [
+        driver.id,
+        driver.configuredBinaryPath,
+        driver.exposeUnavailable,
+        driverBridgeKey,
+      ]);
 
       const enabled = driver.enabled !== false;
       const statusKind = !enabled
@@ -1352,9 +2704,43 @@ window.__ModuleLoader__.load({
             ? t('settings.status.ready')
             : t('settings.status.unavailable');
 
+      const activeBridgeDrafts =
+        bridgeDraftsByPreset[activePresetId] ||
+        resolvePresetBaseBridgeDrafts(driver.bridgeDefaults, activePresetId);
+      const activeBridgeDiffersFromPluginDefaults = !bridgeDraftsEqual(
+        activeBridgeDrafts,
+        DEFAULT_BRIDGE_DRAFTS,
+      );
+      const handleResetBridgePreset = () => {
+        if (saving || toggling || !activeBridgeDiffersFromPluginDefaults) return;
+        setBridgeDraftsByPreset((prev) => ({
+          ...prev,
+          [activePresetId]: normalizeBridgeDrafts(DEFAULT_BRIDGE_DRAFTS),
+        }));
+        setFeedback(null);
+      };
+
+      const setActiveBridgeDrafts = (updater) => {
+        setBridgeDraftsByPreset((prev) => {
+          const current =
+            prev[activePresetId] ||
+            resolvePresetBaseBridgeDrafts(driver.bridgeDefaults, activePresetId);
+          const next = typeof updater === 'function' ? updater(current) : updater;
+          return { ...prev, [activePresetId]: normalizeBridgeDrafts(next) };
+        });
+      };
+
+      const modifiedPresetIds = [];
+      for (const [presetId, draft] of Object.entries(bridgeDraftsByPreset)) {
+        const base = resolvePresetBaseBridgeDrafts(driver.bridgeDefaults, presetId);
+        if (!bridgeDraftsEqual(draft, base)) modifiedPresetIds.push(presetId);
+      }
+
+      const bridgeDirty = modifiedPresetIds.length > 0;
       const dirty =
         binaryPathDraft.trim() !== (driver.configuredBinaryPath || '') ||
-        exposeDraft !== Boolean(driver.exposeUnavailable);
+        exposeDraft !== Boolean(driver.exposeUnavailable) ||
+        bridgeDirty;
 
       const handleToggleEnabled = async () => {
         if (toggling || saving) return;
@@ -1378,7 +2764,27 @@ window.__ModuleLoader__.load({
         setSaving(true);
         setFeedback(null);
         try {
-          const patch = { exposeUnavailable: exposeDraft };
+          const patch = {
+            exposeUnavailable: exposeDraft,
+          };
+          if (modifiedPresetIds.length > 0) {
+            const bridgeByPreset = {};
+            for (const presetId of modifiedPresetIds) {
+              const draft = bridgeDraftsByPreset[presetId];
+              if (!draft) continue;
+              bridgeByPreset[presetId] = {
+                hostContext: draft.hostContext,
+                historyRecall: draft.historyRecall,
+                mcp: draft.mcp,
+                skills: draft.skills,
+                tools: draft.tools,
+                disabledSkills: draft.disabledSkills,
+                disabledMcpServers: draft.disabledMcpServers,
+                disabledTools: draft.disabledTools,
+              };
+            }
+            patch.bridgeByPreset = bridgeByPreset;
+          }
           if (driver.supportsBinaryPathOverride) {
             patch.binaryPath = binaryPathDraft.trim();
           }
@@ -1401,6 +2807,7 @@ window.__ModuleLoader__.load({
         setFeedback(null);
         try {
           await updateDriverConfigRequest(driver.id, { reset: true });
+          setBridgeDraftsByPreset({});
           if (driversStore) await driversStore.refresh();
           setFeedback({ kind: 'ok', text: t('settings.saved') });
         } catch (err) {
@@ -1660,6 +3067,24 @@ window.__ModuleLoader__.load({
                   h('span', { className: 'dsh-ext-settings-switch-thumb', 'aria-hidden': 'true' }),
                 ),
               ),
+              h(ProviderBridgeDefaultsEditor, {
+                driver,
+                catalog: activePresetCatalog || bridgeCatalog,
+                presets: bridgeCatalog.presets,
+                selectedPresetId: activePresetId,
+                onSelectPreset: (nextPresetId) => {
+                  setSelectedPresetId(nextPresetId);
+                  if (bridgeCatalogStore && !bridgeCatalog.byPreset?.[nextPresetId]?.loaded) {
+                    void bridgeCatalogStore.refresh(nextPresetId);
+                  }
+                },
+                drafts: activeBridgeDrafts,
+                setDrafts: setActiveBridgeDrafts,
+                canResetPreset: !saving && !toggling && activeBridgeDiffersFromPluginDefaults,
+                onResetPreset: handleResetBridgePreset,
+                onDirty: () => setFeedback(null),
+                t,
+              }),
               h(
                 'div',
                 { className: 'dsh-ext-settings-footer' },
@@ -1727,7 +3152,7 @@ window.__ModuleLoader__.load({
     }
 
     function ExternalAgentsSettingsSection(props) {
-      const { driversStore, close } = props;
+      const { driversStore, bridgeCatalogStore, close } = props;
       const translate = typeof props.t === 'function' ? props.t : fallbackTranslate;
       const [refreshingAll, setRefreshingAll] = React.useState(false);
       const driversSnapshot = React.useSyncExternalStore(
@@ -2059,6 +3484,7 @@ window.__ModuleLoader__.load({
                     key: driver.id,
                     driver,
                     driversStore,
+                    bridgeCatalogStore,
                     t: translate,
                     uid: uidRef.current,
                     onCloseSettings: close,
@@ -2079,6 +3505,7 @@ window.__ModuleLoader__.load({
       inject: ['slots', 'locale', 'sessions', 'modelDirectories'],
       apply(ctx) {
         const driversStore = createDriversStore();
+        const bridgeCatalogStore = createBridgeCatalogStore();
         driversStore.refresh();
         const routeReaders = new WeakMap();
         const injectRouteProps = (sessionId) => {
@@ -2134,7 +3561,10 @@ window.__ModuleLoader__.load({
         }
         ctx.effect(() => {
           if (typeof ctx.on !== 'function') return;
-          return ctx.on('connection/reset', () => { driversStore.refresh(); });
+          return ctx.on('connection/reset', () => {
+            driversStore.refresh();
+            bridgeCatalogStore.refresh();
+          });
         }, 'dsh-external-agent-providers: connection reset driver refresh');
         ctx.effect(
           () => ctx.locale.register(LOCALE_NS, DICTIONARIES),
@@ -2150,7 +3580,7 @@ window.__ModuleLoader__.load({
               order: 12,
               label: () => translateSettings('settings.nav'),
               locale: LOCALE_NS,
-              inject: () => ({ driversStore }),
+              inject: () => ({ driversStore, bridgeCatalogStore }),
             },
             ExternalAgentsSettingsSection,
           ),

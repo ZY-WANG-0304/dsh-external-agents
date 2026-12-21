@@ -8,7 +8,8 @@
  * - Return empty string in `minimal` preset so minimal stays clean.
  * - Include: host identity, tool division of labor, dynamic host facts (DSH_HOME,
  *   active profile, permission, planMode, Web GUI URL), non-default Preset persona,
- *   non-basic plugin prompt sections, and available DSH skills (including `dsh-doc`).
+ *   and non-basic plugin prompt sections. Skills and MCP are delivered through the
+ *   provider's native mechanisms and are not listed here.
  */
 
 import { PERSONA_PREFIX_SECTION, PERSONA_SUFFIX_SECTION, renderPrompt } from '@deepseek-ai/dsh-system-prompt';
@@ -186,7 +187,7 @@ async function collectPresetAndPluginGuidance(hostCtx, parentAgent, toolSet, bri
  * @param {string} cwd
  * @param {AbortSignal} signal
  */
-async function collectVisibleSkills(hostCtx, parentAgent, cwd, signal) {
+export async function collectVisibleSkills(hostCtx, parentAgent, cwd, signal) {
   const presets = hostCtx.get?.('agentPresets');
   const skillRegistry = presets?.serviceFor?.(parentAgent, 'skills') ?? hostCtx.get?.('skills');
   if (!skillRegistry || typeof skillRegistry.list !== 'function') return [];
@@ -198,7 +199,71 @@ async function collectVisibleSkills(hostCtx, parentAgent, cwd, signal) {
       .map((item) => ({
         name: item.name,
         description: typeof item.description === 'string' ? item.description.trim() : '',
+        ...(typeof item.source === 'string' && item.source ? { source: item.source } : {}),
+        ...(typeof item.provider === 'string' && item.provider ? { provider: item.provider } : {}),
       }));
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Load the full definitions of the DSH skills selected for one turn. Native
+ * skill delivery needs the body and resource base, not just the catalog entry.
+ * @param {any} hostCtx
+ * @param {any} parentAgent
+ * @param {string} cwd
+ * @param {AbortSignal} signal
+ * @param {{ disabledSkills?: readonly string[] }} [options]
+ */
+export async function collectVisibleSkillDefinitions(hostCtx, parentAgent, cwd, signal, options = {}) {
+  const presets = hostCtx.get?.('agentPresets');
+  const skillRegistry = presets?.serviceFor?.(parentAgent, 'skills') ?? hostCtx.get?.('skills');
+  if (!skillRegistry || typeof skillRegistry.list !== 'function' || typeof skillRegistry.get !== 'function') {
+    return [];
+  }
+  const disabled = new Set(Array.isArray(options.disabledSkills) ? options.disabledSkills : []);
+  try {
+    const summaries = await skillRegistry.list({ scope: parentAgent, cwd, signal });
+    if (!Array.isArray(summaries)) return [];
+    const visible = summaries.filter(
+      (item) =>
+        item &&
+        typeof item.name === 'string' &&
+        item.invocation?.modelInvocable !== false &&
+        !disabled.has(item.name),
+    );
+    const definitions = [];
+    for (const summary of visible) {
+      try {
+        const definition = await skillRegistry.get(summary.name, {
+          scope: parentAgent,
+          cwd,
+          signal,
+        });
+        if (!definition || typeof definition.content !== 'string') continue;
+        definitions.push({
+          name: definition.name,
+          description: typeof definition.description === 'string' ? definition.description : '',
+          content: definition.content,
+          ...(typeof definition.whenToUse === 'string' && definition.whenToUse
+            ? { whenToUse: definition.whenToUse }
+            : {}),
+          ...(typeof definition.provider === 'string' && definition.provider
+            ? { provider: definition.provider }
+            : {}),
+          ...(typeof definition.source === 'string' && definition.source
+            ? { source: definition.source }
+            : {}),
+          ...(definition.resourceBase && typeof definition.resourceBase === 'object'
+            ? { resourceBase: definition.resourceBase }
+            : {}),
+        });
+      } catch {
+        // A single unreadable skill must not stop the other selected skills.
+      }
+    }
+    return definitions;
   } catch {
     return [];
   }
@@ -249,12 +314,13 @@ export async function buildDshHostEnvironmentBlock(params) {
   } catch {}
 
   const bridgedDshNames = mcpBridged ? new Set(dshToMcp.keys()) : new Set();
-  const [{ personaParts, extraSections }, skills] = await Promise.all([
-    collectPresetAndPluginGuidance(hostCtx, parentAgent, toolSet, bridgedDshNames, turnContext.signal),
-    bridgedDshNames.has('skill') || (!mcpBridged && dshToMcp.has('skill'))
-      ? collectVisibleSkills(hostCtx, parentAgent, turnContext.cwd, turnContext.signal)
-      : Promise.resolve([]),
-  ]);
+  const { personaParts, extraSections } = await collectPresetAndPluginGuidance(
+    hostCtx,
+    parentAgent,
+    toolSet,
+    bridgedDshNames,
+    turnContext.signal,
+  );
 
   const lines = [
     '<dsh-host-environment>',
@@ -272,7 +338,7 @@ export async function buildDshHostEnvironmentBlock(params) {
       );
     } else {
       lines.push(
-        `- Use the \`${mcpServerName}\` MCP server for DSH host operations (plugins, skills, schedules, goals, subagents, user-installed DSH plugin tools, etc.) instead of manually editing \`~/.dsh\` configuration files.`,
+        `- Use the \`${mcpServerName}\` MCP server for DSH host operations (plugins, schedules, goals, subagents, user-installed DSH plugin tools, etc.) instead of manually editing \`~/.dsh\` configuration files.`,
       );
     }
   } else if (turnContext.planMode) {
@@ -298,19 +364,6 @@ export async function buildDshHostEnvironmentBlock(params) {
     lines.push('', 'Active DSH plugin guidance:');
     for (const sec of extraSections) {
       lines.push(`[${sec.name}]`, sec.text);
-    }
-  }
-
-  if (skills.length > 0) {
-    const skillMcpName = dshToMcp.get('skill') || 'skill';
-    lines.push(
-      '',
-      mcpBridged && bridgedDshNames.has('skill')
-        ? `Available DSH skills (load via \`${mcpServerName}\` tool \`${skillMcpName}\`, e.g. \`dsh-doc\` for DSH documentation):`
-        : 'Available DSH skills:',
-    );
-    for (const skill of skills) {
-      lines.push(skill.description ? `- ${skill.name}: ${skill.description}` : `- ${skill.name}`);
     }
   }
 

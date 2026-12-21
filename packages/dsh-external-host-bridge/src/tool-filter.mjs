@@ -28,9 +28,59 @@ export const DEFAULT_EXCLUDED_TOOLS = Object.freeze([
   'todo_write',
   'run_code',
   'exit_plan_mode',
+  'dsh_session_history',
 ]);
 
 export const WEB_TOOL_NAMES = Object.freeze(['web_search', 'web_fetch']);
+
+/**
+ * Tools that remain visible in the bridge UI (Settings & session panel) so users can
+ * opt in per preset or per session, but are disabled by default in the baseline policy:
+ *   - web tools (`web_search`, `web_fetch`)
+ *   - orchestration / workflow / worktree isolation tools (`create_worktree`, `team_task_*`, `ralph`, `ralph-loop`, `workflow`)
+ */
+export const DEFAULT_DISABLED_TOOL_PATTERNS = Object.freeze([
+  'web_search',
+  'web_fetch',
+  'create_worktree',
+  'team_task_*',
+  'ralph',
+  'ralph-loop',
+  'workflow',
+]);
+
+export const DEFAULT_DISABLED_TOOLS = Object.freeze([
+  'create_worktree',
+  'ralph',
+  'ralph-loop',
+  'team_task_create',
+  'team_task_get',
+  'team_task_list',
+  'team_task_update',
+  'web_fetch',
+  'web_search',
+  'workflow',
+]);
+
+export function isDefaultDisabledTool(toolName) {
+  if (typeof toolName !== 'string' || !toolName) return false;
+  return matchesAnyToolPattern(toolName, DEFAULT_DISABLED_TOOL_PATTERNS);
+}
+
+export function collectDefaultDisabledTools(toolNames) {
+  if (!Array.isArray(toolNames) || toolNames.length === 0) return [];
+  const seen = new Set();
+  const out = [];
+  for (const name of toolNames) {
+    if (typeof name !== 'string' || !name || seen.has(name)) continue;
+    if (isDefaultDisabledTool(name)) {
+      seen.add(name);
+      out.push(name);
+    }
+  }
+  out.sort();
+  return out;
+}
 
 export const SUBAGENT_TOOL_NAMES = Object.freeze([
   'subagent',
@@ -48,7 +98,6 @@ export const SUBAGENT_TOOL_NAMES = Object.freeze([
  * `schedule_create`, `subagent*`, third-party tools) are excluded fail-closed.
  */
 export const PLAN_MODE_SAFE_HOST_TOOLS = Object.freeze([
-  'skill',
   'cordis_inspect_*',
   'session_search',
   'session_event_search',
@@ -99,17 +148,22 @@ export function matchesAnyToolPattern(name, patterns) {
 /**
  * Decide whether a visible DSH tool should be exposed over `dsh_host`.
  *
- * Precedence:
+ * Skills and MCP servers are delivered through provider-native mechanisms and
+ * are never bridged as tools. For the remaining host tools:
  *   1. `excludeTools` always wins (explicit user opt-out).
  *   2. `includeTools` overrides default exclusions and category switches.
  *   3. `DEFAULT_EXCLUDED_TOOLS` are blocked by default.
- *   4. Category switches: `bridgeWebTools`, `bridgeMcpTools`, `bridgeSubagentTools`.
+ *   4. `bridgeWebTools` / `bridgeSubagentTools` remain optional global filters.
  *
  * @param {string} toolName
- * @param {{ bridgeWebTools?: boolean; bridgeMcpTools?: boolean; bridgeSubagentTools?: boolean; includeTools?: string[]; excludeTools?: string[] }} [config]
+ * @param {{ bridgeWebTools?: boolean; bridgeSubagentTools?: boolean; includeTools?: string[]; excludeTools?: string[] }} [config]
  */
 export function shouldBridgeTool(toolName, config = {}) {
   if (typeof toolName !== 'string' || !toolName) return false;
+  // Native delivery owns these capabilities; never duplicate them as host tools.
+  if (toolName === 'skill' || toolName.startsWith('skill_') || toolName.startsWith('mcp__')) {
+    return false;
+  }
   if (config.planMode) {
     const excludeTools = Array.isArray(config.excludeTools) ? config.excludeTools : [];
     if (matchesAnyToolPattern(toolName, excludeTools)) return false;
@@ -127,7 +181,6 @@ export function shouldBridgeTool(toolName, config = {}) {
 
   if (matchesAnyToolPattern(toolName, DEFAULT_EXCLUDED_TOOLS)) return false;
   if (!config.bridgeWebTools && WEB_TOOL_NAMES.includes(toolName)) return false;
-  if (config.bridgeMcpTools === false && toolName.startsWith('mcp__')) return false;
   if (config.bridgeSubagentTools === false && SUBAGENT_TOOL_NAMES.includes(toolName)) return false;
 
   return true;
@@ -166,7 +219,7 @@ export function sanitizeMcpToolName(rawName, usedNames) {
  * Filter visible DSH tool schemas and construct the MCP tool catalog + bidirectional name map.
  *
  * @param {Array<{ name: string; description?: string; parameters?: any }>} schemas
- * @param {{ bridgeWebTools?: boolean; bridgeMcpTools?: boolean; bridgeSubagentTools?: boolean; includeTools?: string[]; excludeTools?: string[] }} [config]
+ * @param {{ bridgeWebTools?: boolean; bridgeSubagentTools?: boolean; includeTools?: string[]; excludeTools?: string[] }} [config]
  * @returns {{ mcpTools: Array<{ name: string; description: string; inputSchema: any }>; mcpToDsh: Map<string, string>; dshToMcp: Map<string, string> }}
  */
 export function buildBridgedToolCatalog(schemas, config = {}) {

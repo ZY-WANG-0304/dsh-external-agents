@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { claudeActivity } from '../activity.mjs';
+import { createClaudeSkillHome, removeSkillRoot } from '../skill-delivery.mjs';
 import {
   findBinaryExecutable,
   searchPaths,
@@ -216,6 +217,7 @@ export function createClaudeDriver(options = {}) {
       resume: true,
       steer: false,
       mcpServers: true,
+      skills: true,
       reasoningEffort: true,
       systemPromptAppend: true,
       permissions: ['readOnly', 'default', 'full'],
@@ -251,15 +253,35 @@ export function createClaudeDriver(options = {}) {
       }
 
       let mcpConfigFile = null;
+      let skillHome = null;
       const isPlanMode = Boolean(input.planMode);
       const selectedMcpServers = {};
       if (input.mcpServers && typeof input.mcpServers === 'object') {
         for (const [name, server] of Object.entries(input.mcpServers)) {
           if (isPlanMode && name !== HOST_MCP_SERVER_NAME) continue;
-          selectedMcpServers[name] = server;
+          if (!server || typeof server !== 'object') continue;
+          if (server.transport === 'streamable-http' || (typeof server.url === 'string' && server.url)) {
+            selectedMcpServers[name] = {
+              type: 'http',
+              url: String(server.url || ''),
+              ...(server.headers && typeof server.headers === 'object'
+                ? { headers: { ...server.headers } }
+                : {}),
+            };
+          } else {
+            selectedMcpServers[name] = {
+              command: String(server.command || ''),
+              args: Array.isArray(server.args) ? server.args : [],
+              env: server.env && typeof server.env === 'object' ? { ...server.env } : {},
+              ...(typeof server.cwd === 'string' && server.cwd ? { cwd: server.cwd } : {}),
+            };
+          }
         }
       }
       const hasMcpServers = Object.keys(selectedMcpServers).length > 0;
+      if (Array.isArray(input.skills) && input.skills.length > 0) {
+        skillHome = createClaudeSkillHome(input.skills);
+      }
 
       if (hasMcpServers) {
         mcpConfigFile = join(tmpdir(), `dsh-external-agents-mcp-${randomUUID()}.json`);
@@ -271,10 +293,16 @@ export function createClaudeDriver(options = {}) {
       }
 
       const cleanupMcpFile = () => {
-        if (!mcpConfigFile) return;
-        const fileToRemove = mcpConfigFile;
-        mcpConfigFile = null;
-        try { rmSync(fileToRemove, { force: true }); } catch {}
+        if (mcpConfigFile) {
+          const fileToRemove = mcpConfigFile;
+          mcpConfigFile = null;
+          try { rmSync(fileToRemove, { force: true }); } catch {}
+        }
+        if (skillHome) {
+          const dirToRemove = skillHome;
+          skillHome = null;
+          removeSkillRoot(dirToRemove);
+        }
       };
 
       const args = [
@@ -320,7 +348,7 @@ export function createClaudeDriver(options = {}) {
           binary,
           args,
           cwd: input.cwd,
-          env: input.env,
+          env: skillHome ? { ...(input.env || {}), CLAUDE_CONFIG_DIR: skillHome } : input.env,
           signal: input.signal,
           onMessage: async (msg, helpers) => {
             if (typeof msg.session_id === 'string' && msg.session_id) {

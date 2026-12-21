@@ -953,6 +953,7 @@ export async function executeExternalCliTurn(params) {
         attachments: imageAttachments,
         externalSessionId: canResumeBinding ? existingBinding.externalSessionId : undefined,
         mcpServers: contributions.mcpServers,
+        skills: contributions.skills,
         env: contributions.env,
         signal,
       },

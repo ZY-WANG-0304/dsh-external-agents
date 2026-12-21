@@ -151,7 +151,8 @@ interface ExternalAgentDriver {
   capabilities?: {
     resume?: boolean; // Supports resuming prior CLI threads (default: true)
     steer?: boolean; // Supports mid-turn steering via returned `steer(text)` handle
-    mcpServers?: boolean; // Supports mounting DSH `dsh_host` MCP server
+    mcpServers?: boolean; // Supports per-turn MCP servers (dsh_host and native DSH MCP server configs)
+    skills?: boolean; // Supports provider-native delivery of DSH skill definitions
     reasoningEffort?: boolean; // Supports reasoning effort selection
     systemPromptAppend?: boolean; // Supports native system/developer prompt injection
     permissions?: Array<'readOnly' | 'default' | 'full'>; // Default: ['default', 'full']
@@ -209,7 +210,8 @@ interface DriverModelEntry {
 - `planMode: boolean` — Orthogonal DSH Plan Mode toggle. When `true`, disallow mutating workspace tools and instruct the CLI to produce a plan only.
 - `resumeSessionId?: string` — Previous CLI thread/session ID emitted via `session_bound`.
 - `attachments?: Array<{ path: string; mediaType?: string; name?: string }>` — Attached images/files.
-- `mcpServers?: Record<string, { command: string; args: string[]; env?: Record<string, string> }>` — Ephemeral MCP servers contributed by DSH (including `dsh_host`).
+- `mcpServers?: Record<string, { transport: 'stdio'; command: string; args: string[]; env?: Record<string, string>; cwd?: string } | { transport: 'streamable-http'; url: string; headers?: Record<string, string> }>` — Per-turn MCP servers. `dsh_host` is the bridge for DSH host tools; other entries are DSH-configured MCP servers that the provider should connect to with its own MCP client.
+- `skills?: Array<{ name: string; description: string; content: string; whenToUse?: string; provider?: string; source?: string; resourceBase?: object }>` — DSH skills selected for the turn. Drivers should materialize them in the provider's native skill mechanism. The DSH `skill` tool is not bridged.
 - `env?: Record<string, string>` — Extra environment variables from TurnContributors.
 - `systemPromptAppend?: string` — Host environment block (e.g. `<dsh-host-environment>`) when `capabilities.systemPromptAppend === true`.
 - `signal: AbortSignal` — Aborted when the user stops the turn or the session disposes.

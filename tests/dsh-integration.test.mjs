@@ -1118,6 +1118,23 @@ test('dsh_host dynamically bridges Preset/custom tools, skips minimal preset, ex
         output: textOutput,
         execute: async ({ name }) => ({ text: `skill:${name}` }),
       });
+      // A tool gated on a successful DSH skill load, mirroring dsh-tool-office.
+      const gatedSkillAgents = new WeakSet();
+      ctx.on('tools/result', (exec, result) => {
+        if (exec?.agent && exec.name === 'skill' && !result?.isError) {
+          gatedSkillAgents.add(exec.agent);
+        }
+      });
+      ctx.tools.register(
+        {
+          name: 'gated_demo',
+          description: 'Gated host tool admitted after a skill load',
+          parameters: { type: 'object', properties: {}, additionalProperties: false },
+          output: textOutput,
+          execute: async () => ({ text: 'gated-ok' }),
+        },
+        { when: ({ agent }) => gatedSkillAgents.has(agent) },
+      );
       ctx.tools.register({
         name: 'session_search',
         description: 'Search past sessions',
@@ -1160,16 +1177,54 @@ test('dsh_host dynamically bridges Preset/custom tools, skips minimal preset, ex
       // Provide a mock skill registry & preset/planMode services on ctx to exercise all host-context & Plan mode paths
       let planActive = false;
       let activePreset = 'standard';
+      const skillItems = () => {
+        const items = [
+          { name: 'dsh-doc', description: 'Search and read DeepSeek Harness documentation' },
+        ];
+        for (let idx = 1; idx <= 35; idx += 1) {
+          items.push({ name: `dsh-extra-skill-${idx}`, description: `Extra DSH skill ${idx}` });
+        }
+        return items.map((item) => ({
+          ...item,
+          provider: 'dsh-test-provider',
+          source: 'bundled',
+          invocation: { modelInvocable: true, userInvocable: true },
+        }));
+      };
       ctx.provide('skills', {
-        list: async () => {
-          const items = [
-            { name: 'dsh-doc', description: 'Search and read DeepSeek Harness documentation' },
-          ];
-          for (let idx = 1; idx <= 35; idx += 1) {
-            items.push({ name: `dsh-extra-skill-${idx}`, description: `Extra DSH skill ${idx}` });
-          }
-          return items;
+        list: async () => skillItems(),
+        get: async (name) => {
+          const item = skillItems().find((entry) => entry.name === name);
+          if (!item) return undefined;
+          return {
+            ...item,
+            content: `# ${name}\n\nTest skill content for ${name}.`,
+          };
         },
+      });
+      ctx.provide('mcpManager', {
+        entries: () => ({
+          open_motion: {
+            transport: 'stdio',
+            command: 'node',
+            args: ['open-motion-server.mjs'],
+            env: {},
+            cwd: '',
+            enabled: true,
+          },
+          credentialed: {
+            transport: 'stdio',
+            command: 'node',
+            args: ['credentialed-server.mjs'],
+            env: { TOKEN: '${credential:OPEN_MOTION_TOKEN}' },
+            cwd: '',
+            enabled: true,
+          },
+        }),
+        list: () => [
+          { name: 'open_motion', configured: true, status: { state: 'connected', toolCount: 1 } },
+          { name: 'credentialed', configured: true, status: { state: 'waiting-credentials' } },
+        ],
       });
       ctx.provide('planMode', {
         selectedActive: () => planActive,
@@ -1240,6 +1295,7 @@ test('dsh_host dynamically bridges Preset/custom tools, skips minimal preset, ex
 
       // Driver A: supports systemPromptAppend (like Claude/Codex)
       const driverACalls = [];
+      let pendingSkillToolCall = null;
       const disposeA = ctx.externalAgents.registerDriver(
         {
           contractVersion: 1,
@@ -1248,6 +1304,7 @@ test('dsh_host dynamically bridges Preset/custom tools, skips minimal preset, ex
           capabilities: {
             resume: true,
             mcpServers: true,
+            skills: true,
             systemPromptAppend: true,
             permissions: ['readOnly', 'default', 'full'],
           },
@@ -1261,7 +1318,7 @@ test('dsh_host dynamically bridges Preset/custom tools, skips minimal preset, ex
                   input.mcpServers.dsh_host,
                   driverACalls.length === 0
                     ? { name: 'acme_deploy_prod', args: { target: 'canary' } }
-                    : null,
+                    : pendingSkillToolCall,
                 );
                 mcpList = queried.tools.map((t) => t.name);
                 mcpCall = queried.callResult;
@@ -1272,6 +1329,8 @@ test('dsh_host dynamically bridges Preset/custom tools, skips minimal preset, ex
                 planMode: input.planMode,
                 externalSessionId: input.externalSessionId,
                 hasHostMcp: Boolean(input.mcpServers?.dsh_host),
+                mcpServerNames: Object.keys(input.mcpServers || {}).sort(),
+                skills: Array.isArray(input.skills) ? input.skills.map((skill) => skill.name) : [],
                 mcpList,
                 mcpCall,
               });
@@ -1294,6 +1353,7 @@ test('dsh_host dynamically bridges Preset/custom tools, skips minimal preset, ex
           capabilities: {
             resume: true,
             mcpServers: true,
+            skills: true,
             systemPromptAppend: false,
             permissions: ['default', 'full'],
           },
@@ -1328,25 +1388,28 @@ test('dsh_host dynamically bridges Preset/custom tools, skips minimal preset, ex
       assert.equal(driverACalls[0].planMode, false);
       assert.deepEqual(driverACalls[0].mcpList.sort(), [
         'acme_deploy_prod',
+        'dsh_session_history',
+        'gated_demo',
         'list_mcp_resources',
-        'mcp__open_motion__ping',
         'plugin_manager',
         'session_search',
-        'skill',
       ]);
+      assert.deepEqual(driverACalls[0].mcpServerNames, ['dsh_host', 'open_motion']);
+      assert.equal(driverACalls[0].skills.length, 36);
+      assert.ok(driverACalls[0].skills.includes('dsh-doc'));
+      assert.ok(driverACalls[0].skills.includes('dsh-extra-skill-35'));
       assert.equal(driverACalls[0].mcpCall?.content?.[0]?.text, 'deployed:canary:allowed-once');
       assert.deepEqual(customToolCalls, ['canary']);
       // Native DSH approval fired exactly once (no double approval)
       assert.deepEqual(nativeApprovals, ['acme.deploy:prod']);
       // <dsh-host-environment> delivered via systemPromptAppend (NOT duplicated in user prompt)
       assert.match(driverACalls[0].systemPromptAppend, /<dsh-host-environment>/);
-      assert.match(driverACalls[0].systemPromptAppend, /dsh-doc/);
-      assert.match(driverACalls[0].systemPromptAppend, /dsh-extra-skill-35/);
+      assert.doesNotMatch(driverACalls[0].systemPromptAppend, /Available DSH skills/);
       assert.doesNotMatch(driverACalls[0].systemPromptAppend, /Available `dsh_host` host tools for this turn/);
       assert.match(driverACalls[0].systemPromptAppend, /Test Harness/);
       assert.match(driverACalls[0].systemPromptAppend, /custom:release-policy/);
       assert.match(driverACalls[0].systemPromptAppend, /Use session_search to inspect past DSH sessions/);
-      assert.match(driverACalls[0].systemPromptAppend, /Use open-motion MCP for animation tasks/);
+      assert.doesNotMatch(driverACalls[0].systemPromptAppend, /Use open-motion MCP for animation tasks/);
       assert.match(driverACalls[0].systemPromptAppend, /Use list_mcp_resources to inspect MCP resource servers/);
       assert.doesNotMatch(driverACalls[0].systemPromptAppend, /SHOULD_NOT_LEAK_UNBRIDGED_MCP/);
       assert.doesNotMatch(driverACalls[0].systemPromptAppend, /SHOULD_NOT_LEAK_EXCLUDED_BASH_DOC/);
@@ -1373,7 +1436,9 @@ test('dsh_host dynamically bridges Preset/custom tools, skips minimal preset, ex
       assert.equal(driverACalls[2].planMode, true);
       assert.equal(driverACalls[2].externalSessionId, undefined);
       assert.equal(driverACalls[2].hasHostMcp, true);
-      assert.deepEqual(driverACalls[2].mcpList.sort(), ['session_search', 'skill']);
+      assert.deepEqual(driverACalls[2].mcpList.sort(), ['dsh_session_history', 'session_search']);
+      assert.deepEqual(driverACalls[2].mcpServerNames, ['dsh_host']);
+      assert.equal(driverACalls[2].skills.length, 36);
       assert.match(driverACalls[2].systemPromptAppend, /planMode=on/);
       assert.match(
         driverACalls[2].systemPromptAppend,
@@ -1443,6 +1508,8 @@ test('dsh_host dynamically bridges Preset/custom tools, skips minimal preset, ex
       ctx.externalHostBridge.config.excludeTools = prevExclude;
       assert.equal(driverACalls.length, 6);
       assert.equal(driverACalls[5].hasHostMcp, false);
+      assert.deepEqual(driverACalls[5].mcpServerNames, []);
+      assert.deepEqual(driverACalls[5].skills, []);
       assert.equal(driverACalls[5].systemPromptAppend, '');
       assert.equal(driverACalls[5].prompt, 'Stay clean in minimal');
       await minimalHandle.dispose();
@@ -1476,16 +1543,112 @@ test('dsh_host dynamically bridges Preset/custom tools, skips minimal preset, ex
       // 8. Fine-grained per-session hostContext=false and disabledTools filtering
       const partialRes = await ctx.externalHostBridge.updateSessionBridgeState('host-bridge-toggle-1', {
         hostContext: false,
-        disabledTools: ['skill'],
+        disabledTools: ['plugin_manager'],
       });
       assert.equal(partialRes.hostContext, false);
-      assert.deepEqual(partialRes.disabledTools, ['skill']);
-      toggleHandle.agent.followup(userTextMessage('Turn with hostContext off and skill disabled'));
+      assert.deepEqual(partialRes.disabledTools, ['plugin_manager']);
+      toggleHandle.agent.followup(userTextMessage('Turn with hostContext off and one host tool disabled'));
       await toggleHandle.agent.whenIdle();
       assert.equal(driverACalls.length, 9);
       assert.equal(driverACalls[8].hasHostMcp, true);
       assert.equal(driverACalls[8].systemPromptAppend, '');
-      assert.equal(driverACalls[8].mcpList.includes('skill'), false);
+      assert.equal(driverACalls[8].mcpList.includes('plugin_manager'), false);
+
+      // 8b. Per-session capability classes: MCP and skills can be closed together while host tools stay.
+      const classRes = await ctx.externalHostBridge.updateSessionBridgeState('host-bridge-toggle-1', {
+        hostContext: true,
+        disabledTools: [],
+        classOverrides: { mcp: false, skills: false },
+      });
+      assert.deepEqual(classRes.classOverrides, { mcp: false, skills: false });
+      assert.equal(classRes.classPolicies.mcp, false);
+      assert.equal(classRes.classPolicies.skills, false);
+      assert.equal(classRes.skills.every((entry) => entry.enabled === false), true);
+      assert.equal(classRes.mcpServers.every((entry) => entry.enabled === false), true);
+      toggleHandle.agent.followup(userTextMessage('Turn with MCP and skills classes off'));
+      await toggleHandle.agent.whenIdle();
+      assert.equal(driverACalls.length, 10);
+      const classTurn = driverACalls[9];
+      assert.equal(classTurn.hasHostMcp, true);
+      assert.deepEqual(classTurn.mcpServerNames, ['dsh_host']);
+      assert.deepEqual(classTurn.skills, []);
+      assert.equal(classTurn.mcpList.includes('plugin_manager'), true);
+      assert.match(classTurn.systemPromptAppend, /<dsh-host-environment>/);
+      assert.doesNotMatch(classTurn.systemPromptAppend, /Available DSH skills/);
+      await ctx.externalHostBridge.updateSessionBridgeState('host-bridge-toggle-1', {
+        classOverrides: { mcp: true, skills: true },
+      });
+
+      // 8c. Per-skill toggles: disabled DSH skills are omitted from the native
+      // skill payload, while the other selected skills continue to be passed.
+      const skillRes = await ctx.externalHostBridge.updateSessionBridgeState('host-bridge-toggle-1', {
+        hostContext: true,
+        disabledTools: [],
+        disabledSkills: ['dsh-doc'],
+      });
+      assert.deepEqual(skillRes.disabledSkills, ['dsh-doc']);
+      assert.equal(
+        skillRes.tools.find((tool) => tool.name === 'plugin_manager')?.tag,
+        'plugin',
+      );
+      assert.equal(
+        skillRes.tools.find((tool) => tool.name === 'session_search')?.tag,
+        'session',
+      );
+      assert.equal(
+        skillRes.tools.find((tool) => tool.name === 'list_mcp_resources')?.tag,
+        'mcp-resources',
+      );
+      assert.equal(
+        skillRes.tools.find((tool) => tool.name === 'acme.deploy:prod')?.tag,
+        undefined,
+      );
+      assert.deepEqual(
+        skillRes.tools.map((tool) => tool.name),
+        [
+          'plugin_manager',
+          'session_search',
+          'list_mcp_resources',
+          'gated_demo',
+          'acme.deploy:prod',
+        ],
+        'Official tools come first, then untagged tools, preserving DSH registration order',
+      );
+      assert.equal(skillRes.skills.length, 36);
+      assert.equal(skillRes.skills.filter((entry) => entry.enabled).length, 35);
+      assert.ok(skillRes.skillGroups.some((group) => group.kind === 'provider'));
+      const openMotionServer = skillRes.mcpServers.find((server) => server.name === 'open_motion');
+      assert.ok(openMotionServer);
+      assert.ok(
+        openMotionServer.tools.some((tool) => tool.fullName === 'mcp__open_motion__ping'),
+        'MCP server expansion data must include its DSH-visible interfaces',
+      );
+      const credentialedServer = skillRes.mcpServers.find((server) => server.name === 'credentialed');
+      assert.equal(credentialedServer?.credentialManaged, true);
+      assert.equal(credentialedServer?.enabled, false);
+      toggleHandle.agent.followup(userTextMessage('Turn with one skill disabled'));
+      await toggleHandle.agent.whenIdle();
+      assert.equal(driverACalls.length, 11);
+      assert.equal(driverACalls[10].skills.length, 35);
+      assert.equal(driverACalls[10].skills.includes('dsh-doc'), false);
+      assert.equal(driverACalls[10].skills.includes('dsh-extra-skill-35'), true);
+      assert.deepEqual(driverACalls[10].mcpServerNames, ['dsh_host', 'open_motion']);
+
+      // 8d. MCP delivery is server-level: disabling one DSH server removes its
+      // native config from the turn while the other server and host tools remain.
+      const mcpRes = await ctx.externalHostBridge.updateSessionBridgeState('host-bridge-toggle-1', {
+        hostContext: true,
+        disabledTools: [],
+        disabledSkills: [],
+        disabledMcpServers: ['open_motion'],
+      });
+      assert.deepEqual(mcpRes.disabledMcpServers, ['open_motion']);
+      assert.equal(mcpRes.mcpServers.find((server) => server.name === 'open_motion')?.enabled, false);
+      toggleHandle.agent.followup(userTextMessage('Turn with one MCP server disabled'));
+      await toggleHandle.agent.whenIdle();
+      assert.equal(driverACalls.length, 12);
+      assert.deepEqual(driverACalls[11].mcpServerNames, ['dsh_host']);
+      assert.equal(driverACalls[11].skills.length, 36);
 
       // 9. HTTP API validates malformed disabledTools and rejects force-enabling in minimal mode
       const badPost = await ctx.externalHostBridge.handleSessionBridgeRequest(
@@ -1496,6 +1659,30 @@ test('dsh_host dynamically bridges Preset/custom tools, skips minimal preset, ex
         }),
       );
       assert.equal(badPost.status, 400);
+      const badClassPost = await ctx.externalHostBridge.handleSessionBridgeRequest(
+        new Request('http://localhost/api/dsh-external-agents/host-bridge/session', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ sessionId: 'host-bridge-toggle-1', classOverrides: { mcp: 'no' } }),
+        }),
+      );
+      assert.equal(badClassPost.status, 400);
+      const badSkillPost = await ctx.externalHostBridge.handleSessionBridgeRequest(
+        new Request('http://localhost/api/dsh-external-agents/host-bridge/session', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ sessionId: 'host-bridge-toggle-1', disabledSkills: [123] }),
+        }),
+      );
+      assert.equal(badSkillPost.status, 400);
+      const badMcpPost = await ctx.externalHostBridge.handleSessionBridgeRequest(
+        new Request('http://localhost/api/dsh-external-agents/host-bridge/session', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ sessionId: 'host-bridge-toggle-1', disabledMcpServers: [123] }),
+        }),
+      );
+      assert.equal(badMcpPost.status, 400);
       await toggleHandle.dispose();
 
       disposeB();
