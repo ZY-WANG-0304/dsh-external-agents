@@ -995,9 +995,13 @@ export class ExternalHostBridgeService extends Service {
     const trimmedRequest = typeof requestedPresetId === 'string' ? requestedPresetId.trim() : '';
     const presetId = trimmedRequest || defaultPresetId;
     const bridgeSupported = presetId !== 'minimal';
+    const globalBridgeMcp = this.config.bridgeMcpTools !== false;
+    const globalBridgeSkills = this.config.bridgeSkills !== false;
     if (!bridgeSupported) {
       return {
         globalEnabled: Boolean(this.config.enabled),
+        globalBridgeMcp,
+        globalBridgeSkills,
         presetId,
         defaultPresetId,
         presets,
@@ -1140,6 +1144,8 @@ export class ExternalHostBridgeService extends Service {
 
       return {
         globalEnabled: Boolean(this.config.enabled),
+        globalBridgeMcp,
+        globalBridgeSkills,
         presetId,
         defaultPresetId,
         presets,

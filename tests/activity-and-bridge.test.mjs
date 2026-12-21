@@ -3685,11 +3685,13 @@ test('settings page renders granular Bridge defaults cards and persists per-item
     const payload = JSON.parse(saveCall.init.body);
     assert.equal(payload.driverId, 'codex');
     assert.ok(payload.bridgeByPreset && payload.bridgeByPreset.standard);
-    assert.equal(payload.bridgeByPreset.standard.hostContext, true);
+    assert.equal('hostContext' in payload.bridgeByPreset.standard, false, 'unchanged hostContext must not be sent in sparse diff');
+    assert.equal('mcp' in payload.bridgeByPreset.standard, false, 'unchanged mcp must not be sent in sparse diff');
+    assert.equal('skills' in payload.bridgeByPreset.standard, false, 'unchanged skills must not be sent in sparse diff');
     assert.equal(payload.bridgeByPreset.standard.historyRecall, false);
-    assert.deepEqual(payload.bridgeByPreset.standard.disabledSkills, []);
-    assert.deepEqual(payload.bridgeByPreset.standard.disabledMcpServers, []);
-    assert.deepEqual(payload.bridgeByPreset.standard.disabledTools, []);
+    assert.equal('disabledSkills' in payload.bridgeByPreset.standard, false);
+    assert.equal('disabledMcpServers' in payload.bridgeByPreset.standard, false);
+    assert.equal('disabledTools' in payload.bridgeByPreset.standard, false);
   } finally {
     if (prevWindow === undefined) delete globalThis.window;
     else globalThis.window = prevWindow;
@@ -4273,7 +4275,26 @@ test('settings page switches Agent presets, renders minimal notice, preserves un
     assert.ok(saveCall);
     const payload = JSON.parse(saveCall.init.body);
     assert.equal(payload.bridgeByPreset.standard.skills, false);
-    assert.equal(payload.bridgeByPreset.research.mcp, false);
+    assert.equal('mcp' in payload.bridgeByPreset.standard, false, 'untouched mcp must not be sent in sparse diff');
+    assert.deepEqual(payload.bridgeByPreset.research, { mcp: false });
+
+    // Switch back to research, click Reset defaults, and save -> sends bridgeByPreset.research = null
+    const researchTabAgain = findNodes(tree, (n) => n.props?.['data-dsh-settings-bridge-preset'] === 'research')[0];
+    researchTabAgain.props.onClick();
+    tree = await flushRender();
+    const resetPresetBtn = findNodes(tree, (n) => n.props?.['data-dsh-settings-bridge-reset'] === 'codex')[0];
+    assert.ok(resetPresetBtn);
+    assert.equal(resetPresetBtn.props.disabled, false);
+    resetPresetBtn.props.onClick();
+    tree = await flushRender();
+    fetchCalls.length = 0;
+    const providerCardAfterReset = findNodes(tree, (n) => n.props?.['data-dsh-external-provider'] === 'codex')[0];
+    const saveBtnAfterReset = findNodes(providerCardAfterReset, (n) => n.type === 'button' && n.children?.includes('settings.save'))[0];
+    await saveBtnAfterReset.props.onClick();
+    const resetSaveCall = fetchCalls.find((c) => c.url === '/api/dsh-external-agents/config');
+    assert.ok(resetSaveCall);
+    const resetPayload = JSON.parse(resetSaveCall.init.body);
+    assert.equal(resetPayload.bridgeByPreset.research, null);
   } finally {
     if (prevWindow === undefined) delete globalThis.window;
     else globalThis.window = prevWindow;
@@ -4998,6 +5019,60 @@ test('PR #35 CR regressions: tools:false survives session edits & dynamic tools,
       reg2.registerDriver(makeRegDriver(), { discoverOnStart: false });
       assert.deepEqual(reg2.getExplicitBridgeClassOverrides('local-codex', 'standard'), { mcp: true });
       assert.deepEqual(reg2.getExplicitBridgeClassOverrides('local-codex', 'research'), { mcp: true, skills: true });
+
+      // (f2) Sparse preset diff & explicit null reset:
+      //   - Changing only mcp:false does NOT persist skills:true (so global bridgeSkills:false remains intact).
+      //   - Existing explicit { mcp: true } survives subsequent non-class edits (disabledTools).
+      //   - Sending bridgeByPreset[id] = null clears the preset override completely.
+      const reg3 = new ExternalAgentsService(makeRegCtx());
+      reg3.registerDriver(makeRegDriver(), { discoverOnStart: false });
+      await reg3.updateDriverConfig('codex', { reset: true });
+      await reg3.updateDriverConfig('codex', {
+        bridgeByPreset: {
+          standard: { mcp: false },
+        },
+      });
+      assert.deepEqual(
+        reg3.getExplicitBridgeClassOverrides('local-codex', 'standard'),
+        { mcp: false },
+        'editing only mcp:false must not leak skills:true',
+      );
+      const policyGlobalSkillsOff = resolveCapabilityPolicy({
+        config: { bridgeMcpTools: true, bridgeSkills: false },
+        providerDefaults: reg3.getExplicitBridgeClassOverrides('local-codex', 'standard'),
+      });
+      assert.equal(policyGlobalSkillsOff.mcp, false);
+      assert.equal(policyGlobalSkillsOff.skills, false, 'global bridgeSkills:false must still win when skills was untouched');
+
+      await reg3.updateDriverConfig('codex', {
+        bridgeByPreset: {
+          research: { mcp: true },
+        },
+      });
+      await reg3.updateDriverConfig('codex', {
+        bridgeByPreset: {
+          research: { disabledTools: ['taskboard_list'] },
+        },
+      });
+      const reg4 = new ExternalAgentsService(makeRegCtx());
+      reg4.registerDriver(makeRegDriver(), { discoverOnStart: false });
+      assert.deepEqual(
+        reg4.getExplicitBridgeClassOverrides('local-codex', 'research'),
+        { mcp: true },
+        'non-class edit must not silently clear explicit mcp:true',
+      );
+      assert.deepEqual(reg4.getBridgeDefaults('local-codex', 'research').disabledTools, ['taskboard_list']);
+
+      await reg4.updateDriverConfig('codex', {
+        bridgeByPreset: {
+          research: null,
+        },
+      });
+      assert.equal(
+        reg4.getExplicitBridgeClassOverrides('local-codex', 'research'),
+        undefined,
+        'null preset entry must clear the preset override completely',
+      );
     } finally {
       if (prevRegCfg === undefined) delete process.env.DSH_EXTERNAL_AGENTS_CONFIG_PATH;
       else process.env.DSH_EXTERNAL_AGENTS_CONFIG_PATH = prevRegCfg;
@@ -5075,7 +5150,7 @@ test('PR #35 CR regressions: tools:false survives session edits & dynamic tools,
               hostContext: true,
               historyRecall: true,
               toolsEnabled: false,
-              disabledTools: ['web_search'],
+              disabledTools: [],
               disabledSkills: [],
               disabledMcpServers: [],
               classOverrides: {},
@@ -5116,7 +5191,7 @@ test('PR #35 CR regressions: tools:false survives session edits & dynamic tools,
                       hostContext: true,
                       historyRecall: true,
                       tools: false,
-                      disabledTools: ['web_search'],
+                      disabledTools: [],
                       disabledSkills: [],
                       disabledMcpServers: [],
                       classOverrides: {},
@@ -5182,6 +5257,11 @@ test('PR #35 CR regressions: tools:false survives session edits & dynamic tools,
       // First render and open popover menu, expand Tools card and Official group.
       let tree = renderTree();
       const triggerBtn = findNodes(tree, (n) => n.props?.['data-dsh-host-bridge-hint'] === 'true')[0];
+      assert.equal(
+        triggerBtn.props['data-bridge-mode'],
+        'partial',
+        'toolsEnabled:false with empty disabledTools must report partial status, not full',
+      );
       triggerBtn.props.onClick();
       tree = renderTree();
       const toolsToggleBtn = findNodes(tree, (n) => n.props?.['data-dsh-bridge-section-toggle'] === 'tools')[0];

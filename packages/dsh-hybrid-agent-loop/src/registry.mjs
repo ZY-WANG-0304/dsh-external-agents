@@ -124,43 +124,19 @@ const EXPLICIT_CLASS_OVERRIDE_FIELDS = new Set(['bridgeMcp', 'bridgeSkills']);
 function normalizePresetBridgeOverride(raw, fallbackBase = DEFAULT_BRIDGE_DEFAULTS) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
   const out = {};
-  let hasNonClassDiff = false;
-  let allKeysPresentAndMatchBase = true;
   for (const key of PRESET_BRIDGE_BOOL_KEYS) {
-    if (typeof raw[key] !== 'boolean') {
-      allKeysPresentAndMatchBase = false;
-      continue;
-    }
-    if (raw[key] !== fallbackBase[key]) {
-      allKeysPresentAndMatchBase = false;
-      if (!EXPLICIT_CLASS_OVERRIDE_KEYS.has(key)) hasNonClassDiff = true;
-      out[key] = raw[key];
-    } else if (EXPLICIT_CLASS_OVERRIDE_KEYS.has(key)) {
+    if (typeof raw[key] !== 'boolean') continue;
+    if (EXPLICIT_CLASS_OVERRIDE_KEYS.has(key) || raw[key] !== fallbackBase[key]) {
       out[key] = raw[key];
     }
   }
   for (const key of PRESET_BRIDGE_LIST_KEYS) {
-    if (!Array.isArray(raw[key])) {
-      allKeysPresentAndMatchBase = false;
-      continue;
-    }
+    if (!Array.isArray(raw[key])) continue;
     const list = normalizeStringList(raw[key]);
     const baseList = Array.isArray(fallbackBase[key]) ? fallbackBase[key] : [];
     const same = list.length === baseList.length && list.every((v, i) => v === baseList[i]);
     if (!same) {
-      allKeysPresentAndMatchBase = false;
-      hasNonClassDiff = true;
       out[key] = list;
-    }
-  }
-  if (allKeysPresentAndMatchBase) {
-    return {};
-  }
-  if (hasNonClassDiff) {
-    for (const key of EXPLICIT_CLASS_OVERRIDE_KEYS) {
-      if (out[key] === fallbackBase[key] && raw[key] === DEFAULT_BRIDGE_DEFAULTS[key] && Object.keys(raw).length === PRESET_BRIDGE_BOOL_KEYS.length + PRESET_BRIDGE_LIST_KEYS.length) {
-        delete out[key];
-      }
     }
   }
   return out;
@@ -630,6 +606,27 @@ class DriverRecord {
   }
 
   /**
+   * Summary of explicit class-level overrides across provider & presets for Settings UI baseline resolution.
+   */
+  explicitBridgeClassSummary() {
+    const summary = {};
+    if (typeof this.override.bridgeMcp === 'boolean') summary.mcp = this.override.bridgeMcp;
+    if (typeof this.override.bridgeSkills === 'boolean') summary.skills = this.override.bridgeSkills;
+    const byPresetMap = this.override.bridgeByPreset;
+    if (byPresetMap && typeof byPresetMap === 'object') {
+      const explicitByPreset = {};
+      for (const [pid, presetOverride] of Object.entries(byPresetMap)) {
+        const presetExplicit = {};
+        if (typeof presetOverride?.mcp === 'boolean') presetExplicit.mcp = presetOverride.mcp;
+        if (typeof presetOverride?.skills === 'boolean') presetExplicit.skills = presetOverride.skills;
+        if (Object.keys(presetExplicit).length > 0) explicitByPreset[pid] = presetExplicit;
+      }
+      if (Object.keys(explicitByPreset).length > 0) summary.byPreset = explicitByPreset;
+    }
+    return Object.keys(summary).length > 0 ? summary : undefined;
+  }
+
+  /**
    * Return explicit provider/preset overrides for class-level switches (`mcp`, `skills`)
    * so callers can distinguish an explicit `true` from an inherited built-in default.
    * @param {string} [presetId]
@@ -789,6 +786,9 @@ class DriverRecord {
       supportsBinaryPathOverride: this.supportsBinaryPathOverride(),
       exposeUnavailable: this.effectiveExposeUnavailable(),
       bridgeDefaults: this.effectiveBridgeDefaults(),
+      ...(this.explicitBridgeClassSummary()
+        ? { bridgeExplicitClassOverrides: this.explicitBridgeClassSummary() }
+        : {}),
       hasOverride: Object.keys(this.override || {}).length > 0,
       refreshing: this.isRefreshing(),
       capabilities: {
@@ -1146,15 +1146,15 @@ export class ExternalAgentsService extends Service {
                 return Response.json({ error: `bridgeByPreset.${presetId} must be an object or null` }, { status: 400 });
               }
               for (const key of PRESET_BRIDGE_BOOL_KEYS) {
-                if (key in entry && typeof entry[key] !== 'boolean') {
-                  return Response.json({ error: `bridgeByPreset.${presetId}.${key} must be a boolean` }, { status: 400 });
+                if (key in entry && entry[key] !== null && typeof entry[key] !== 'boolean') {
+                  return Response.json({ error: `bridgeByPreset.${presetId}.${key} must be a boolean or null` }, { status: 400 });
                 }
               }
               for (const key of PRESET_BRIDGE_LIST_KEYS) {
-                if (key in entry) {
+                if (key in entry && entry[key] !== null) {
                   if (!Array.isArray(entry[key]) || entry[key].length > 512 || entry[key].some((v) => typeof v !== 'string')) {
                     return Response.json(
-                      { error: `bridgeByPreset.${presetId}.${key} must be an array of strings (max 512 items)` },
+                      { error: `bridgeByPreset.${presetId}.${key} must be an array of strings (max 512 items) or null` },
                       { status: 400 },
                     );
                   }
@@ -1368,6 +1368,9 @@ export class ExternalAgentsService extends Service {
             continue;
           }
           const merged = { ...(nextByPreset[presetId] || {}), ...entry };
+          for (const [k, v] of Object.entries(entry)) {
+            if (v === null) delete merged[k];
+          }
           const normalizedEntry = normalizePresetBridgeOverride(merged, baseDefaults);
           if (Object.keys(normalizedEntry).length > 0) nextByPreset[presetId] = normalizedEntry;
           else delete nextByPreset[presetId];

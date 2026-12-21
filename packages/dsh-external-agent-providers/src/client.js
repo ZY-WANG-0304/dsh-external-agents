@@ -139,22 +139,88 @@ window.__ModuleLoader__.load({
       );
     };
 
-    const resolvePresetBaseBridgeDrafts = (bridgeDefaults, presetId) => {
-      const fallback = normalizeBridgeDrafts(bridgeDefaults);
+    const resolvePresetBaseBridgeDrafts = (bridgeDefaults, presetId, globalClassDefaults, explicitClassOverrides) => {
+      const explicit = explicitClassOverrides || bridgeDefaults?.explicitClassOverrides;
+      const presetExplicit = presetId ? explicit?.byPreset?.[presetId] : undefined;
+      const baseWithGlobal = {
+        ...(bridgeDefaults || {}),
+        mcp:
+          typeof presetExplicit?.mcp === 'boolean'
+            ? presetExplicit.mcp
+            : typeof explicit?.mcp === 'boolean'
+              ? explicit.mcp
+              : typeof globalClassDefaults?.mcp === 'boolean'
+                ? globalClassDefaults.mcp
+                : typeof bridgeDefaults?.mcp === 'boolean'
+                  ? bridgeDefaults.mcp
+                  : DEFAULT_BRIDGE_DRAFTS.mcp,
+        skills:
+          typeof presetExplicit?.skills === 'boolean'
+            ? presetExplicit.skills
+            : typeof explicit?.skills === 'boolean'
+              ? explicit.skills
+              : typeof globalClassDefaults?.skills === 'boolean'
+                ? globalClassDefaults.skills
+                : typeof bridgeDefaults?.skills === 'boolean'
+                  ? bridgeDefaults.skills
+                  : DEFAULT_BRIDGE_DRAFTS.skills,
+      };
+      const fallback = normalizeBridgeDrafts(baseWithGlobal);
       const byPreset = bridgeDefaults?.byPreset;
       if (presetId && byPreset && typeof byPreset === 'object' && byPreset[presetId]) {
-        return normalizeBridgeDrafts({ ...fallback, ...byPreset[presetId] });
+        return normalizeBridgeDrafts({
+          ...fallback,
+          ...byPreset[presetId],
+          mcp:
+            typeof presetExplicit?.mcp === 'boolean'
+              ? presetExplicit.mcp
+              : typeof explicit?.mcp === 'boolean'
+                ? explicit.mcp
+                : typeof globalClassDefaults?.mcp === 'boolean'
+                  ? globalClassDefaults.mcp
+                  : typeof byPreset[presetId].mcp === 'boolean'
+                    ? byPreset[presetId].mcp
+                    : fallback.mcp,
+          skills:
+            typeof presetExplicit?.skills === 'boolean'
+              ? presetExplicit.skills
+              : typeof explicit?.skills === 'boolean'
+                ? explicit.skills
+                : typeof globalClassDefaults?.skills === 'boolean'
+                  ? globalClassDefaults.skills
+                  : typeof byPreset[presetId].skills === 'boolean'
+                    ? byPreset[presetId].skills
+                    : fallback.skills,
+        });
       }
       return fallback;
     };
 
-    const normalizePresetBridgeDraftsMap = (bridgeDefaults) => {
+    const diffBridgeDrafts = (draft, base) => {
+      const left = normalizeBridgeDrafts(draft);
+      const right = normalizeBridgeDrafts(base);
+      const diff = {};
+      for (const key of ['hostContext', 'historyRecall', 'mcp', 'skills', 'tools']) {
+        if (left[key] !== right[key]) diff[key] = left[key];
+      }
+      for (const key of ['disabledSkills', 'disabledMcpServers', 'disabledTools']) {
+        if (!stringListEquals(left[key], right[key])) diff[key] = left[key];
+      }
+      return diff;
+    };
+
+    const normalizePresetBridgeDraftsMap = (bridgeDefaults, globalClassDefaults, explicitClassOverrides) => {
       const byPreset = bridgeDefaults?.byPreset;
       const out = {};
       if (byPreset && typeof byPreset === 'object' && !Array.isArray(byPreset)) {
         for (const [presetId, entry] of Object.entries(byPreset)) {
           if (!presetId) continue;
-          out[presetId] = resolvePresetBaseBridgeDrafts(bridgeDefaults, presetId);
+          out[presetId] = resolvePresetBaseBridgeDrafts(
+            bridgeDefaults,
+            presetId,
+            globalClassDefaults,
+            explicitClassOverrides,
+          );
         }
       }
       return out;
@@ -857,6 +923,8 @@ window.__ModuleLoader__.load({
       loaded: false,
       loading: false,
       globalEnabled: true,
+      globalBridgeMcp: true,
+      globalBridgeSkills: true,
       defaultPresetId: 'standard',
       presets: [],
       byPreset: {},
@@ -934,6 +1002,14 @@ window.__ModuleLoader__.load({
                 loaded: true,
                 loading: false,
                 globalEnabled: payload.globalEnabled !== false,
+                globalBridgeMcp:
+                  typeof payload.globalBridgeMcp === 'boolean'
+                    ? payload.globalBridgeMcp
+                    : snapshot.globalBridgeMcp,
+                globalBridgeSkills:
+                  typeof payload.globalBridgeSkills === 'boolean'
+                    ? payload.globalBridgeSkills
+                    : snapshot.globalBridgeSkills,
                 defaultPresetId,
                 presets,
                 byPreset: {
@@ -2713,6 +2789,7 @@ window.__ModuleLoader__.load({
       const [bridgeDraftsByPreset, setBridgeDraftsByPreset] = React.useState(() =>
         normalizePresetBridgeDraftsMap(driver.bridgeDefaults),
       );
+      const [resetPresetIds, setResetPresetIds] = React.useState(() => ({}));
       const [saving, setSaving] = React.useState(false);
       const [toggling, setToggling] = React.useState(false);
       const [refreshingLocal, setRefreshingLocal] = React.useState(false);
@@ -2752,16 +2829,32 @@ window.__ModuleLoader__.load({
         activePresetCatalog?.loading,
       ]);
 
+      const globalClassDefaults = React.useMemo(
+        () => ({
+          mcp: bridgeCatalog.globalBridgeMcp !== false,
+          skills: bridgeCatalog.globalBridgeSkills !== false,
+        }),
+        [bridgeCatalog.globalBridgeMcp, bridgeCatalog.globalBridgeSkills],
+      );
       const driverBridgeKey = bridgeDefaultsSignature(driver.bridgeDefaults);
       React.useEffect(() => {
         setBinaryPathDraft(driver.configuredBinaryPath || '');
         setExposeDraft(Boolean(driver.exposeUnavailable));
-        setBridgeDraftsByPreset(normalizePresetBridgeDraftsMap(driver.bridgeDefaults));
+        setBridgeDraftsByPreset(
+          normalizePresetBridgeDraftsMap(
+            driver.bridgeDefaults,
+            globalClassDefaults,
+            driver.bridgeExplicitClassOverrides,
+          ),
+        );
+        setResetPresetIds({});
       }, [
         driver.id,
         driver.configuredBinaryPath,
         driver.exposeUnavailable,
         driverBridgeKey,
+        globalClassDefaults.mcp,
+        globalClassDefaults.skills,
       ]);
 
       const enabled = driver.enabled !== false;
@@ -2778,19 +2871,33 @@ window.__ModuleLoader__.load({
             ? t('settings.status.ready')
             : t('settings.status.unavailable');
 
+      const pluginDefaultDrafts = normalizeBridgeDrafts({
+        ...DEFAULT_BRIDGE_DRAFTS,
+        mcp: globalClassDefaults.mcp,
+        skills: globalClassDefaults.skills,
+      });
       const activeBridgeDrafts =
         bridgeDraftsByPreset[activePresetId] ||
-        resolvePresetBaseBridgeDrafts(driver.bridgeDefaults, activePresetId);
-      const activeBridgeDiffersFromPluginDefaults = !bridgeDraftsEqual(
-        activeBridgeDrafts,
-        DEFAULT_BRIDGE_DRAFTS,
+        resolvePresetBaseBridgeDrafts(
+          driver.bridgeDefaults,
+          activePresetId,
+          globalClassDefaults,
+          driver.bridgeExplicitClassOverrides,
+        );
+      const activeHasSavedPresetOverride = Boolean(
+        driver.bridgeDefaults?.byPreset?.[activePresetId] ||
+        driver.bridgeExplicitClassOverrides?.byPreset?.[activePresetId],
       );
+      const activeBridgeDiffersFromPluginDefaults =
+        (!resetPresetIds[activePresetId] && activeHasSavedPresetOverride) ||
+        !bridgeDraftsEqual(activeBridgeDrafts, pluginDefaultDrafts);
       const handleResetBridgePreset = () => {
         if (saving || toggling || !activeBridgeDiffersFromPluginDefaults) return;
         setBridgeDraftsByPreset((prev) => ({
           ...prev,
-          [activePresetId]: normalizeBridgeDrafts(DEFAULT_BRIDGE_DRAFTS),
+          [activePresetId]: pluginDefaultDrafts,
         }));
+        setResetPresetIds((prev) => ({ ...prev, [activePresetId]: true }));
         setFeedback(null);
       };
 
@@ -2798,19 +2905,37 @@ window.__ModuleLoader__.load({
         setBridgeDraftsByPreset((prev) => {
           const current =
             prev[activePresetId] ||
-            resolvePresetBaseBridgeDrafts(driver.bridgeDefaults, activePresetId);
+            resolvePresetBaseBridgeDrafts(
+              driver.bridgeDefaults,
+              activePresetId,
+              globalClassDefaults,
+              driver.bridgeExplicitClassOverrides,
+            );
           const next = typeof updater === 'function' ? updater(current) : updater;
           return { ...prev, [activePresetId]: normalizeBridgeDrafts(next) };
+        });
+        setResetPresetIds((prev) => {
+          if (!prev[activePresetId]) return prev;
+          const next = { ...prev };
+          delete next[activePresetId];
+          return next;
         });
       };
 
       const modifiedPresetIds = [];
       for (const [presetId, draft] of Object.entries(bridgeDraftsByPreset)) {
-        const base = resolvePresetBaseBridgeDrafts(driver.bridgeDefaults, presetId);
+        if (resetPresetIds[presetId]) continue;
+        const base = resolvePresetBaseBridgeDrafts(
+          driver.bridgeDefaults,
+          presetId,
+          globalClassDefaults,
+          driver.bridgeExplicitClassOverrides,
+        );
         if (!bridgeDraftsEqual(draft, base)) modifiedPresetIds.push(presetId);
       }
+      const pendingResetPresetIds = Object.keys(resetPresetIds).filter((presetId) => resetPresetIds[presetId]);
 
-      const bridgeDirty = modifiedPresetIds.length > 0;
+      const bridgeDirty = modifiedPresetIds.length > 0 || pendingResetPresetIds.length > 0;
       const dirty =
         binaryPathDraft.trim() !== (driver.configuredBinaryPath || '') ||
         exposeDraft !== Boolean(driver.exposeUnavailable) ||
@@ -2841,28 +2966,34 @@ window.__ModuleLoader__.load({
           const patch = {
             exposeUnavailable: exposeDraft,
           };
-          if (modifiedPresetIds.length > 0) {
+          if (modifiedPresetIds.length > 0 || pendingResetPresetIds.length > 0) {
             const bridgeByPreset = {};
+            for (const presetId of pendingResetPresetIds) {
+              bridgeByPreset[presetId] = null;
+            }
             for (const presetId of modifiedPresetIds) {
               const draft = bridgeDraftsByPreset[presetId];
               if (!draft) continue;
-              bridgeByPreset[presetId] = {
-                hostContext: draft.hostContext,
-                historyRecall: draft.historyRecall,
-                mcp: draft.mcp,
-                skills: draft.skills,
-                tools: draft.tools,
-                disabledSkills: draft.disabledSkills,
-                disabledMcpServers: draft.disabledMcpServers,
-                disabledTools: draft.disabledTools,
-              };
+              const base = resolvePresetBaseBridgeDrafts(
+                driver.bridgeDefaults,
+                presetId,
+                globalClassDefaults,
+                driver.bridgeExplicitClassOverrides,
+              );
+              const sparseDiff = diffBridgeDrafts(draft, base);
+              if (Object.keys(sparseDiff).length > 0) {
+                bridgeByPreset[presetId] = sparseDiff;
+              }
             }
-            patch.bridgeByPreset = bridgeByPreset;
+            if (Object.keys(bridgeByPreset).length > 0) {
+              patch.bridgeByPreset = bridgeByPreset;
+            }
           }
           if (driver.supportsBinaryPathOverride) {
             patch.binaryPath = binaryPathDraft.trim();
           }
           await updateDriverConfigRequest(driver.id, patch);
+          setResetPresetIds({});
           if (driversStore) await driversStore.refresh();
           setFeedback({ kind: 'ok', text: t('settings.saved') });
         } catch (err) {
@@ -2882,6 +3013,7 @@ window.__ModuleLoader__.load({
         try {
           await updateDriverConfigRequest(driver.id, { reset: true });
           setBridgeDraftsByPreset({});
+          setResetPresetIds({});
           if (driversStore) await driversStore.refresh();
           setFeedback({ kind: 'ok', text: t('settings.saved') });
         } catch (err) {

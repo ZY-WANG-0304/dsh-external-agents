@@ -1174,7 +1174,7 @@ window.__ModuleLoader__.load({
         enabledToolsCount +
         enabledSkillsCount +
         enabledMcpCount;
-      const hasDisabledCandidateTool = candidateTools.some((tool) => disabledToolSet.has(tool.name));
+      const hasDisabledCandidateTool = enabledToolsCount < candidateTools.length;
       const hasDisabledSkill =
         classPolicies.skills === false || skillList.some((skill) => skill && skill.enabled === false);
       const hasDisabledMcp =
