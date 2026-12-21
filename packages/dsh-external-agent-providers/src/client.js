@@ -196,14 +196,18 @@ window.__ModuleLoader__.load({
       return fallback;
     };
 
+    const BRIDGE_BOOL_KEYS = ['hostContext', 'historyRecall', 'mcp', 'skills', 'tools'];
+    const BRIDGE_LIST_KEYS = ['disabledSkills', 'disabledMcpServers', 'disabledTools'];
+    const ALL_BRIDGE_KEYS = [...BRIDGE_BOOL_KEYS, ...BRIDGE_LIST_KEYS];
+
     const diffBridgeDrafts = (draft, base) => {
       const left = normalizeBridgeDrafts(draft);
       const right = normalizeBridgeDrafts(base);
       const diff = {};
-      for (const key of ['hostContext', 'historyRecall', 'mcp', 'skills', 'tools']) {
+      for (const key of BRIDGE_BOOL_KEYS) {
         if (left[key] !== right[key]) diff[key] = left[key];
       }
-      for (const key of ['disabledSkills', 'disabledMcpServers', 'disabledTools']) {
+      for (const key of BRIDGE_LIST_KEYS) {
         if (!stringListEquals(left[key], right[key])) diff[key] = left[key];
       }
       return diff;
@@ -2837,6 +2841,7 @@ window.__ModuleLoader__.load({
         [bridgeCatalog.globalBridgeMcp, bridgeCatalog.globalBridgeSkills],
       );
       const driverBridgeKey = bridgeDefaultsSignature(driver.bridgeDefaults);
+      const driverExplicitClassKey = JSON.stringify(driver.bridgeExplicitClassOverrides || null);
       React.useEffect(() => {
         setBinaryPathDraft(driver.configuredBinaryPath || '');
         setExposeDraft(Boolean(driver.exposeUnavailable));
@@ -2853,6 +2858,7 @@ window.__ModuleLoader__.load({
         driver.configuredBinaryPath,
         driver.exposeUnavailable,
         driverBridgeKey,
+        driverExplicitClassKey,
         globalClassDefaults.mcp,
         globalClassDefaults.skills,
       ]);
@@ -2893,11 +2899,26 @@ window.__ModuleLoader__.load({
         !bridgeDraftsEqual(activeBridgeDrafts, pluginDefaultDrafts);
       const handleResetBridgePreset = () => {
         if (saving || toggling || !activeBridgeDiffersFromPluginDefaults) return;
-        setBridgeDraftsByPreset((prev) => ({
-          ...prev,
-          [activePresetId]: pluginDefaultDrafts,
-        }));
-        setResetPresetIds((prev) => ({ ...prev, [activePresetId]: true }));
+        if (activeHasSavedPresetOverride) {
+          setBridgeDraftsByPreset((prev) => ({
+            ...prev,
+            [activePresetId]: pluginDefaultDrafts,
+          }));
+          setResetPresetIds((prev) => ({ ...prev, [activePresetId]: true }));
+        } else {
+          setBridgeDraftsByPreset((prev) => {
+            if (!(activePresetId in prev)) return prev;
+            const next = { ...prev };
+            delete next[activePresetId];
+            return next;
+          });
+          setResetPresetIds((prev) => {
+            if (!prev[activePresetId]) return prev;
+            const next = { ...prev };
+            delete next[activePresetId];
+            return next;
+          });
+        }
         setFeedback(null);
       };
 
@@ -2913,12 +2934,6 @@ window.__ModuleLoader__.load({
             );
           const next = typeof updater === 'function' ? updater(current) : updater;
           return { ...prev, [activePresetId]: normalizeBridgeDrafts(next) };
-        });
-        setResetPresetIds((prev) => {
-          if (!prev[activePresetId]) return prev;
-          const next = { ...prev };
-          delete next[activePresetId];
-          return next;
         });
       };
 
@@ -2969,7 +2984,17 @@ window.__ModuleLoader__.load({
           if (modifiedPresetIds.length > 0 || pendingResetPresetIds.length > 0) {
             const bridgeByPreset = {};
             for (const presetId of pendingResetPresetIds) {
-              bridgeByPreset[presetId] = null;
+              const draft = bridgeDraftsByPreset[presetId];
+              const sparseDiff = draft ? diffBridgeDrafts(draft, pluginDefaultDrafts) : {};
+              if (Object.keys(sparseDiff).length === 0) {
+                bridgeByPreset[presetId] = null;
+              } else {
+                const entry = { ...sparseDiff };
+                for (const key of ALL_BRIDGE_KEYS) {
+                  if (!(key in entry)) entry[key] = null;
+                }
+                bridgeByPreset[presetId] = entry;
+              }
             }
             for (const presetId of modifiedPresetIds) {
               const draft = bridgeDraftsByPreset[presetId];

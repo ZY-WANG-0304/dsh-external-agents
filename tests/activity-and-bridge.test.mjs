@@ -4235,8 +4235,9 @@ test('settings page switches Agent presets, renders minimal notice, preserves un
     assert.equal(resetBridgeBtn.props.disabled, false);
     resetBridgeBtn.props.onClick();
     tree = await flushRender();
-    const resetBridgeBtnAfter = findNodes(tree, (n) => n.props?.['data-dsh-settings-bridge-reset'] === 'codex')[0];
-    assert.equal(resetBridgeBtnAfter.props.disabled, true);
+    const providerCardAfterStdReset = findNodes(tree, (n) => n.props?.['data-dsh-external-provider'] === 'codex')[0];
+    const saveBtnAfterStdReset = findNodes(providerCardAfterStdReset, (n) => n.type === 'button' && n.children?.includes('settings.save'))[0];
+    assert.equal(saveBtnAfterStdReset.props.disabled, true, 'resetting unsaved edit without saved override must clear dirty');
 
     // Toggle Skills off again so we still verify multi-preset save below
     const skillsToggleAgain = findNodes(tree, (n) => n.props?.['data-dsh-settings-bridge-toggle'] === 'skills')[0];
@@ -4287,14 +4288,231 @@ test('settings page switches Agent presets, renders minimal notice, preserves un
     assert.equal(resetPresetBtn.props.disabled, false);
     resetPresetBtn.props.onClick();
     tree = await flushRender();
-    fetchCalls.length = 0;
     const providerCardAfterReset = findNodes(tree, (n) => n.props?.['data-dsh-external-provider'] === 'codex')[0];
     const saveBtnAfterReset = findNodes(providerCardAfterReset, (n) => n.type === 'button' && n.children?.includes('settings.save'))[0];
-    await saveBtnAfterReset.props.onClick();
-    const resetSaveCall = fetchCalls.find((c) => c.url === '/api/dsh-external-agents/config');
-    assert.ok(resetSaveCall);
-    const resetPayload = JSON.parse(resetSaveCall.init.body);
-    assert.equal(resetPayload.bridgeByPreset.research, null);
+    assert.equal(saveBtnAfterReset.props.disabled, false, 'standard preset still has unsaved skills=false in mock without server persistence');
+  } finally {
+    if (prevWindow === undefined) delete globalThis.window;
+    else globalThis.window = prevWindow;
+  }
+});
+
+test('settings page: Reset preset with saved override then edit before Save clears old explicit class overrides under global bridgeSkills=false', async () => {
+  const presets = [
+    { id: 'standard', name: 'Standard', description: '', isDefault: true, bridgeSupported: true },
+    { id: 'research', name: 'Research', description: '', isDefault: false, bridgeSupported: true },
+  ];
+  const catalogPayload = {
+    globalEnabled: true,
+    globalBridgeMcp: true,
+    globalBridgeSkills: false,
+    presetId: 'research',
+    defaultPresetId: 'standard',
+    presets,
+    bridgeSupported: true,
+    skills: [{ id: 's1', name: 's1', groupId: 'g1', groupTitle: 'G1', count: 1 }],
+    skillGroups: [{ id: 'g1', title: 'G1', count: 1 }],
+    mcpServers: [{ name: 'm1', toolCount: 1 }],
+    tools: [{ name: 't1', description: 'T1' }],
+  };
+  let mockDriver = {
+    id: 'codex',
+    providerId: 'local-codex',
+    displayName: 'Codex',
+    enabled: true,
+    available: true,
+    models: ['gpt-5'],
+    capabilities: { mcpServers: true, skills: true },
+    bridgeDefaults: {
+      hostContext: true,
+      historyRecall: true,
+      mcp: true,
+      skills: true,
+      tools: true,
+      disabledSkills: [],
+      disabledMcpServers: [],
+      disabledTools: [],
+      byPreset: {
+        research: {
+          hostContext: true,
+          historyRecall: false,
+          mcp: false,
+          skills: true,
+          tools: true,
+          disabledSkills: [],
+          disabledMcpServers: [],
+          disabledTools: [],
+        },
+      },
+    },
+    bridgeExplicitClassOverrides: {
+      byPreset: {
+        research: { mcp: false },
+      },
+    },
+  };
+
+  const fetchCalls = [];
+  const prevWindow = globalThis.window;
+  globalThis.window = {
+    location: { origin: 'http://127.0.0.1:52830', pathname: '/' },
+    fetch: async (url, init) => {
+      fetchCalls.push({ url, init });
+      if (url.includes('/api/dsh-external-agents/host-bridge/catalog')) {
+        return { ok: true, json: async () => catalogPayload };
+      }
+      if (url === '/api/dsh-external-agents/drivers') {
+        return { ok: true, json: async () => ({ drivers: [mockDriver] }) };
+      }
+      if (url === '/api/dsh-external-agents/config') {
+        return { ok: true, json: async () => ({ ok: true }) };
+      }
+      return { ok: true, json: async () => ({}) };
+    },
+  };
+
+  try {
+    const clientSrc = readFileSync(
+      new URL('../packages/dsh-external-agent-providers/src/client.js', import.meta.url),
+      'utf8',
+    );
+    let loadedMod = null;
+    globalThis.window.__ModuleLoader__ = { load(mod) { loadedMod = mod; } };
+    new Function(clientSrc)();
+    assert.ok(loadedMod);
+
+    const stateSlots = new Map();
+    const effectDeps = new Map();
+    let curKey = 'root';
+    let hookIdx = 0;
+    const pendingEffects = [];
+    const ReactMock = {
+      Fragment: Symbol('Fragment'),
+      createElement: (type, props, ...children) => ({ type, props: props || {}, children: children.flat(Infinity).filter((c) => c !== null && c !== undefined && c !== false) }),
+      useId: () => 'uid-reset-edit',
+      useState: (init) => {
+        const k = `${curKey}:s:${hookIdx++}`;
+        if (!stateSlots.has(k)) stateSlots.set(k, typeof init === 'function' ? init() : init);
+        return [stateSlots.get(k), (v) => { stateSlots.set(k, typeof v === 'function' ? v(stateSlots.get(k)) : v); }];
+      },
+      useRef: (init) => {
+        const k = `${curKey}:r:${hookIdx++}`;
+        if (!stateSlots.has(k)) stateSlots.set(k, { current: init });
+        return stateSlots.get(k);
+      },
+      useMemo: (fn) => fn(),
+      useCallback: (fn) => fn,
+      useEffect: (fn, deps) => {
+        const k = `${curKey}:e:${hookIdx++}`;
+        const prev = effectDeps.get(k);
+        const changed = !prev || !deps || prev.length !== deps.length || deps.some((d, i) => !Object.is(d, prev[i]));
+        if (changed) {
+          effectDeps.set(k, deps ? [...deps] : undefined);
+          pendingEffects.push(fn);
+        }
+      },
+      useSyncExternalStore: (_sub, getSnap) => getSnap(),
+    };
+    const renderNode = (node, pathKey = 'root') => {
+      if (node === null || node === undefined || typeof node !== 'object') return node;
+      if (Array.isArray(node)) return node.map((c, i) => renderNode(c, `${pathKey}[${i}]`));
+      if (typeof node.type === 'function') {
+        const prevKey = curKey;
+        const prevIdx = hookIdx;
+        curKey = `${pathKey}:${node.type.name || 'Fn'}`;
+        hookIdx = 0;
+        let out;
+        try {
+          out = node.type({ ...(node.props || {}), children: node.children });
+        } finally {
+          curKey = prevKey;
+          hookIdx = prevIdx;
+        }
+        return renderNode(out, `${pathKey}>${node.type.name || 'Fn'}`);
+      }
+      return { ...node, children: (node.children || []).map((c, i) => renderNode(c, `${pathKey}.${i}`)) };
+    };
+    const findNodes = (node, pred, acc = []) => {
+      if (!node || typeof node !== 'object') return acc;
+      if (Array.isArray(node)) { for (const c of node) findNodes(c, pred, acc); return acc; }
+      if (pred(node)) acc.push(node);
+      for (const c of node.children || []) findNodes(c, pred, acc);
+      return acc;
+    };
+    const mod = loadedMod.factory((id) => (id === 'react' ? ReactMock : {}));
+    let sectionSlot = null;
+    mod.apply({
+      slots: {
+        inject: (_n, cb) => cb(),
+        register: (meta, Comp) => { if (meta.name === 'settings.section') sectionSlot = { meta, Comp }; },
+      },
+      locale: { register() {}, bind: () => (k) => k },
+      sessions: { binding: () => null },
+      modelDirectories: { directoryFor: () => ({ store: null }) },
+      effect() {},
+      on() {},
+    });
+    const injected = sectionSlot.meta.inject();
+    await injected.driversStore.refresh();
+    await injected.bridgeCatalogStore.refresh();
+    const flushRender = async () => {
+      pendingEffects.length = 0;
+      const tree = renderNode(ReactMock.createElement(sectionSlot.Comp, { ...injected, t: (k) => k }));
+      const effects = pendingEffects.splice(0);
+      for (const fn of effects) fn();
+      await new Promise((r) => setTimeout(r, 10));
+      return renderNode(ReactMock.createElement(sectionSlot.Comp, { ...injected, t: (k) => k }));
+    };
+
+    let tree = await flushRender();
+    tree = await flushRender();
+    const cfgBtn = findNodes(tree, (n) => n.type === 'button' && n.children?.includes('settings.configure'))[0];
+    assert.ok(cfgBtn);
+    cfgBtn.props.onClick();
+    tree = await flushRender();
+    tree = await flushRender();
+
+    // Switch to research preset (has saved { mcp: false, historyRecall: false } while global skills=false)
+    const researchTab = findNodes(tree, (n) => n.props?.['data-dsh-settings-bridge-preset'] === 'research')[0];
+    researchTab.props.onClick();
+    tree = await flushRender();
+    tree = await flushRender();
+
+    // Click Reset defaults (clears old override)
+    const resetBtn = findNodes(tree, (n) => n.props?.['data-dsh-settings-bridge-reset'] === 'codex')[0];
+    assert.equal(resetBtn.props.disabled, false);
+    resetBtn.props.onClick();
+    tree = await flushRender();
+
+    // Without saving, toggle Skills ON (differs from global bridgeSkills=false)
+    const skillsToggle = findNodes(tree, (n) => n.props?.['data-dsh-settings-bridge-toggle'] === 'skills')[0];
+    skillsToggle.props.onClick();
+    tree = await flushRender();
+
+    // Save -> must send skills: true and explicitly null-clear old mcp/historyRecall instead of persisting mcp: true
+    fetchCalls.length = 0;
+    const card = findNodes(tree, (n) => n.props?.['data-dsh-external-provider'] === 'codex')[0];
+    const saveBtn = findNodes(card, (n) => n.type === 'button' && n.children?.includes('settings.save'))[0];
+    await saveBtn.props.onClick();
+    const saveCall = fetchCalls.find((c) => c.url === '/api/dsh-external-agents/config');
+    assert.ok(saveCall);
+    const payload = JSON.parse(saveCall.init.body);
+    assert.equal(payload.bridgeByPreset.research.skills, true);
+    assert.equal(payload.bridgeByPreset.research.mcp, null, 'old mcp override must be cleared with null, not written back as true');
+    assert.equal(payload.bridgeByPreset.research.historyRecall, null, 'old historyRecall override must be cleared with null');
+
+    // Pure Reset preset (no edits after reset) -> sends bridgeByPreset.research = null
+    const resetBtn2 = findNodes(tree, (n) => n.props?.['data-dsh-settings-bridge-reset'] === 'codex')[0];
+    resetBtn2.props.onClick();
+    tree = await flushRender();
+    fetchCalls.length = 0;
+    const card2 = findNodes(tree, (n) => n.props?.['data-dsh-external-provider'] === 'codex')[0];
+    const saveBtn2 = findNodes(card2, (n) => n.type === 'button' && n.children?.includes('settings.save'))[0];
+    await saveBtn2.props.onClick();
+    const saveCall2 = fetchCalls.find((c) => c.url === '/api/dsh-external-agents/config');
+    assert.ok(saveCall2);
+    const payload2 = JSON.parse(saveCall2.init.body);
+    assert.equal(payload2.bridgeByPreset.research, null);
   } finally {
     if (prevWindow === undefined) delete globalThis.window;
     else globalThis.window = prevWindow;
@@ -5062,6 +5280,22 @@ test('PR #35 CR regressions: tools:false survives session edits & dynamic tools,
         'non-class edit must not silently clear explicit mcp:true',
       );
       assert.deepEqual(reg4.getBridgeDefaults('local-codex', 'research').disabledTools, ['taskboard_list']);
+
+      await reg4.updateDriverConfig('codex', {
+        bridgeByPreset: {
+          research: { mcp: null },
+        },
+      });
+      assert.equal(
+        reg4.getExplicitBridgeClassOverrides('local-codex', 'research'),
+        undefined,
+        'single-field null must clear explicit mcp override while keeping other fields',
+      );
+      assert.deepEqual(
+        reg4.getBridgeDefaults('local-codex', 'research').disabledTools,
+        ['taskboard_list'],
+        'clearing mcp with null must preserve sibling disabledTools override',
+      );
 
       await reg4.updateDriverConfig('codex', {
         bridgeByPreset: {
