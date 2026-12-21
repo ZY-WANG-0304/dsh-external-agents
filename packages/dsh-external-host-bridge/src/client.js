@@ -37,6 +37,18 @@ window.__ModuleLoader__.load({
     const EMPTY_SESSIONS_SNAPSHOT = Object.freeze({ byId: {} });
     const EMPTY_DRIVERS_SNAPSHOT = Object.freeze({ drivers: [], loaded: true });
     const EMPTY_TOOLS_LIST = Object.freeze([]);
+    const SESSION_CAPABILITY_CLASS_IDS = Object.freeze(['mcp', 'skills']);
+
+    const normalizeClassOverrides = (raw, fallback) => {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        return fallback && typeof fallback === 'object' && !Array.isArray(fallback) ? { ...fallback } : {};
+      }
+      const next = {};
+      for (const id of SESSION_CAPABILITY_CLASS_IDS) {
+        if (typeof raw[id] === 'boolean') next[id] = raw[id];
+      }
+      return next;
+    };
     const EMPTY_SESSION_OVERRIDE_SNAPSHOT = Object.freeze({
       bySessionId: {},
       toolsBySessionId: {},
@@ -63,7 +75,7 @@ window.__ModuleLoader__.load({
           '仅使用 {engine} 自带能力，不接入 Harness 插件、技能与环境上下文。',
         'status.context_only.label': '{engine} · 仅宿主上下文',
         'status.context_only.detail':
-          '{engine} 暂不支持按轮挂载 Harness MCP 工具；仅注入当前环境上下文，文件读写与终端由 {engine} 原生执行。',
+          '{engine} 暂不支持按轮挂载 Harness MCP 工具；仍可传递原生技能（若支持）并注入当前环境上下文，文件读写与终端由 {engine} 原生执行。',
         'status.custom.label': '{engine} + 当前模式工具',
         'status.custom.detail':
           '文件读写与终端由 {engine} 执行；同时可使用「{preset}」模式与已安装插件提供的 Harness 工具。',
@@ -78,36 +90,140 @@ window.__ModuleLoader__.load({
           '当前会话已向 {engine} 桥接 {enabled}/{total} 项 Harness 能力；点击可逐项调整。',
         'menu.title': 'Harness 能力桥接',
         'menu.toggle.label': '为本会话桥接 Harness 能力',
-        'menu.toggle.desc.on': '下一轮将向 {engine} 挂载 Harness 工具与宿主上下文。',
+        'menu.action.reset': '恢复默认',
+        'menu.action.resetTitle': '恢复为当前 provider 的默认桥接配置',
+        'menu.toggle.desc.on': '下一轮将向 {engine} 传递 DSH 技能、MCP 配置、可桥接的 DSH 工具与宿主上下文。',
         'menu.toggle.desc.off': '已关闭；下一轮起仅使用 {engine} 原生工具，不再挂载 Harness 能力。',
         'menu.toggle.desc.context_only': '当前引擎不支持 MCP 工具，开启时仅向 {engine} 注入宿主上下文。',
         'menu.toggle.desc.minimal': '当前「Minimal」模式本身不桥接 Harness 工具。',
         'menu.toggle.desc.global_off': '已在全局配置中关闭宿主桥接插件，无法在单会话中开启。',
         'menu.section.capabilities': '桥接能力',
-        'menu.section.tools': '桥接工具',
+        'menu.section.skills': '技能',
+        'menu.section.mcp': 'MCP',
+        'menu.section.tools': '工具',
+        'menu.section.officialTools': '官方工具',
+        'menu.section.userTools': '用户插件工具',
+        'menu.skills.desc': 'DSH 技能由各 provider 原生加载；这里选择向该 provider 传递哪些 skill。',
+        'menu.skills.groupsShow': '查看分组',
+        'menu.skills.groupsHide': '收起分组',
+        'menu.skills.empty': '当前 profile 没有可传递的 DSH 技能。',
+        'menu.skills.unsupported': '当前 provider 不支持原生 skills；不能传递 DSH skill。',
+        'menu.skills.groupDesc': '来自 {name} 的技能；由 provider 原生加载。',
+        'menu.mcp.desc': 'DSH 配置的 MCP server 交给 provider 自己的 MCP client 连接；按 server 开关，不逐工具代理。',
+        'menu.mcp.serversShow': '查看服务',
+        'menu.mcp.serversHide': '收起服务',
+        'menu.mcp.interfacesShow': '查看接口',
+        'menu.mcp.interfacesHide': '收起接口',
+        'menu.mcp.interfacesEmpty': '当前 DSH 视野里没有可展示的接口。',
+        'menu.mcp.empty': '当前 profile 没有配置 MCP server。',
+        'menu.mcp.serverDesc': '由 provider 原生连接该 MCP server。',
+        'menu.mcp.toolCount': '{count} 工具',
+        'menu.mcp.reason.class-off': 'MCP 已关闭',
+        'menu.mcp.reason.driver-unsupported': '当前 provider 不支持 MCP',
+        'menu.mcp.reason.plan-mode': 'Plan 模式不传递 MCP',
+        'menu.mcp.reason.server-disabled': 'DSH 中已禁用',
+        'menu.mcp.reason.credential-managed': '凭据由 DSH 管理，需代理模式',
+        'menu.mcp.reason.unsupported': '传输方式不支持',
+        'menu.mcp.reason.session-disabled': '本会话已关闭',
+        'menu.tools.flatDesc': 'DSH host tools；分为官方工具与用户插件工具，组内保持 DSH 注册顺序。',
+        'menu.tools.officialDesc': 'DSH 官方预装工具；组内按 DSH 注册顺序。',
+        'menu.tools.userDesc': '用户安装插件注册的工具；组内按 DSH 注册顺序。',
+        'menu.tools.official': '官方工具',
+        'menu.tools.userPlugins': '用户插件工具',
+        'menu.officialToolTag.plugin': '插件管理',
+        'menu.officialToolTag.schedule': '定时任务',
+        'menu.officialToolTag.goal': '目标',
+        'menu.officialToolTag.session': '会话检索',
+        'menu.officialToolTag.cordis': 'Cordis',
+        'menu.officialToolTag.team': '智能体团队',
+        'menu.officialToolTag.worktree': '工作树',
+        'menu.officialToolTag.workflow': '工作流',
+        'menu.officialToolTag.ralph': 'Ralph',
+        'menu.officialToolTag.ask-user': '向用户提问',
+        'menu.officialToolTag.present': '展示',
+        'menu.officialToolTag.action-cards': '操作卡片',
+        'menu.officialToolTag.mcp-resources': 'MCP 资源',
+        'menu.officialToolTag.subagent': '子智能体',
+        'menu.officialToolTag.web': '联网',
+        'menu.officialToolTag.office': 'Office',
+        'menu.tools.searchPlaceholder': '搜索技能、MCP、工具或上下文',
+        'menu.tools.searchEmpty': '没有匹配的技能、MCP 或工具。',
         'menu.section.count': '{enabled}/{total}',
         'menu.action.all': '全选',
         'menu.action.none': '全不选',
-        'menu.item.hostContext.name': '宿主环境上下文',
-        'menu.item.hostContext.desc': '注入当前工作区、技能与预设说明',
+        'menu.item.hostContext.name': '宿主上下文',
+        'menu.item.hostContext.desc': '为外部智能体提供 DSH 宿主环境与会话历史上下文',
+        'menu.item.hostContext.optionsShow': '查看选项',
+        'menu.item.hostContext.optionsHide': '收起选项',
+        'menu.item.hostInfo.name': '宿主信息注入',
+        'menu.item.hostInfo.desc': '主动注入当前工作区、配置与预设说明',
+        'menu.item.historyRecall.name': '会话历史召回',
+        'menu.item.historyRecall.desc': '允许外部智能体按需查阅当前会话历史',
         'menu.item.hostContext.previewShow': '查看内容',
         'menu.item.hostContext.previewHide': '收起内容',
         'menu.item.hostContext.previewEmpty': '当前会话无可注入的宿主上下文内容。',
         'menu.tools.loading': '正在读取可桥接工具…',
         'menu.tools.empty': '当前模式下没有可桥接的 Harness 工具。',
-        'menu.tools.mcpUnsupported': '{engine} 暂不支持按轮挂载 MCP 工具，仅支持宿主环境上下文。',
+        'menu.tools.mcpUnsupported': '{engine} 不支持按轮 MCP，DSH 宿主工具无法桥接；仍可注入宿主上下文与使用原生技能（若支持）。',
         'menu.tools.planMode': '当前处于 Plan 模式，仅开放只读 Harness 工具；只能关闭已支持项。',
         'menu.item.switchAria': '切换 {name}',
-        'menu.cat.skill': '技能',
-        'menu.cat.subagent': '子智能体',
-        'menu.cat.schedule': '定时任务',
-        'menu.cat.goal': '目标',
-        'menu.cat.plugin': '插件管理',
-        'menu.cat.cordis': '插件开发',
-        'menu.cat.session': '会话检索',
-        'menu.cat.mcp': 'MCP',
-        'menu.cat.web': '联网',
-        'menu.cat.other': '其他',
+        'menu.class.mcp': 'MCP',
+        'menu.class.skills': '技能',
+        'menu.class.subagents': '子智能体',
+        'menu.class.web': '联网',
+        'menu.class.count': '{enabled}/{total} 工具',
+        'menu.class.ratio': '{enabled}/{total}',
+        'menu.class.mcpCount': '{enabled}/{total} server',
+        'menu.class.skillCount': '{enabled}/{total} 技能',
+        'menu.class.skillsShow': '查看技能',
+        'menu.class.skillsHide': '收起技能',
+        'menu.class.unconfigured': '未配置',
+        'menu.class.unconfiguredHint': '当前 profile/会话没有这一类可桥接的工具。',
+        'menu.class.empty': '当前会话没有可桥接的工具',
+        'menu.class.mcp.desc': '来自 DSH MCP 配置的工具；同一服务若也在外部 CLI 中配置，会出现两套。',
+        'menu.class.skills.desc': 'DSH 技能；展开后可逐个开关。',
+        'menu.class.subagents.desc': 'DSH 子智能体工具，使用宿主模型路由与审批。',
+        'menu.class.web.desc': 'DSH 的 web_search / web_fetch；外部 CLI 通常自带联网。',
+        'menu.kind.A': '宿主独占',
+        'menu.kind.C': '可选',
+        'menu.kind.AC': '宿主/可选',
+        'menu.kind.B': '原生',
+        'menu.group.show': '查看工具',
+        'menu.group.hide': '收起工具',
+        'menu.group.plugin': 'Plugin Manager',
+        'menu.group.plugin.desc': '管理 DSH 插件（plugin_manager）',
+        'menu.group.schedule': 'Schedule',
+        'menu.group.schedule.desc': '定时任务能力（schedule_*）',
+        'menu.group.goal': 'Goal',
+        'menu.group.goal.desc': '会话目标能力（goal）',
+        'menu.group.session': 'Session Query',
+        'menu.group.session.desc': '会话检索与追踪（session_*）',
+        'menu.group.cordis': 'Cordis',
+        'menu.group.cordis.desc': 'Cordis 运行时与插件开发（cordis_*）',
+        'menu.group.team': 'Agent Team',
+        'menu.group.team.desc': '团队任务与协作（team_task_*、spawn_teammate）',
+        'menu.group.worktree': 'Worktree',
+        'menu.group.worktree.desc': '工作树创建（create_worktree）',
+        'menu.group.workflow': 'Workflow',
+        'menu.group.workflow.desc': '工作流能力（workflow）',
+        'menu.group.ralph': 'Ralph',
+        'menu.group.ralph.desc': '循环执行能力（ralph）',
+        'menu.group.ask-user': 'Ask User',
+        'menu.group.ask-user.desc': '向用户提问（ask_user_question）',
+        'menu.group.present': 'Present',
+        'menu.group.present.desc': '展示内容（present）',
+        'menu.group.action-cards': 'Action Cards',
+        'menu.group.action-cards.desc': '操作卡片（propose_action）',
+        'menu.group.lsp': 'LSP',
+        'menu.group.lsp.desc': '语言服务能力（lsp）',
+        'menu.group.mcp-resources': 'MCP Resources',
+        'menu.group.mcp-resources.desc': '列出和读取 MCP 资源（list_mcp_resources 等）',
+        'menu.group.other': '其他',
+        'menu.group.other.desc': '其他宿主工具',
+        'menu.group.prefixDesc': '来自插件/来源 {name} 的工具',
+        'menu.kind.plugin': '插件',
+        'menu.kind.builtin': '内置插件',
+        'menu.kind.other': '其他',
         'menu.note.nextTurn': '更改仅影响当前会话，从下一轮对话开始生效。',
         'menu.note.contextFallback': '若此前轮次已写入外部线程历史，旧上下文可能仍保留在历史中。',
         'menu.error.updateFailed': '更新失败：{reason}',
@@ -128,7 +244,7 @@ window.__ModuleLoader__.load({
           'Uses only {engine} native tools without Harness plugins, skills, or host context.',
         'status.context_only.label': '{engine} · host context only',
         'status.context_only.detail':
-          '{engine} does not support per-turn Harness MCP tools yet; only host environment context is injected while file editing and shell run natively in {engine}.',
+          '{engine} does not support per-turn Harness MCP tools yet; native skills (when supported) and host environment context can still be provided while file editing and shell run natively in {engine}.',
         'status.custom.label': '{engine} + Mode tools',
         'status.custom.detail':
           'File editing and shell run natively in {engine}; Harness tools from the "{preset}" mode and installed plugins are also available.',
@@ -143,36 +259,140 @@ window.__ModuleLoader__.load({
           '{enabled} of {total} Harness capabilities are bridged to {engine} in this session; click to customize.',
         'menu.title': 'Harness Bridge',
         'menu.toggle.label': 'Bridge Harness in this session',
+        'menu.action.reset': 'Reset',
+        'menu.action.resetTitle': 'Restore this provider’s default bridge settings',
         'menu.toggle.desc.on': 'Next turn exposes Harness tools and host context to {engine}.',
         'menu.toggle.desc.off': 'Off; next turn uses {engine} native tools only without Harness bridging.',
         'menu.toggle.desc.context_only': 'This engine does not support MCP tools; enabling injects host context only.',
         'menu.toggle.desc.minimal': 'The "Minimal" mode does not bridge Harness tools.',
         'menu.toggle.desc.global_off': 'Host bridging is disabled globally in plugin config.',
         'menu.section.capabilities': 'Bridged capabilities',
-        'menu.section.tools': 'Bridged tools',
+        'menu.section.skills': 'Skills',
+        'menu.section.mcp': 'MCP',
+        'menu.section.tools': 'Tools',
+        'menu.section.officialTools': 'Official tools',
+        'menu.section.userTools': 'User plugin tools',
+        'menu.skills.desc': 'DSH skills are loaded by each provider natively; choose which skills are passed to this provider.',
+        'menu.skills.groupsShow': 'Show groups',
+        'menu.skills.groupsHide': 'Hide groups',
+        'menu.skills.empty': 'This profile has no DSH skills to pass.',
+        'menu.skills.unsupported': 'This provider has no native skills support; DSH skills cannot be passed.',
+        'menu.skills.groupDesc': 'Skills from {name}; loaded natively by the provider.',
+        'menu.mcp.desc': 'DSH MCP server configs are connected by the provider\'s own MCP client; server-level switches, no per-tool proxy.',
+        'menu.mcp.serversShow': 'Show servers',
+        'menu.mcp.serversHide': 'Hide servers',
+        'menu.mcp.interfacesShow': 'Show interfaces',
+        'menu.mcp.interfacesHide': 'Hide interfaces',
+        'menu.mcp.interfacesEmpty': 'No interfaces are currently visible to DSH for this server.',
+        'menu.mcp.empty': 'This profile has no configured MCP servers.',
+        'menu.mcp.serverDesc': 'The provider connects to this MCP server natively.',
+        'menu.mcp.toolCount': '{count} tools',
+        'menu.mcp.reason.class-off': 'MCP is off',
+        'menu.mcp.reason.driver-unsupported': 'Current provider does not support MCP',
+        'menu.mcp.reason.plan-mode': 'MCP is not passed in Plan mode',
+        'menu.mcp.reason.server-disabled': 'Disabled in DSH',
+        'menu.mcp.reason.credential-managed': 'Credentials are DSH-managed; proxy mode required',
+        'menu.mcp.reason.unsupported': 'Unsupported transport',
+        'menu.mcp.reason.session-disabled': 'Disabled in this session',
+        'menu.tools.flatDesc': 'DSH host tools; official tools and user-plugin tools are grouped, preserving DSH registration order inside each group.',
+        'menu.tools.officialDesc': 'Tools from DSH official preinstalled packages; DSH registration order.',
+        'menu.tools.userDesc': 'Tools registered by user-installed plugins; DSH registration order.',
+        'menu.tools.official': 'Official tools',
+        'menu.tools.userPlugins': 'User plugin tools',
+        'menu.officialToolTag.plugin': 'Plugin Manager',
+        'menu.officialToolTag.schedule': 'Schedule',
+        'menu.officialToolTag.goal': 'Goal',
+        'menu.officialToolTag.session': 'Session Query',
+        'menu.officialToolTag.cordis': 'Cordis',
+        'menu.officialToolTag.team': 'Agent Team',
+        'menu.officialToolTag.worktree': 'Worktree',
+        'menu.officialToolTag.workflow': 'Workflow',
+        'menu.officialToolTag.ralph': 'Ralph',
+        'menu.officialToolTag.ask-user': 'Ask User',
+        'menu.officialToolTag.present': 'Present',
+        'menu.officialToolTag.action-cards': 'Action Cards',
+        'menu.officialToolTag.mcp-resources': 'MCP Resources',
+        'menu.officialToolTag.subagent': 'Subagent',
+        'menu.officialToolTag.web': 'Web',
+        'menu.officialToolTag.office': 'Office',
+        'menu.tools.searchPlaceholder': 'Search skills, MCP, tools, or context',
+        'menu.tools.searchEmpty': 'No matching skills, MCP servers, or tools.',
         'menu.section.count': '{enabled}/{total}',
         'menu.action.all': 'All',
         'menu.action.none': 'None',
         'menu.item.hostContext.name': 'Host context',
-        'menu.item.hostContext.desc': 'Workspace, skills, and preset guidance',
+        'menu.item.hostContext.desc': 'Provide DSH host environment and session history context',
+        'menu.item.hostContext.optionsShow': 'Show options',
+        'menu.item.hostContext.optionsHide': 'Hide options',
+        'menu.item.hostInfo.name': 'Host info injection',
+        'menu.item.hostInfo.desc': 'Inject workspace, config, and preset guidance',
+        'menu.item.historyRecall.name': 'Session history recall',
+        'menu.item.historyRecall.desc': 'Allow querying earlier turns in this session on demand',
         'menu.item.hostContext.previewShow': 'View content',
         'menu.item.hostContext.previewHide': 'Hide content',
         'menu.item.hostContext.previewEmpty': 'No host context content will be injected in this session.',
         'menu.tools.loading': 'Loading bridgeable tools…',
         'menu.tools.empty': 'No bridgeable Harness tools in this mode.',
-        'menu.tools.mcpUnsupported': '{engine} does not support per-turn MCP tools; only host context is available.',
+        'menu.tools.mcpUnsupported': '{engine} does not support per-turn MCP; DSH host tools cannot be bridged. Host context and native skills (when supported) remain available.',
         'menu.tools.planMode': 'Plan mode is active; only read-only Harness tools are available to toggle.',
         'menu.item.switchAria': 'Toggle {name}',
-        'menu.cat.skill': 'Skill',
-        'menu.cat.subagent': 'Subagent',
-        'menu.cat.schedule': 'Schedule',
-        'menu.cat.goal': 'Goal',
-        'menu.cat.plugin': 'Plugin',
-        'menu.cat.cordis': 'Cordis',
-        'menu.cat.session': 'Session',
-        'menu.cat.mcp': 'MCP',
-        'menu.cat.web': 'Web',
-        'menu.cat.other': 'Tool',
+        'menu.class.mcp': 'MCP',
+        'menu.class.skills': 'Skills',
+        'menu.class.subagents': 'Subagents',
+        'menu.class.web': 'Web',
+        'menu.class.count': '{enabled}/{total} tools',
+        'menu.class.ratio': '{enabled}/{total}',
+        'menu.class.mcpCount': '{enabled}/{total} servers',
+        'menu.class.skillCount': '{enabled}/{total} skills',
+        'menu.class.skillsShow': 'Show skills',
+        'menu.class.skillsHide': 'Hide skills',
+        'menu.class.unconfigured': 'Not configured',
+        'menu.class.unconfiguredHint': 'No bridgeable tools of this class in the current profile/session.',
+        'menu.class.empty': 'No bridgeable tools in this session',
+        'menu.class.mcp.desc': 'Tools from DSH MCP configuration; the same server in the external CLI appears twice.',
+        'menu.class.skills.desc': 'DSH skills; expand to toggle individual skills.',
+        'menu.class.subagents.desc': 'DSH subagent tools using host model routes and approvals.',
+        'menu.class.web.desc': 'DSH web_search / web_fetch; external CLIs usually bring their own web access.',
+        'menu.kind.A': 'Host',
+        'menu.kind.C': 'Optional',
+        'menu.kind.AC': 'Host/optional',
+        'menu.kind.B': 'Native',
+        'menu.group.show': 'Show tools',
+        'menu.group.hide': 'Hide tools',
+        'menu.group.plugin': 'Plugin Manager',
+        'menu.group.plugin.desc': 'Plugin management (plugin_manager)',
+        'menu.group.schedule': 'Schedule',
+        'menu.group.schedule.desc': 'Scheduled-task capabilities (schedule_*)',
+        'menu.group.goal': 'Goal',
+        'menu.group.goal.desc': 'Session goal capabilities (goal)',
+        'menu.group.session': 'Session Query',
+        'menu.group.session.desc': 'Session search and tracing (session_*)',
+        'menu.group.cordis': 'Cordis',
+        'menu.group.cordis.desc': 'Cordis runtime and plugin development (cordis_*)',
+        'menu.group.team': 'Agent Team',
+        'menu.group.team.desc': 'Team tasks and collaboration (team_task_*, spawn_teammate)',
+        'menu.group.worktree': 'Worktree',
+        'menu.group.worktree.desc': 'Worktree creation (create_worktree)',
+        'menu.group.workflow': 'Workflow',
+        'menu.group.workflow.desc': 'Workflow capabilities (workflow)',
+        'menu.group.ralph': 'Ralph',
+        'menu.group.ralph.desc': 'Loop execution capabilities (ralph)',
+        'menu.group.ask-user': 'Ask User',
+        'menu.group.ask-user.desc': 'Ask the user (ask_user_question)',
+        'menu.group.present': 'Present',
+        'menu.group.present.desc': 'Present content (present)',
+        'menu.group.action-cards': 'Action Cards',
+        'menu.group.action-cards.desc': 'Action cards (propose_action)',
+        'menu.group.lsp': 'LSP',
+        'menu.group.lsp.desc': 'Language server capabilities (lsp)',
+        'menu.group.mcp-resources': 'MCP Resources',
+        'menu.group.mcp-resources.desc': 'List and read MCP resources (list_mcp_resources, etc.)',
+        'menu.group.other': 'Other',
+        'menu.group.other.desc': 'Other host tools',
+        'menu.group.prefixDesc': 'Tools from plugin/source {name}',
+        'menu.kind.plugin': 'Plugin',
+        'menu.kind.builtin': 'Built-in plugin',
+        'menu.kind.other': 'Other',
         'menu.note.nextTurn': 'Applies only to this session starting from the next turn.',
         'menu.note.contextFallback': 'Host context injected in earlier turns may remain in the external thread history.',
         'menu.error.updateFailed': 'Update failed: {reason}',
@@ -200,38 +420,72 @@ window.__ModuleLoader__.load({
       '.dsh-host-bridge-hint[data-surface="hero"] .dsh-host-bridge-hint-icon{opacity:1}',
       '.dsh-host-bridge-hint[data-surface="hero"] .dsh-host-bridge-hint-chevron{color:var(--dsw-alias-label-caption,currentColor);opacity:1}',
       '.dsh-host-bridge-hint-chevron svg{width:11px;height:11px;display:block}',
-      '.dsh-host-bridge-menu{width:320px;max-width:min(340px,calc(100vw - 24px))}',
-      '.dsh-host-bridge-popover{display:flex;flex-direction:column;gap:8px;padding:10px 10px 9px;font-family:var(--dsw-font-family,inherit);color:var(--dsw-alias-label-primary,inherit)}',
-      '.dsh-host-bridge-popover-header{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:0 2px}',
-      '.dsh-host-bridge-popover-title{display:inline-flex;align-items:center;gap:6px;font-size:13px;line-height:18px;font-weight:560;color:var(--dsw-alias-label-primary,inherit)}',
-      '.dsh-host-bridge-popover-sep{height:0.5px;background:var(--dsw-alias-border-l3,rgba(128,128,128,.18));margin:0 2px}',
-      '.dsh-host-bridge-section-head{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:0 2px}',
-      '.dsh-host-bridge-section-title{display:inline-flex;align-items:center;gap:6px;font-size:11.5px;line-height:16px;font-weight:500;color:var(--dsw-alias-label-tertiary,rgba(128,128,128,.85))}',
-      '.dsh-host-bridge-section-count{display:inline-flex;align-items:center;height:16px;padding:0 5px;border-radius:999px;font-size:10.5px;line-height:14px;font-weight:500;background:var(--dsw-alias-bg-layer-2,rgba(128,128,128,.1));color:var(--dsw-alias-label-secondary,inherit)}',
-      '.dsh-host-bridge-section-actions{display:inline-flex;align-items:center;gap:4px}',
-      '.dsh-host-bridge-link-btn{border:none;background:transparent;padding:1px 5px;border-radius:4px;font:inherit;font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary,rgba(128,128,128,.85));cursor:pointer;transition:background-color 120ms ease,color 120ms ease}',
-      '.dsh-host-bridge-link-btn:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.1));color:var(--dsw-alias-label-primary,inherit)}',
-      '.dsh-host-bridge-link-btn:disabled{opacity:.4;cursor:not-allowed}',
-      '.dsh-host-bridge-cap-list{display:flex;flex-direction:column;gap:2px;max-height:248px;overflow-y:auto;padding-right:2px}',
-      '.dsh-host-bridge-cap-item{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:6px 6px;border-radius:var(--dsw-radius-sm,6px);transition:background-color 120ms ease}',
-      '.dsh-host-bridge-cap-item:hover:not([data-disabled="true"]){background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.08))}',
+      '.dsh-host-bridge-menu{width:360px;max-width:min(380px,calc(100vw - 24px));padding:0!important;overflow:hidden}',
+      '.dsh-host-bridge-popover{display:flex;flex-direction:column;max-height:min(620px,calc(100dvh - 104px));font-family:var(--dsw-font-family,inherit);color:var(--dsw-alias-label-primary,inherit)}',
+      '.dsh-host-bridge-popover-top{flex:none;display:flex;flex-direction:column;border-bottom:0.5px solid var(--dsw-alias-border-l2,rgba(128,128,128,.14))}',
+      '.dsh-host-bridge-popover-header{flex:none;display:flex;align-items:center;justify-content:space-between;gap:10px;padding:11px 14px 8px}',
+      '.dsh-host-bridge-popover-header-actions{flex:none;display:inline-flex;align-items:center;gap:8px}',
+      '.dsh-host-bridge-reset-btn{appearance:none;display:inline-flex;align-items:center;gap:4px;height:22px;padding:0 7px;border:0.5px solid var(--dsw-alias-border-l2,rgba(128,128,128,.18));border-radius:var(--dsw-radius-xs,4px);background:transparent;font:inherit;font-size:11px;line-height:16px;font-weight:500;color:var(--dsw-alias-label-secondary,rgba(90,90,90,.92));white-space:nowrap;cursor:pointer;transition:background-color 120ms ease,color 120ms ease,border-color 120ms ease,opacity 120ms ease}',
+      '.dsh-host-bridge-reset-btn:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.1));color:var(--dsw-alias-label-primary,inherit);border-color:var(--dsw-alias-border-l3,rgba(128,128,128,.28))}',
+      '.dsh-host-bridge-reset-btn:focus-visible{outline:var(--dsw-focus-ring-width,2px) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary,#3b82f6));outline-offset:1px}',
+      '.dsh-host-bridge-reset-btn:disabled{opacity:.38;cursor:default}',
+      '.dsh-host-bridge-popover-title{display:inline-flex;align-items:center;gap:7px;font-size:13px;line-height:18px;font-weight:600;letter-spacing:-0.01em;color:var(--dsw-alias-label-primary,inherit)}',
+      '.dsh-host-bridge-popover-scroll{flex:1 1 auto;min-height:0;overflow-y:auto;display:flex;flex-direction:column;gap:8px;padding:10px 10px 10px;--dsh-scrollbar-thumb:var(--dsw-alias-scrollbar-bg-l2);--dsh-scrollbar-thumb-hover:var(--dsw-alias-scrollbar-hover-l2)}',
+      '.dsh-host-bridge-popover-footer{flex:none;display:flex;flex-direction:column;gap:4px;padding:8px 14px 10px;border-top:0.5px solid var(--dsw-alias-border-l1,rgba(128,128,128,.1))}',
+      '.dsh-host-bridge-class-list{flex:none;display:flex;flex-direction:column;gap:8px}',
+      '.dsh-host-bridge-card{flex:none;display:flex;flex-direction:column;border-radius:var(--dsw-radius-md,10px);border:0.5px solid var(--dsw-alias-border-l2,rgba(128,128,128,.14));background:var(--dsw-alias-bg-layer-1,rgba(255,255,255,.72));overflow:hidden}',
+      '.dsh-host-bridge-card-items{display:flex;flex-direction:column;padding:4px;border-top:0.5px solid var(--dsw-alias-border-l1,rgba(128,128,128,.1))}',
+      '.dsh-host-bridge-section-head{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;padding:9px 11px}',
+      '.dsh-host-bridge-section-head[data-sub="true"]{padding:8px 11px;border-top:0.5px solid var(--dsw-alias-border-l1,rgba(128,128,128,.1))}',
+      '.dsh-host-bridge-section-head[data-sub="true"]:first-child{border-top:none}',
+      '.dsh-host-bridge-tool-search-row{padding:0 12px 10px}',
+      '.dsh-host-bridge-tool-search-wrap{position:relative;display:flex;align-items:center}',
+      '.dsh-host-bridge-tool-search-icon{position:absolute;left:9px;display:inline-flex;align-items:center;justify-content:center;width:13px;height:13px;color:var(--dsw-alias-label-tertiary,rgba(128,128,128,.75));pointer-events:none}',
+      '.dsh-host-bridge-tool-search-icon svg{width:13px;height:13px;display:block}',
+      '.dsh-host-bridge-tool-search{box-sizing:border-box;width:100%;height:30px;padding:0 10px 0 28px;border:0.5px solid var(--dsw-alias-border-l2,rgba(128,128,128,.18));border-radius:var(--dsw-radius-sm,8px);background:var(--dsw-alias-bg-module-platform,rgba(128,128,128,.06));color:var(--dsw-alias-label-primary,inherit);font:inherit;font-size:12px;line-height:18px;outline:none;transition:border-color 120ms ease,background-color 120ms ease,box-shadow 120ms ease}',
+      '.dsh-host-bridge-tool-search::placeholder{color:var(--dsw-alias-label-tertiary,rgba(128,128,128,.8))}',
+      '.dsh-host-bridge-tool-search:focus{border-color:var(--dsw-alias-border-selected,var(--dsw-alias-state-business-primary,#3b82f6));background:var(--dsw-alias-bg-layer-1,transparent);box-shadow:0 0 0 2px color-mix(in srgb,var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary,#3b82f6)) 18%,transparent)}',
+      '.dsh-host-bridge-section-title{display:inline-flex;align-items:center;gap:5px;font-size:12.5px;line-height:17px;font-weight:600;color:var(--dsw-alias-label-primary,inherit)}',
+      '.dsh-host-bridge-section-actions{flex:none;display:inline-flex;align-items:center;gap:6px;padding-top:1px}',
+      '.dsh-host-bridge-disclosure{appearance:none;display:inline-flex;align-items:center;gap:3px;flex:none;border:none;background:transparent;padding:2px 6px;margin:-2px 0;border-radius:var(--dsw-radius-xs,4px);font:inherit;font-size:11px;line-height:16px;font-weight:500;color:var(--dsw-alias-label-secondary,rgba(90,90,90,.92));white-space:nowrap;cursor:pointer;transition:background-color 120ms ease,color 120ms ease}',
+      '.dsh-host-bridge-disclosure:first-child{margin-left:-6px}',
+      '.dsh-host-bridge-disclosure:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.1));color:var(--dsw-alias-label-primary,inherit)}',
+      '.dsh-host-bridge-disclosure:focus-visible{outline:var(--dsw-focus-ring-width,2px) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary,#3b82f6));outline-offset:1px}',
+      '.dsh-host-bridge-disclosure:disabled{opacity:.4;cursor:not-allowed}',
+      '.dsh-host-bridge-disclosure-chevron{display:inline-flex;align-items:center;justify-content:center;width:10px;height:10px;color:var(--dsw-alias-label-tertiary,currentColor);transition:transform 140ms ease}',
+      '.dsh-host-bridge-disclosure-chevron svg{width:10px;height:10px;display:block}',
+      '.dsh-host-bridge-disclosure[aria-expanded="true"] .dsh-host-bridge-disclosure-chevron{transform:rotate(90deg)}',
+      '.dsh-host-bridge-cap-list{display:flex;flex-direction:column;gap:2px;max-height:224px;overflow-y:auto;margin:0 8px 8px;padding:4px;border-radius:var(--dsw-radius-sm,8px);background:var(--dsw-alias-bg-module-platform,rgba(128,128,128,.05));--dsh-scrollbar-thumb:var(--dsw-alias-scrollbar-bg-l2);--dsh-scrollbar-thumb-hover:var(--dsw-alias-scrollbar-hover-l2)}',
+      '.dsh-host-bridge-cap-item{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:6px 8px;border-radius:var(--dsw-radius-sm,8px);transition:background-color 120ms ease}',
+      '.dsh-host-bridge-cap-item:hover:not([data-disabled="true"]):not([data-readonly="true"]){background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.08))}',
+      '.dsh-host-bridge-cap-item[data-readonly="true"]{padding:5px 7px;cursor:default}',
+      '.dsh-host-bridge-cap-item[data-disabled="true"]{opacity:.62}',
       '.dsh-host-bridge-cap-item[data-disabled="true"] .dsh-host-bridge-cap-name{color:var(--dsw-alias-label-secondary,rgba(100,100,100,.92))}',
-      '.dsh-host-bridge-cap-body{display:flex;flex-direction:column;gap:1px;min-width:0;flex:1 1 auto}',
+      '.dsh-host-bridge-skill-list{display:flex;flex-direction:column;gap:2px;max-height:210px;overflow-y:auto;margin:2px 4px 6px;padding:4px;border-radius:var(--dsw-radius-sm,8px);background:var(--dsw-alias-bg-module-platform,rgba(128,128,128,.05));--dsh-scrollbar-thumb:var(--dsw-alias-scrollbar-bg-l2);--dsh-scrollbar-thumb-hover:var(--dsw-alias-scrollbar-hover-l2)}',
+      '.dsh-host-bridge-cap-body{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1 1 auto}',
       '.dsh-host-bridge-cap-top{display:flex;align-items:center;gap:6px;min-width:0}',
-      '.dsh-host-bridge-cap-name{font-size:12px;line-height:17px;font-weight:500;color:var(--dsw-alias-label-primary,inherit);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
-      '.dsh-host-bridge-cap-name[data-mono="true"]{font-family:var(--dsw-font-mono,ui-monospace,SFMono-Regular,Menlo,monospace);font-size:11.5px}',
-      '.dsh-host-bridge-cap-tag{flex:none;font-size:10px;line-height:14px;padding:1px 5px;border-radius:4px;background:var(--dsw-alias-bg-layer-2,rgba(128,128,128,.1));color:var(--dsw-alias-label-tertiary,rgba(128,128,128,.85))}',
-      '.dsh-host-bridge-cap-desc{font-size:11px;line-height:15px;color:var(--dsw-alias-label-tertiary,rgba(128,128,128,.85));display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;white-space:normal}',
-      '.dsh-host-bridge-cap-switch{flex:none;display:inline-flex;align-items:center}',
-      '.dsh-host-bridge-context-card{display:flex;flex-direction:column;gap:6px;padding:7px 8px;border-radius:var(--dsw-radius-sm,6px);background:var(--dsw-alias-bg-layer-2,rgba(128,128,128,.06))}',
-      '.dsh-host-bridge-context-row{display:flex;align-items:center;justify-content:space-between;gap:10px}',
-      '.dsh-host-bridge-context-meta{display:flex;align-items:center;gap:6px;margin-top:2px}',
-      '.dsh-host-bridge-preview-toggle{display:inline-flex;align-items:center;gap:3px;border:none;background:transparent;padding:0;font:inherit;font-size:11px;line-height:15px;color:var(--dsw-alias-label-secondary,rgba(90,90,90,.92));cursor:pointer}',
-      '.dsh-host-bridge-preview-toggle:hover{color:var(--dsw-alias-label-primary,inherit);text-decoration:underline}',
-      '.dsh-host-bridge-context-preview{margin:0;padding:7px 8px;max-height:156px;overflow:auto;border-radius:5px;border:0.5px solid var(--dsw-alias-border-l3,rgba(128,128,128,.2));background:var(--dsw-alias-bg-layer-1,rgba(255,255,255,.72));font-family:var(--dsw-font-mono,ui-monospace,SFMono-Regular,Menlo,monospace);font-size:10.5px;line-height:15px;color:var(--dsw-alias-label-secondary,rgba(80,80,80,.95));white-space:pre-wrap;word-break:break-word}',
-      '.dsh-host-bridge-empty{margin:2px 4px;font-size:11.5px;line-height:16px;color:var(--dsw-alias-label-tertiary,rgba(128,128,128,.85));white-space:normal}',
-      '.dsh-host-bridge-popover-note{margin:0 2px;font-size:11px;line-height:15px;color:var(--dsw-alias-label-tertiary,rgba(128,128,128,.82));white-space:normal}',
-      '.dsh-host-bridge-popover-error{margin:0 2px;font-size:11.5px;line-height:16px;color:var(--dsw-alias-state-error-primary,#dc2626);white-space:normal}',
+      '.dsh-host-bridge-cap-name{font-size:12px;line-height:17px;font-weight:520;color:var(--dsw-alias-label-primary,inherit);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+      '.dsh-host-bridge-cap-name[data-mono="true"]{font-family:var(--dsw-font-mono,ui-monospace,SFMono-Regular,Menlo,monospace);font-size:11.5px;font-weight:500}',
+      '.dsh-host-bridge-cap-tag{flex:none;display:inline-flex;align-items:center;height:17px;padding:0 6px;border-radius:999px;font-size:10.5px;line-height:15px;font-weight:500;font-variant-numeric:tabular-nums;background:var(--dsw-alias-bg-module-platform,rgba(128,128,128,.09));color:var(--dsw-alias-label-secondary,rgba(110,110,110,.92))}',
+      '.dsh-host-bridge-cap-tag[data-tone="subtle"]{border-radius:var(--dsw-radius-xs,4px);height:16px;padding:0 5px;font-size:10px;color:var(--dsw-alias-label-tertiary,rgba(128,128,128,.85))}',
+      '.dsh-host-bridge-cap-desc{font-size:11px;line-height:15.5px;color:var(--dsw-alias-label-tertiary,rgba(128,128,128,.85));display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;white-space:normal}',
+      '.dsh-host-bridge-cap-meta{display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin-top:1px;font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary,rgba(128,128,128,.85))}',
+      '.dsh-host-bridge-meta-sep{opacity:.45;user-select:none}',
+      '.dsh-host-bridge-status{display:inline-flex;align-items:center;gap:5px;min-width:0;max-width:100%}',
+      '.dsh-host-bridge-status-text{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+      '.dsh-host-bridge-status-dot{flex:none;width:6px;height:6px;border-radius:50%;background:var(--dsw-alias-state-idle-primary,#9ca3af)}',
+      '.dsh-host-bridge-status-dot[data-state="ok"]{background:var(--dsw-alias-state-success-primary,#16a34a)}',
+      '.dsh-host-bridge-status-dot[data-state="warn"]{background:var(--dsw-alias-state-warn-primary,#d97706)}',
+      '.dsh-host-bridge-cap-switch{flex:none;display:inline-flex;align-items:center;justify-content:flex-end}',
+      '.dsh-host-bridge-cap-switch[data-size="sm"]{transform:scale(0.86);transform-origin:right center}',
+      '.dsh-host-bridge-cap-switch[data-size="xs"]{transform:scale(0.78);transform-origin:right center}',
+      '.dsh-host-bridge-context-card{display:flex;flex-direction:column;gap:0}',
+      '.dsh-host-bridge-context-row{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;padding:9px 11px}',
+      '.dsh-host-bridge-context-meta{display:flex;align-items:center;gap:6px;margin-top:3px}',
+      '.dsh-host-bridge-context-preview{margin:0 10px 10px;padding:8px 9px;max-height:156px;overflow:auto;border-radius:var(--dsw-radius-sm,8px);border:0.5px solid var(--dsw-alias-border-l2,rgba(128,128,128,.16));background:var(--dsw-alias-bg-module-platform,rgba(128,128,128,.05));font-family:var(--dsw-font-mono,ui-monospace,SFMono-Regular,Menlo,monospace);font-size:10.5px;line-height:15px;color:var(--dsw-alias-label-secondary,rgba(80,80,80,.95));white-space:pre-wrap;word-break:break-word}',
+      '.dsh-host-bridge-empty{margin:0;padding:8px 11px;font-size:11.5px;line-height:16px;color:var(--dsw-alias-label-tertiary,rgba(128,128,128,.85));white-space:normal}',
+      '.dsh-host-bridge-popover-note{margin:0;font-size:11px;line-height:15px;color:var(--dsw-alias-label-tertiary,rgba(128,128,128,.82));white-space:normal}',
+      '.dsh-host-bridge-popover-error{margin:0;font-size:11.5px;line-height:16px;color:var(--dsw-alias-state-error-primary,#dc2626);white-space:normal}',
       '.dsh-host-bridge-fallback-switch{position:relative;display:inline-flex;align-items:center;flex:none;width:32px;height:18px;padding:2px;border:none;border-radius:999px;background:var(--dsw-alias-border-l2,rgba(128,128,128,.35));cursor:pointer;transition:background-color 140ms ease}',
       '.dsh-host-bridge-fallback-switch[aria-checked="true"]{background:var(--dsw-alias-brand-primary,#3b82f6)}',
       '.dsh-host-bridge-fallback-switch:disabled{opacity:.45;cursor:not-allowed}',
@@ -358,11 +612,30 @@ window.__ModuleLoader__.load({
         enabled: typeof raw?.enabled === 'boolean' ? raw.enabled : fallback?.enabled !== false,
         hostContext:
           typeof raw?.hostContext === 'boolean' ? raw.hostContext : fallback?.hostContext !== false,
+        historyRecall:
+          typeof raw?.historyRecall === 'boolean' ? raw.historyRecall : fallback?.historyRecall !== false,
+        toolsEnabled:
+          typeof raw?.toolsEnabled === 'boolean'
+            ? raw.toolsEnabled
+            : typeof raw?.tools === 'boolean'
+              ? raw.tools
+              : fallback?.toolsEnabled !== false && fallback?.tools !== false,
         disabledTools: Array.isArray(raw?.disabledTools)
           ? raw.disabledTools.filter((item) => typeof item === 'string')
           : Array.isArray(fallback?.disabledTools)
             ? fallback.disabledTools
             : EMPTY_TOOLS_LIST,
+        disabledSkills: Array.isArray(raw?.disabledSkills)
+          ? raw.disabledSkills.filter((item) => typeof item === 'string')
+          : Array.isArray(fallback?.disabledSkills)
+            ? fallback.disabledSkills
+            : EMPTY_TOOLS_LIST,
+        disabledMcpServers: Array.isArray(raw?.disabledMcpServers)
+          ? raw.disabledMcpServers.filter((item) => typeof item === 'string')
+          : Array.isArray(fallback?.disabledMcpServers)
+            ? fallback.disabledMcpServers
+            : EMPTY_TOOLS_LIST,
+        classOverrides: normalizeClassOverrides(raw?.classOverrides, fallback?.classOverrides),
       });
 
       const loadSession = (sessionId) => {
@@ -410,6 +683,24 @@ window.__ModuleLoader__.load({
                   typeof payload.hostContextPreview === 'string'
                     ? payload.hostContextPreview
                     : prev.metaBySessionId?.[sessionId]?.hostContextPreview || '',
+                historyRecallSupported: payload.historyRecallSupported !== false,
+                hasSessionOverrides:
+                  typeof payload.hasSessionOverrides === 'boolean'
+                    ? payload.hasSessionOverrides
+                    : undefined,
+                classPolicies:
+                  payload.classPolicies && typeof payload.classPolicies === 'object'
+                    ? payload.classPolicies
+                    : prev.metaBySessionId?.[sessionId]?.classPolicies || {},
+                skills: Array.isArray(payload.skills)
+                  ? payload.skills
+                  : prev.metaBySessionId?.[sessionId]?.skills || [],
+                skillGroups: Array.isArray(payload.skillGroups)
+                  ? payload.skillGroups
+                  : prev.metaBySessionId?.[sessionId]?.skillGroups || [],
+                mcpServers: Array.isArray(payload.mcpServers)
+                  ? payload.mcpServers
+                  : prev.metaBySessionId?.[sessionId]?.mcpServers || [],
               };
               return {
                 ...prev,
@@ -455,7 +746,18 @@ window.__ModuleLoader__.load({
         const reqVersion = nextVersion(sessionId);
         pendingWritesBySessionId.set(sessionId, (pendingWritesBySessionId.get(sessionId) || 0) + 1);
         const previousOverride = snapshot.bySessionId[sessionId];
-        const optimistic = normalizeState(patch, currentState || previousOverride);
+        const optimistic = patch?.reset === true
+          ? normalizeState({
+              enabled: true,
+              hostContext: true,
+              historyRecall: true,
+              toolsEnabled: true,
+              disabledTools: EMPTY_TOOLS_LIST,
+              disabledSkills: EMPTY_TOOLS_LIST,
+              disabledMcpServers: EMPTY_TOOLS_LIST,
+              classOverrides: {},
+            })
+          : normalizeState(patch, currentState || previousOverride);
         updateSnapshot((prev) => ({
           ...prev,
           bySessionId: { ...prev.bySessionId, [sessionId]: optimistic },
@@ -493,6 +795,24 @@ window.__ModuleLoader__.load({
                   typeof payload.hostContextPreview === 'string'
                     ? payload.hostContextPreview
                     : prev.metaBySessionId?.[sessionId]?.hostContextPreview || '',
+                historyRecallSupported: payload.historyRecallSupported !== false,
+                hasSessionOverrides:
+                  typeof payload.hasSessionOverrides === 'boolean'
+                    ? payload.hasSessionOverrides
+                    : undefined,
+                classPolicies:
+                  payload.classPolicies && typeof payload.classPolicies === 'object'
+                    ? payload.classPolicies
+                    : prev.metaBySessionId?.[sessionId]?.classPolicies || {},
+                skills: Array.isArray(payload.skills)
+                  ? payload.skills
+                  : prev.metaBySessionId?.[sessionId]?.skills || [],
+                skillGroups: Array.isArray(payload.skillGroups)
+                  ? payload.skillGroups
+                  : prev.metaBySessionId?.[sessionId]?.skillGroups || [],
+                mcpServers: Array.isArray(payload.mcpServers)
+                  ? payload.mcpServers
+                  : prev.metaBySessionId?.[sessionId]?.mcpServers || [],
               },
             },
             globalEnabled:
@@ -591,6 +911,39 @@ window.__ModuleLoader__.load({
       );
     }
 
+    function ChevronRightIcon() {
+      return h(
+        'svg',
+        {
+          viewBox: '0 0 12 12',
+          fill: 'none',
+          stroke: 'currentColor',
+          strokeWidth: '1.6',
+          strokeLinecap: 'round',
+          strokeLinejoin: 'round',
+          'aria-hidden': 'true',
+        },
+        h('path', { d: 'M4.5 2.5L8 6L4.5 9.5' }),
+      );
+    }
+
+    function SearchIcon() {
+      return h(
+        'svg',
+        {
+          viewBox: '0 0 16 16',
+          fill: 'none',
+          stroke: 'currentColor',
+          strokeWidth: '1.5',
+          strokeLinecap: 'round',
+          strokeLinejoin: 'round',
+          'aria-hidden': 'true',
+        },
+        h('circle', { cx: '7.2', cy: '7.2', r: '4.7' }),
+        h('path', { d: 'M10.8 10.8L13.8 13.8' }),
+      );
+    }
+
     function presetStatusKey(
       presetId,
       supportsMcpServers = true,
@@ -629,6 +982,8 @@ window.__ModuleLoader__.load({
       ensureStyles();
       const [menuOpen, setMenuOpen] = React.useState(false);
       const [contextPreviewOpen, setContextPreviewOpen] = React.useState(false);
+      const [expandedGroups, setExpandedGroups] = React.useState({});
+      const [toolsQuery, setToolsQuery] = React.useState('');
 
       const dirState = React.useSyncExternalStore(
         directory ? directory.subscribe : () => () => {},
@@ -680,6 +1035,8 @@ window.__ModuleLoader__.load({
       React.useEffect(() => {
         setMenuOpen(false);
         setContextPreviewOpen(false);
+        setExpandedGroups({});
+        setToolsQuery('');
       }, [sessionId]);
 
       const translate = (key, params) => {
@@ -728,40 +1085,110 @@ window.__ModuleLoader__.load({
             : undefined;
       const sessionBridgeEnabled = effectiveSource?.enabled !== false;
       const hostContextEnabled = effectiveSource?.hostContext !== false;
+      const historyRecallEnabled = effectiveSource?.historyRecall !== false;
+      const toolsEnabled =
+        effectiveSource?.toolsEnabled !== false && effectiveSource?.tools !== false;
       const disabledTools = Array.isArray(effectiveSource?.disabledTools)
         ? effectiveSource.disabledTools
         : EMPTY_TOOLS_LIST;
       const disabledToolSet = new Set(disabledTools);
+      const disabledSkills = Array.isArray(effectiveSource?.disabledSkills)
+        ? effectiveSource.disabledSkills
+        : EMPTY_TOOLS_LIST;
+      const disabledSkillSet = new Set(disabledSkills);
+      const disabledMcpServers = Array.isArray(effectiveSource?.disabledMcpServers)
+        ? effectiveSource.disabledMcpServers
+        : EMPTY_TOOLS_LIST;
+      const disabledMcpSet = new Set(disabledMcpServers);
+      const classOverrides = normalizeClassOverrides(effectiveSource?.classOverrides);
       const currentSessionState = {
         enabled: sessionBridgeEnabled,
         hostContext: hostContextEnabled,
+        historyRecall: historyRecallEnabled,
+        toolsEnabled,
         disabledTools,
+        disabledSkills,
+        disabledMcpServers,
+        classOverrides,
       };
+      const skillList =
+        presetId !== 'minimal' && Array.isArray(sessionMeta?.skills) ? sessionMeta.skills : [];
+      const skillGroups =
+        presetId !== 'minimal' && Array.isArray(sessionMeta?.skillGroups)
+          ? sessionMeta.skillGroups
+          : [];
+      const mcpServers =
+        presetId !== 'minimal' && Array.isArray(sessionMeta?.mcpServers)
+          ? sessionMeta.mcpServers
+          : [];
+      const classPolicies =
+        sessionMeta?.classPolicies && typeof sessionMeta.classPolicies === 'object'
+          ? sessionMeta.classPolicies
+          : {};
+      const supportsSkills = activeDriver.capabilities?.skills !== false;
+      const skillsClassEnabled = classPolicies.skills !== false && supportsSkills;
+      const mcpClassEnabled = classPolicies.mcp !== false;
 
       const supportsMcpServers = activeDriver.capabilities?.mcpServers !== false;
       const supportsSystemPromptAppend = activeDriver.capabilities?.systemPromptAppend !== false;
-      const planModeActive = Boolean(sessionMeta?.planMode);
       const hostContextPreview =
         typeof sessionMeta?.hostContextPreview === 'string' ? sessionMeta.hostContextPreview : '';
       const hostContextSupported =
         globalEnabled && presetId !== 'minimal' && sessionMeta?.hostContextSupported !== false;
+      const historyRecallSupported =
+        globalEnabled &&
+        presetId !== 'minimal' &&
+        supportsMcpServers &&
+        sessionMeta?.historyRecallSupported !== false;
       const candidateTools =
         globalEnabled && presetId !== 'minimal' && supportsMcpServers && Array.isArray(sessionTools)
           ? sessionTools
           : EMPTY_TOOLS_LIST;
-      const modeSupported = hostContextSupported || candidateTools.length > 0;
-      const totalCapCount = (hostContextSupported ? 1 : 0) + candidateTools.length;
       const enabledToolsCount = candidateTools.reduce(
-        (count, tool) => (disabledToolSet.has(tool.name) ? count : count + 1),
+        (count, tool) => (toolsEnabled && !disabledToolSet.has(tool.name) ? count + 1 : count),
         0,
       );
-      const enabledCapCount = (hostContextSupported && hostContextEnabled ? 1 : 0) + enabledToolsCount;
-      const hasDisabledCandidateTool = candidateTools.some((tool) => disabledToolSet.has(tool.name));
+      const enabledSkillsCount = skillList.reduce(
+        (count, skill) => (skill && skill.enabled ? count + 1 : count),
+        0,
+      );
+      const enabledMcpCount = mcpServers.reduce(
+        (count, server) => (server && server.enabled ? count + 1 : count),
+        0,
+      );
+      const modeSupported =
+        hostContextSupported ||
+        historyRecallSupported ||
+        candidateTools.length > 0 ||
+        skillList.length > 0 ||
+        mcpServers.length > 0;
+      const totalCapCount =
+        (hostContextSupported ? 1 : 0) +
+        (historyRecallSupported ? 1 : 0) +
+        candidateTools.length +
+        skillList.length +
+        mcpServers.length;
+      const enabledCapCount =
+        (hostContextSupported && hostContextEnabled ? 1 : 0) +
+        (historyRecallSupported && historyRecallEnabled ? 1 : 0) +
+        enabledToolsCount +
+        enabledSkillsCount +
+        enabledMcpCount;
+      const hasDisabledCandidateTool = enabledToolsCount < candidateTools.length;
+      const hasDisabledSkill =
+        classPolicies.skills === false || skillList.some((skill) => skill && skill.enabled === false);
+      const hasDisabledMcp =
+        classPolicies.mcp === false ||
+        mcpServers.some((server) => server && server.disabledReason === 'session-disabled');
       const hasPartialSelection =
         globalEnabled &&
         modeSupported &&
         sessionBridgeEnabled &&
-        ((hostContextSupported && !hostContextEnabled) || hasDisabledCandidateTool);
+        ((hostContextSupported && !hostContextEnabled) ||
+          (historyRecallSupported && !historyRecallEnabled) ||
+          hasDisabledCandidateTool ||
+          hasDisabledSkill ||
+          hasDisabledMcp);
 
       const baseKey = presetStatusKey(presetId, supportsMcpServers, sessionBridgeEnabled, globalEnabled);
       const key = hasPartialSelection && sessionTools !== undefined ? 'partial' : baseKey;
@@ -782,12 +1209,33 @@ window.__ModuleLoader__.load({
         globalEnabled && modeSupported && sessionBridgeEnabled;
       const toggleDisabled = !globalEnabled || !modeSupported || !sessionId || pending;
       const itemsDisabled = toggleDisabled || !sessionBridgeEnabled;
+      const hasSessionOverrides =
+        typeof sessionMeta?.hasSessionOverrides === 'boolean'
+          ? sessionMeta.hasSessionOverrides
+          : !sessionBridgeEnabled ||
+            !hostContextEnabled ||
+            !historyRecallEnabled ||
+            !toolsEnabled ||
+            disabledTools.length > 0 ||
+            disabledSkills.length > 0 ||
+            disabledMcpServers.length > 0 ||
+            Object.keys(classOverrides).length > 0;
+      const resetDisabled = toggleDisabled || !hasSessionOverrides;
 
       const handleToggleChange = (nextEnabled) => {
         if (toggleDisabled || !sessionBridgeStore || !sessionId) return;
         void sessionBridgeStore.updateSession(
           sessionId,
           { enabled: Boolean(nextEnabled) },
+          currentSessionState,
+        );
+      };
+
+      const handleResetDefaults = () => {
+        if (resetDisabled || !sessionBridgeStore || !sessionId) return;
+        void sessionBridgeStore.updateSession(
+          sessionId,
+          { reset: true },
           currentSessionState,
         );
       };
@@ -801,8 +1249,86 @@ window.__ModuleLoader__.load({
         );
       };
 
+      const handleHistoryRecallToggle = (nextHistoryRecall) => {
+        if (itemsDisabled || !sessionBridgeStore || !sessionId) return;
+        void sessionBridgeStore.updateSession(
+          sessionId,
+          { historyRecall: Boolean(nextHistoryRecall) },
+          currentSessionState,
+        );
+      };
+
+      const handleContextGroupToggle = (nextChecked) => {
+        if (itemsDisabled || !sessionBridgeStore || !sessionId) return;
+        const patch = {};
+        if (hostContextSupported) patch.hostContext = Boolean(nextChecked);
+        if (historyRecallSupported) patch.historyRecall = Boolean(nextChecked);
+        if (Object.keys(patch).length === 0) return;
+        void sessionBridgeStore.updateSession(sessionId, patch, currentSessionState);
+      };
+
+      const handleClassToggle = (classId, nextChecked) => {
+        if (itemsDisabled || !sessionBridgeStore || !sessionId) return;
+        const nextOverrides = { ...classOverrides, [classId]: Boolean(nextChecked) };
+        void sessionBridgeStore.updateSession(
+          sessionId,
+          { classOverrides: nextOverrides },
+          currentSessionState,
+        );
+      };
+
+      const handleSkillToggle = (skillName, nextChecked) => {
+        if (itemsDisabled || !sessionBridgeStore || !sessionId) return;
+        const nextSet = new Set(disabledSkills);
+        if (nextChecked) nextSet.delete(skillName);
+        else nextSet.add(skillName);
+        void sessionBridgeStore.updateSession(
+          sessionId,
+          { disabledSkills: Array.from(nextSet) },
+          currentSessionState,
+        );
+      };
+
+      const handleSkillGroupToggle = (group, nextChecked) => {
+        if (itemsDisabled || !sessionBridgeStore || !sessionId) return;
+        const nextSet = new Set(disabledSkills);
+        for (const skill of Array.isArray(group?.skills) ? group.skills : []) {
+          if (nextChecked) nextSet.delete(skill.name);
+          else nextSet.add(skill.name);
+        }
+        void sessionBridgeStore.updateSession(
+          sessionId,
+          { disabledSkills: Array.from(nextSet) },
+          currentSessionState,
+        );
+      };
+
+      const handleMcpServerToggle = (serverName, nextChecked) => {
+        if (itemsDisabled || !sessionBridgeStore || !sessionId) return;
+        const nextSet = new Set(disabledMcpServers);
+        if (nextChecked) nextSet.delete(serverName);
+        else nextSet.add(serverName);
+        void sessionBridgeStore.updateSession(
+          sessionId,
+          { disabledMcpServers: Array.from(nextSet) },
+          currentSessionState,
+        );
+      };
+
       const handleToolToggle = (toolName, nextChecked) => {
         if (itemsDisabled || !sessionBridgeStore || !sessionId) return;
+        if (!toolsEnabled) {
+          if (!nextChecked) return;
+          const nextDisabled = candidateTools
+            .map((tool) => tool.name)
+            .filter((name) => name !== toolName);
+          void sessionBridgeStore.updateSession(
+            sessionId,
+            { tools: true, disabledTools: nextDisabled },
+            currentSessionState,
+          );
+          return;
+        }
         const nextSet = new Set(disabledTools);
         if (nextChecked) nextSet.delete(toolName);
         else nextSet.add(toolName);
@@ -813,28 +1339,52 @@ window.__ModuleLoader__.load({
         );
       };
 
-      const handleSelectAll = () => {
+      const handleToolsMasterToggle = (nextChecked) => {
         if (itemsDisabled || !sessionBridgeStore || !sessionId) return;
-        const candidateNameSet = new Set(candidateTools.map((tool) => tool.name));
-        const preservedDisabled = disabledTools.filter((name) => !candidateNameSet.has(name));
+        if (nextChecked) {
+          const allDisabled =
+            candidateTools.length > 0 &&
+            candidateTools.every((tool) => disabledToolSet.has(tool.name));
+          void sessionBridgeStore.updateSession(
+            sessionId,
+            allDisabled ? { tools: true, disabledTools: [] } : { tools: true },
+            currentSessionState,
+          );
+          return;
+        }
         void sessionBridgeStore.updateSession(
           sessionId,
-          {
-            disabledTools: preservedDisabled,
-          },
+          { tools: false },
           currentSessionState,
         );
       };
 
-      const handleSelectNone = () => {
+      const handleToolGroupToggle = (groupTools, nextChecked) => {
         if (itemsDisabled || !sessionBridgeStore || !sessionId) return;
-        const nextDisabled = new Set(disabledTools);
-        for (const tool of candidateTools) nextDisabled.add(tool.name);
+        const groupNames = new Set(groupTools.map((tool) => tool.name));
+        if (!toolsEnabled) {
+          if (!nextChecked) return;
+          const nextDisabled = candidateTools
+            .map((tool) => tool.name)
+            .filter((name) => !groupNames.has(name));
+          void sessionBridgeStore.updateSession(
+            sessionId,
+            { tools: true, disabledTools: nextDisabled },
+            currentSessionState,
+          );
+          return;
+        }
+        let nextDisabled = disabledTools;
+        if (nextChecked) {
+          nextDisabled = disabledTools.filter((name) => !groupNames.has(name));
+        } else {
+          const nextSet = new Set(disabledTools);
+          for (const name of groupNames) nextSet.add(name);
+          nextDisabled = Array.from(nextSet);
+        }
         void sessionBridgeStore.updateSession(
           sessionId,
-          {
-            disabledTools: Array.from(nextDisabled),
-          },
+          { disabledTools: nextDisabled },
           currentSessionState,
         );
       };
@@ -905,86 +1455,18 @@ window.__ModuleLoader__.load({
       if (!Menu) return placeHint(anchor);
 
       const SwitchControl = Switch || FallbackSwitch;
-      const hostContextName = translate('menu.item.hostContext.name');
-      const hostContextSection = hostContextSupported
-        ? h(
-            'div',
-            {
-              className: 'dsh-host-bridge-context-card',
-              'data-dsh-bridge-cap': 'hostContext',
-              'data-disabled': String(itemsDisabled),
-            },
-            h(
-              'div',
-              { className: 'dsh-host-bridge-context-row' },
-              h(
-                'div',
-                { className: 'dsh-host-bridge-cap-body' },
-                h(
-                  'div',
-                  { className: 'dsh-host-bridge-cap-top' },
-                  h('span', { className: 'dsh-host-bridge-cap-name' }, hostContextName),
-                ),
-                h(
-                  'span',
-                  { className: 'dsh-host-bridge-cap-desc' },
-                  translate('menu.item.hostContext.desc'),
-                ),
-                h(
-                  'div',
-                  { className: 'dsh-host-bridge-context-meta' },
-                  h(
-                    'button',
-                    {
-                      type: 'button',
-                      className: 'dsh-host-bridge-preview-toggle',
-                      'data-dsh-bridge-context-preview-toggle': 'true',
-                      'aria-expanded': String(contextPreviewOpen),
-                      onClick: () => setContextPreviewOpen((prev) => !prev),
-                    },
-                    contextPreviewOpen
-                      ? translate('menu.item.hostContext.previewHide')
-                      : translate('menu.item.hostContext.previewShow'),
-                  ),
-                ),
-              ),
-              h(
-                'span',
-                { className: 'dsh-host-bridge-cap-switch' },
-                h(SwitchControl, {
-                  checked: bridgeActive && hostContextEnabled,
-                  disabled: itemsDisabled,
-                  label: translate('menu.item.switchAria', { name: hostContextName }),
-                  onChange: handleHostContextToggle,
-                }),
-              ),
-            ),
-            contextPreviewOpen
-              ? h(
-                  'pre',
-                  {
-                    className: 'dsh-host-bridge-context-preview',
-                    'data-dsh-bridge-context-preview': 'true',
-                  },
-                  hostContextPreview ||
-                    (loadingTools
-                      ? translate('menu.tools.loading')
-                      : translate('menu.item.hostContext.previewEmpty')),
-                )
-              : null,
-          )
-        : null;
-
-      const toolItems = candidateTools.map((tool) => {
-        const checked = bridgeActive && !disabledToolSet.has(tool.name);
-        const catLabel = translate(`menu.cat.${tool.category || 'other'}`);
+      const renderToolRow = (tool, { checked, disabled, onToggle }) => {
+        const tagKey = tool.tag ? `menu.officialToolTag.${tool.tag}` : '';
+        const translatedTag = tagKey ? translate(tagKey) : '';
+        const tagLabel =
+          translatedTag && translatedTag !== tagKey ? translatedTag : tool.tag || '';
         return h(
           'div',
           {
             key: tool.name,
             className: 'dsh-host-bridge-cap-item',
             'data-dsh-bridge-tool': tool.name,
-            'data-disabled': String(itemsDisabled),
+            'data-disabled': String(disabled),
           },
           h(
             'div',
@@ -997,8 +1479,16 @@ window.__ModuleLoader__.load({
                 { className: 'dsh-host-bridge-cap-name', 'data-mono': 'true', title: tool.name },
                 tool.name,
               ),
-              catLabel
-                ? h('span', { className: 'dsh-host-bridge-cap-tag' }, catLabel)
+              tagLabel
+                ? h(
+                    'span',
+                    {
+                      className: 'dsh-host-bridge-cap-tag',
+                      'data-tone': 'subtle',
+                      'data-dsh-bridge-tool-tag': tool.tag,
+                    },
+                    tagLabel,
+                  )
                 : null,
             ),
             tool.description
@@ -1011,16 +1501,933 @@ window.__ModuleLoader__.load({
           ),
           h(
             'span',
-            { className: 'dsh-host-bridge-cap-switch' },
+            { className: 'dsh-host-bridge-cap-switch', 'data-size': 'xs' },
             h(SwitchControl, {
               checked,
-              disabled: itemsDisabled,
+              disabled,
               label: translate('menu.item.switchAria', { name: tool.name }),
-              onChange: (next) => handleToolToggle(tool.name, next),
+              onChange: onToggle,
             }),
           ),
         );
-      });
+      };
+      const renderGroupDisclosure = (label, expanded, onToggle, extra = {}) =>
+        h(
+          'button',
+          {
+            type: 'button',
+            className: 'dsh-host-bridge-disclosure',
+            'aria-expanded': String(expanded),
+            onClick: onToggle,
+            ...extra,
+          },
+          h(
+            'span',
+            { className: 'dsh-host-bridge-disclosure-chevron', 'aria-hidden': 'true' },
+            h(ChevronRightIcon),
+          ),
+          label,
+        );
+
+      const normalizedQuery = toolsQuery.trim().toLowerCase();
+      const isSearching = normalizedQuery.length > 0;
+      const matchesQuery = (...parts) =>
+        !isSearching ||
+        parts
+          .filter((part) => typeof part === 'string' && part.length > 0)
+          .join(' ')
+          .toLowerCase()
+          .includes(normalizedQuery);
+
+      const hostContextName = translate('menu.item.hostContext.name');
+      const hostInfoName = translate('menu.item.hostInfo.name');
+      const historyRecallName = translate('menu.item.historyRecall.name');
+      const contextGroupMatch = matchesQuery(hostContextName, translate('menu.item.hostContext.desc'));
+      const showHostInfoRow =
+        hostContextSupported &&
+        (contextGroupMatch ||
+          matchesQuery(hostInfoName, translate('menu.item.hostInfo.desc'), hostContextPreview));
+      const showHistoryRecallRow =
+        historyRecallSupported &&
+        (contextGroupMatch ||
+          matchesQuery(historyRecallName, translate('menu.item.historyRecall.desc'), 'dsh_session_history'));
+      const contextTotalCount = (hostContextSupported ? 1 : 0) + (historyRecallSupported ? 1 : 0);
+      const contextEnabledCount =
+        (hostContextSupported && hostContextEnabled ? 1 : 0) +
+        (historyRecallSupported && historyRecallEnabled ? 1 : 0);
+      const hostContextExpanded = isSearching
+        ? showHostInfoRow || showHistoryRecallRow
+        : Boolean(expandedGroups['section:host-context']);
+      const contextRows = [];
+      if (showHostInfoRow) {
+        contextRows.push(
+          h(
+            'div',
+            {
+              key: 'host-info',
+              className: 'dsh-host-bridge-cap-item',
+              'data-dsh-bridge-cap': 'hostContext',
+              'data-disabled': String(itemsDisabled),
+            },
+            h(
+              'div',
+              { className: 'dsh-host-bridge-cap-body' },
+              h(
+                'div',
+                { className: 'dsh-host-bridge-cap-top' },
+                h('span', { className: 'dsh-host-bridge-cap-name' }, hostInfoName),
+              ),
+              h(
+                'span',
+                { className: 'dsh-host-bridge-cap-desc' },
+                translate('menu.item.hostInfo.desc'),
+              ),
+              h(
+                'div',
+                { className: 'dsh-host-bridge-cap-meta' },
+                renderGroupDisclosure(
+                  contextPreviewOpen
+                    ? translate('menu.item.hostContext.previewHide')
+                    : translate('menu.item.hostContext.previewShow'),
+                  contextPreviewOpen,
+                  () => setContextPreviewOpen((prev) => !prev),
+                  { 'data-dsh-bridge-context-preview-toggle': 'true' },
+                ),
+              ),
+            ),
+            h(
+              'span',
+              { className: 'dsh-host-bridge-cap-switch', 'data-size': 'xs' },
+              h(SwitchControl, {
+                checked: bridgeActive && hostContextEnabled,
+                disabled: itemsDisabled,
+                label: translate('menu.item.switchAria', { name: hostInfoName }),
+                onChange: handleHostContextToggle,
+              }),
+            ),
+          ),
+        );
+        if (contextPreviewOpen) {
+          contextRows.push(
+            h(
+              'pre',
+              {
+                key: 'host-info-preview',
+                className: 'dsh-host-bridge-context-preview',
+                'data-dsh-bridge-context-preview': 'true',
+              },
+              hostContextPreview ||
+                (loadingTools
+                  ? translate('menu.tools.loading')
+                  : translate('menu.item.hostContext.previewEmpty')),
+            ),
+          );
+        }
+      }
+      if (showHistoryRecallRow) {
+        contextRows.push(
+          h(
+            'div',
+            {
+              key: 'history-recall',
+              className: 'dsh-host-bridge-cap-item',
+              'data-dsh-bridge-cap': 'historyRecall',
+              'data-disabled': String(itemsDisabled),
+            },
+            h(
+              'div',
+              { className: 'dsh-host-bridge-cap-body' },
+              h(
+                'div',
+                { className: 'dsh-host-bridge-cap-top' },
+                h('span', { className: 'dsh-host-bridge-cap-name' }, historyRecallName),
+              ),
+              h(
+                'span',
+                { className: 'dsh-host-bridge-cap-desc' },
+                translate('menu.item.historyRecall.desc'),
+              ),
+            ),
+            h(
+              'span',
+              { className: 'dsh-host-bridge-cap-switch', 'data-size': 'xs' },
+              h(SwitchControl, {
+                checked: bridgeActive && historyRecallEnabled,
+                disabled: itemsDisabled,
+                label: translate('menu.item.switchAria', { name: historyRecallName }),
+                onChange: handleHistoryRecallToggle,
+              }),
+            ),
+          ),
+        );
+      }
+      const hostContextSection = contextRows.length > 0
+        ? h(
+            'div',
+            {
+              className: 'dsh-host-bridge-card dsh-host-bridge-context-card',
+              'data-dsh-bridge-section': 'host-context',
+            },
+            h(
+              'div',
+              { className: 'dsh-host-bridge-section-head' },
+              h(
+                'div',
+                { className: 'dsh-host-bridge-cap-body' },
+                h(
+                  'div',
+                  { className: 'dsh-host-bridge-cap-top' },
+                  h('span', { className: 'dsh-host-bridge-section-title' }, hostContextName),
+                  h(
+                    'span',
+                    { className: 'dsh-host-bridge-cap-tag' },
+                    translate('menu.class.ratio', {
+                      enabled: contextEnabledCount,
+                      total: contextTotalCount,
+                    }),
+                  ),
+                ),
+                h(
+                  'span',
+                  { className: 'dsh-host-bridge-cap-desc' },
+                  translate('menu.item.hostContext.desc'),
+                ),
+                h(
+                  'div',
+                  { className: 'dsh-host-bridge-cap-meta' },
+                  renderGroupDisclosure(
+                    hostContextExpanded
+                      ? translate('menu.item.hostContext.optionsHide')
+                      : translate('menu.item.hostContext.optionsShow'),
+                    hostContextExpanded,
+                    () =>
+                      setExpandedGroups((prev) => ({
+                        ...prev,
+                        'section:host-context': !prev['section:host-context'],
+                      })),
+                    { 'data-dsh-bridge-section-toggle': 'host-context' },
+                  ),
+                ),
+              ),
+              h(
+                'span',
+                { className: 'dsh-host-bridge-cap-switch', 'data-size': 'sm' },
+                h(SwitchControl, {
+                  checked: bridgeActive && contextEnabledCount > 0,
+                  disabled: itemsDisabled || contextTotalCount === 0,
+                  label: translate('menu.item.switchAria', { name: hostContextName }),
+                  onChange: handleContextGroupToggle,
+                }),
+              ),
+            ),
+            hostContextExpanded
+              ? h('div', { className: 'dsh-host-bridge-card-items' }, ...contextRows)
+              : null,
+          )
+        : null;
+
+      const sectionCards = [];
+
+      // Skills first: provider-native skill delivery, grouped by the DSH skill
+      // provider. Sources remain per-skill metadata instead of a second grouping axis.
+      const filteredSkillGroups = isSearching
+        ? skillGroups
+            .map((group) => {
+              const groupMatch = matchesQuery(group.label, group.id);
+              const matchedSkills = Array.isArray(group.skills)
+                ? groupMatch
+                  ? group.skills
+                  : group.skills.filter((skill) =>
+                      matchesQuery(skill.name, skill.description, skill.source),
+                    )
+                : [];
+              if (!groupMatch && matchedSkills.length === 0) return null;
+              return { ...group, skills: matchedSkills };
+            })
+            .filter(Boolean)
+        : skillGroups;
+      const showSkillsCard =
+        !isSearching ||
+        matchesQuery(translate('menu.section.skills'), translate('menu.skills.desc')) ||
+        filteredSkillGroups.length > 0;
+      const skillItems = [];
+      for (const group of filteredSkillGroups) {
+        const groupKey = `skills:${group.id}`;
+        const expanded = isSearching ? group.skills.length > 0 : Boolean(expandedGroups[groupKey]);
+        const label = group.label;
+        const groupChecked = skillsClassEnabled && group.enabledCount > 0;
+        skillItems.push(
+          h(
+            'div',
+            {
+              key: groupKey,
+              className: 'dsh-host-bridge-cap-item',
+              'data-dsh-bridge-skill-group': group.id,
+              'data-disabled': String(itemsDisabled || !skillsClassEnabled),
+            },
+            h(
+              'div',
+              { className: 'dsh-host-bridge-cap-body' },
+              h(
+                'div',
+                { className: 'dsh-host-bridge-cap-top' },
+                h('span', { className: 'dsh-host-bridge-cap-name', title: group.label }, label),
+                h(
+                  'span',
+                  { className: 'dsh-host-bridge-cap-tag', 'data-tone': 'subtle' },
+                  translate('menu.class.skillCount', {
+                    enabled: group.enabledCount,
+                    total: group.total,
+                  }),
+                ),
+              ),
+              group.skills.length > 0
+                ? h(
+                    'div',
+                    { className: 'dsh-host-bridge-cap-meta' },
+                    renderGroupDisclosure(
+                      expanded
+                        ? translate('menu.class.skillsHide')
+                        : translate('menu.class.skillsShow', { count: group.skills.length }),
+                      expanded,
+                      () =>
+                        setExpandedGroups((prev) => ({
+                          ...prev,
+                          [groupKey]: !prev[groupKey],
+                        })),
+                      { 'data-dsh-bridge-group-toggle': 'true' },
+                    ),
+                  )
+                : null,
+            ),
+            h(
+              'span',
+              { className: 'dsh-host-bridge-cap-switch', 'data-size': 'xs' },
+              h(SwitchControl, {
+                checked: groupChecked,
+                disabled: itemsDisabled || !skillsClassEnabled || group.total === 0,
+                label: translate('menu.item.switchAria', { name: label }),
+                onChange: (next) => handleSkillGroupToggle(group, next),
+              }),
+            ),
+          ),
+        );
+        if (!expanded || !Array.isArray(group.skills)) continue;
+        skillItems.push(
+          h(
+            'div',
+            {
+              key: `${groupKey}:list`,
+              className: 'dsh-host-bridge-skill-list',
+              'data-dsh-bridge-skill-list': group.id,
+            },
+            ...group.skills.map((skill) => {
+              const skillEnabled = skillsClassEnabled && !disabledSkillSet.has(skill.name);
+              return h(
+                'div',
+                {
+                  key: `${group.id}:${skill.name}`,
+                  className: 'dsh-host-bridge-cap-item dsh-host-bridge-skill-item',
+                  'data-dsh-bridge-skill': skill.name,
+                  'data-disabled': String(itemsDisabled || !skillsClassEnabled),
+                },
+                h(
+                  'div',
+                  { className: 'dsh-host-bridge-cap-body' },
+                  h(
+                    'div',
+                    { className: 'dsh-host-bridge-cap-top' },
+                    h('span', { className: 'dsh-host-bridge-cap-name', 'data-mono': 'true' }, skill.name),
+                    skill.source
+                      ? h(
+                          'span',
+                          { className: 'dsh-host-bridge-cap-tag', 'data-tone': 'subtle' },
+                          skill.source,
+                        )
+                      : null,
+                  ),
+                  skill.description
+                    ? h(
+                        'span',
+                        { className: 'dsh-host-bridge-cap-desc', title: skill.description },
+                        skill.description,
+                      )
+                    : null,
+                ),
+                h(
+                  'span',
+                  { className: 'dsh-host-bridge-cap-switch', 'data-size': 'xs' },
+                  h(SwitchControl, {
+                    checked: skillEnabled,
+                    disabled: itemsDisabled || !skillsClassEnabled,
+                    label: translate('menu.item.switchAria', { name: skill.name }),
+                    onChange: (next) => handleSkillToggle(skill.name, next),
+                  }),
+                ),
+              );
+            }),
+          ),
+        );
+      }
+      const skillsSectionExpanded = isSearching
+        ? filteredSkillGroups.length > 0
+        : Boolean(expandedGroups['section:skills']);
+      if (showSkillsCard) {
+        sectionCards.push(
+        h(
+          'div',
+          { key: 'skills-card', className: 'dsh-host-bridge-card' },
+          h(
+            'div',
+            { key: 'skills-head', className: 'dsh-host-bridge-section-head', 'data-dsh-bridge-section': 'skills' },
+            h(
+              'div',
+              { className: 'dsh-host-bridge-cap-body' },
+              h(
+                'div',
+                { className: 'dsh-host-bridge-cap-top' },
+                h('span', { className: 'dsh-host-bridge-section-title' }, translate('menu.section.skills')),
+                h(
+                  'span',
+                  { className: 'dsh-host-bridge-cap-tag' },
+                  translate('menu.class.ratio', {
+                    enabled: enabledSkillsCount,
+                    total: skillList.length,
+                  }),
+                ),
+              ),
+              h(
+                'span',
+                { className: 'dsh-host-bridge-cap-desc' },
+                translate(supportsSkills ? 'menu.skills.desc' : 'menu.skills.unsupported'),
+              ),
+              filteredSkillGroups.length > 0
+                ? h(
+                    'div',
+                    { className: 'dsh-host-bridge-cap-meta' },
+                    renderGroupDisclosure(
+                      skillsSectionExpanded
+                        ? translate('menu.skills.groupsHide')
+                        : translate('menu.skills.groupsShow'),
+                      skillsSectionExpanded,
+                      () =>
+                        setExpandedGroups((prev) => ({
+                          ...prev,
+                          'section:skills': !prev['section:skills'],
+                        })),
+                      { 'data-dsh-bridge-section-toggle': 'skills' },
+                    ),
+                  )
+                : null,
+            ),
+            h(
+              'span',
+              { className: 'dsh-host-bridge-cap-switch', 'data-size': 'sm' },
+              h(SwitchControl, {
+                checked: bridgeActive && skillsClassEnabled && skillList.length > 0,
+                disabled: itemsDisabled || skillList.length === 0 || !supportsSkills,
+                label: translate('menu.item.switchAria', { name: translate('menu.section.skills') }),
+                onChange: (next) => handleClassToggle('skills', next),
+              }),
+            ),
+          ),
+          filteredSkillGroups.length === 0
+            ? h(
+                'div',
+                { className: 'dsh-host-bridge-card-items' },
+                h('p', { key: 'skills-empty', className: 'dsh-host-bridge-empty' }, translate('menu.skills.empty')),
+              )
+            : skillsSectionExpanded
+              ? h('div', { className: 'dsh-host-bridge-card-items' }, ...skillItems)
+              : null,
+        ),
+        );
+      }
+
+      // MCP: server-level native delivery. The provider's MCP client connects
+      // directly; the bridge does not tunnel MCP tools through dsh_host.
+      const filteredMcpServers = isSearching
+        ? mcpServers
+            .map((server) => {
+              const serverTools = Array.isArray(server.tools) ? server.tools : [];
+              const serverMatch = matchesQuery(
+                server.name,
+                server.transport,
+                server.status,
+                server.disabledReason,
+              );
+              const matchedTools = serverMatch
+                ? serverTools
+                : serverTools.filter((tool) =>
+                    matchesQuery(tool.name, tool.fullName, tool.description),
+                  );
+              if (!serverMatch && matchedTools.length === 0) return null;
+              return { ...server, tools: matchedTools, _matchedToolHit: !serverMatch && matchedTools.length > 0 };
+            })
+            .filter(Boolean)
+        : mcpServers;
+      const showMcpCard =
+        !isSearching ||
+        matchesQuery(translate('menu.section.mcp'), translate('menu.mcp.desc')) ||
+        filteredMcpServers.length > 0;
+      const mcpItems = [];
+      for (const server of filteredMcpServers) {
+        const reason = typeof server.disabledReason === 'string' ? server.disabledReason : null;
+        const serverTools = Array.isArray(server.tools) ? server.tools : [];
+        const serverCount =
+          typeof server.toolCount === 'number' ? server.toolCount : serverTools.length;
+        const serverKey = `mcp:${server.name}`;
+        const serverExpanded = isSearching
+          ? Boolean(server._matchedToolHit || expandedGroups[serverKey])
+          : Boolean(expandedGroups[serverKey]);
+        const canExpand = serverTools.length > 0 || serverCount > 0;
+        const switchDisabled =
+          itemsDisabled ||
+          !mcpClassEnabled ||
+          !supportsMcpServers ||
+          reason === 'class-off' ||
+          reason === 'driver-unsupported' ||
+          reason === 'plan-mode' ||
+          reason === 'server-disabled' ||
+          reason === 'credential-managed' ||
+          reason === 'unsupported';
+        const statusText = reason
+          ? translate(`menu.mcp.reason.${reason}`)
+          : typeof server.status === 'string'
+            ? server.status
+            : '';
+        const statusTone = reason
+          ? 'warn'
+          : typeof server.status === 'string' && server.status.toLowerCase() === 'connected'
+            ? 'ok'
+            : 'idle';
+        mcpItems.push(
+          h(
+            'div',
+            {
+              key: `mcp:${server.name}`,
+              className: 'dsh-host-bridge-cap-item',
+              'data-dsh-bridge-mcp-server': server.name,
+              'data-disabled': String(itemsDisabled || !mcpClassEnabled),
+            },
+            h(
+              'div',
+              { className: 'dsh-host-bridge-cap-body' },
+              h(
+                'div',
+                { className: 'dsh-host-bridge-cap-top' },
+                h('span', { className: 'dsh-host-bridge-cap-name', title: server.name }, server.name),
+                h(
+                  'span',
+                  { className: 'dsh-host-bridge-cap-tag', 'data-tone': 'subtle' },
+                  server.transport === 'streamable-http' ? 'HTTP' : 'stdio',
+                ),
+                serverCount > 0
+                  ? h(
+                      'span',
+                      { className: 'dsh-host-bridge-cap-tag', 'data-tone': 'subtle' },
+                      translate('menu.mcp.toolCount', { count: serverCount }),
+                    )
+                  : null,
+              ),
+              h(
+                'div',
+                { className: 'dsh-host-bridge-cap-meta' },
+                h(
+                  'span',
+                  { className: 'dsh-host-bridge-status' },
+                  h('span', {
+                    className: 'dsh-host-bridge-status-dot',
+                    'data-state': statusTone,
+                    'aria-hidden': 'true',
+                  }),
+                  h(
+                    'span',
+                    { className: 'dsh-host-bridge-status-text' },
+                    statusText || translate('menu.mcp.serverDesc'),
+                  ),
+                ),
+                canExpand
+                  ? h(
+                      React.Fragment,
+                      null,
+                      h('span', { className: 'dsh-host-bridge-meta-sep', 'aria-hidden': 'true' }, '·'),
+                      renderGroupDisclosure(
+                        serverExpanded
+                          ? translate('menu.mcp.interfacesHide')
+                          : translate('menu.mcp.interfacesShow'),
+                        serverExpanded,
+                        () =>
+                          setExpandedGroups((prev) => ({
+                            ...prev,
+                            [serverKey]: !prev[serverKey],
+                          })),
+                        { 'data-dsh-bridge-mcp-toggle': 'true' },
+                      ),
+                    )
+                  : null,
+              ),
+            ),
+            h(
+              'span',
+              { className: 'dsh-host-bridge-cap-switch', 'data-size': 'xs' },
+              h(SwitchControl, {
+                checked: mcpClassEnabled && !disabledMcpSet.has(server.name) && server.enabled,
+                disabled: switchDisabled,
+                label: translate('menu.item.switchAria', { name: server.name }),
+                onChange: (next) => handleMcpServerToggle(server.name, next),
+              }),
+            ),
+          ),
+        );
+        if (!serverExpanded || !canExpand) continue;
+        if (serverTools.length === 0) {
+          mcpItems.push(
+            h(
+              'p',
+              { key: `${serverKey}:empty`, className: 'dsh-host-bridge-empty' },
+              translate('menu.mcp.interfacesEmpty'),
+            ),
+          );
+          continue;
+        }
+        mcpItems.push(
+          h(
+            'div',
+            {
+              key: `${serverKey}:tools`,
+              className: 'dsh-host-bridge-skill-list',
+              'data-dsh-bridge-mcp-tool-list': server.name,
+            },
+            ...serverTools.map((tool) =>
+              h(
+                'div',
+                {
+                  key: `${server.name}:${tool.name}`,
+                  className: 'dsh-host-bridge-cap-item dsh-host-bridge-mcp-tool-item',
+                  'data-readonly': 'true',
+                  'data-dsh-bridge-mcp-tool': `${server.name}:${tool.name}`,
+                },
+                h(
+                  'div',
+                  { className: 'dsh-host-bridge-cap-body' },
+                  h(
+                    'div',
+                    { className: 'dsh-host-bridge-cap-top' },
+                    h(
+                      'span',
+                      { className: 'dsh-host-bridge-cap-name', 'data-mono': 'true', title: tool.fullName || tool.name },
+                      tool.name,
+                    ),
+                  ),
+                  tool.description
+                    ? h(
+                        'span',
+                        { className: 'dsh-host-bridge-cap-desc', title: tool.description },
+                        tool.description,
+                      )
+                    : null,
+                ),
+              ),
+            ),
+          ),
+        );
+      }
+      const mcpSectionExpanded = isSearching
+        ? filteredMcpServers.length > 0
+        : Boolean(expandedGroups['section:mcp']);
+      if (showMcpCard) {
+        sectionCards.push(
+        h(
+          'div',
+          { key: 'mcp-card', className: 'dsh-host-bridge-card' },
+          h(
+            'div',
+            { key: 'mcp-head', className: 'dsh-host-bridge-section-head', 'data-dsh-bridge-section': 'mcp' },
+            h(
+              'div',
+              { className: 'dsh-host-bridge-cap-body' },
+              h(
+                'div',
+                { className: 'dsh-host-bridge-cap-top' },
+                h('span', { className: 'dsh-host-bridge-section-title' }, translate('menu.section.mcp')),
+                h(
+                  'span',
+                  { className: 'dsh-host-bridge-cap-tag' },
+                  mcpServers.length === 0
+                    ? translate('menu.class.unconfigured')
+                    : translate('menu.class.mcpCount', {
+                        enabled: enabledMcpCount,
+                        total: mcpServers.length,
+                      }),
+                ),
+              ),
+              h(
+                'span',
+                { className: 'dsh-host-bridge-cap-desc' },
+                translate(mcpServers.length === 0 ? 'menu.mcp.empty' : 'menu.mcp.desc'),
+              ),
+              mcpItems.length > 0
+                ? h(
+                    'div',
+                    { className: 'dsh-host-bridge-cap-meta' },
+                    renderGroupDisclosure(
+                      mcpSectionExpanded
+                        ? translate('menu.mcp.serversHide')
+                        : translate('menu.mcp.serversShow'),
+                      mcpSectionExpanded,
+                      () =>
+                        setExpandedGroups((prev) => ({
+                          ...prev,
+                          'section:mcp': !prev['section:mcp'],
+                        })),
+                      { 'data-dsh-bridge-section-toggle': 'mcp' },
+                    ),
+                  )
+                : null,
+            ),
+            h(
+              'span',
+              { className: 'dsh-host-bridge-cap-switch', 'data-size': 'sm' },
+              h(SwitchControl, {
+                checked:
+                  bridgeActive &&
+                  mcpClassEnabled &&
+                  supportsMcpServers &&
+                  mcpServers.length > 0,
+                disabled: itemsDisabled || mcpServers.length === 0 || !supportsMcpServers,
+                label: translate('menu.item.switchAria', { name: translate('menu.section.mcp') }),
+                onChange: (next) => handleClassToggle('mcp', next),
+              }),
+            ),
+          ),
+          mcpSectionExpanded && mcpItems.length > 0
+            ? h('div', { className: 'dsh-host-bridge-card-items' }, ...mcpItems)
+            : null,
+        ),
+        );
+      }
+
+      // Host tools are grouped inside a collapsible Tools card (Official tools + User plugin tools).
+      // DSH registration order is preserved inside each section.
+      const toolsCardHeaderMatch = matchesQuery(
+        translate('menu.section.tools'),
+        translate('menu.tools.flatDesc'),
+      );
+      const visibleTools = isSearching && !toolsCardHeaderMatch
+        ? candidateTools.filter((tool) => {
+            const tagKey = tool.tag ? `menu.officialToolTag.${tool.tag}` : '';
+            const translatedTag = tagKey ? translate(tagKey) : '';
+            return matchesQuery(tool.name, tool.description, tool.tag, translatedTag);
+          })
+        : candidateTools;
+      const visibleToolGroups = [
+        {
+          key: 'official',
+          titleKey: 'menu.section.officialTools',
+          descKey: 'menu.tools.officialDesc',
+          tools: visibleTools.filter((tool) => Boolean(tool.tag)),
+        },
+        {
+          key: 'user',
+          titleKey: 'menu.section.userTools',
+          descKey: 'menu.tools.userDesc',
+          tools: visibleTools.filter((tool) => !tool.tag),
+        },
+      ].filter((group) => group.tools.length > 0);
+
+      const toolsSectionExpanded = isSearching
+        ? visibleToolGroups.length > 0
+        : Boolean(expandedGroups['section:tools']);
+      const showToolsCard =
+        !isSearching ||
+        toolsCardHeaderMatch ||
+        visibleToolGroups.length > 0;
+      const toolCardChildren = [];
+      if (!isSearching && candidateTools.length === 0) {
+        toolCardChildren.push(
+          h(
+            'p',
+            { key: 'tools-empty', className: 'dsh-host-bridge-empty' },
+            translate('menu.tools.empty'),
+          ),
+        );
+      } else {
+        for (const group of visibleToolGroups) {
+          const title = translate(group.titleKey);
+          const groupKey = `tools:${group.key}`;
+          const expanded = isSearching && !toolsCardHeaderMatch ? true : Boolean(expandedGroups[groupKey]);
+          const enabledCount = group.tools.reduce(
+            (count, tool) => count + (toolsEnabled && !disabledToolSet.has(tool.name) ? 1 : 0),
+            0,
+          );
+          toolCardChildren.push(
+            h(
+              'div',
+              {
+                key: `${groupKey}:head`,
+                className: 'dsh-host-bridge-section-head',
+                'data-sub': 'true',
+                'data-dsh-bridge-section': group.key === 'official' ? 'official-tools' : 'user-tools',
+              },
+              h(
+                'div',
+                { className: 'dsh-host-bridge-cap-body' },
+                h(
+                  'div',
+                  { className: 'dsh-host-bridge-cap-top' },
+                  h('span', { className: 'dsh-host-bridge-section-title' }, title),
+                  h(
+                    'span',
+                    { className: 'dsh-host-bridge-cap-tag' },
+                    translate('menu.class.ratio', {
+                      enabled: enabledCount,
+                      total: group.tools.length,
+                    }),
+                  ),
+                ),
+                h(
+                  'span',
+                  { className: 'dsh-host-bridge-cap-desc' },
+                  translate(group.descKey),
+                ),
+                h(
+                  'div',
+                  { className: 'dsh-host-bridge-cap-meta' },
+                  renderGroupDisclosure(
+                    expanded ? translate('menu.group.hide') : translate('menu.group.show'),
+                    expanded,
+                    () =>
+                      setExpandedGroups((prev) => ({
+                        ...prev,
+                        [groupKey]: !prev[groupKey],
+                      })),
+                    { 'data-dsh-bridge-tools-toggle': group.key },
+                  )
+                ),
+              ),
+              h(
+                'span',
+                { className: 'dsh-host-bridge-cap-switch', 'data-size': 'sm' },
+                h(SwitchControl, {
+                  checked: bridgeActive && group.tools.length > 0 && enabledCount > 0,
+                  disabled: itemsDisabled || group.tools.length === 0,
+                  label: translate('menu.item.switchAria', { name: title }),
+                  onChange: (next) => handleToolGroupToggle(group.tools, next),
+                }),
+              ),
+            ),
+          );
+          if (!expanded) continue;
+          toolCardChildren.push(
+            h(
+              'div',
+              {
+                key: `${groupKey}:list`,
+                className: 'dsh-host-bridge-cap-list',
+                'data-dsh-bridge-tool-list': group.key,
+              },
+              ...group.tools.map((tool) =>
+                renderToolRow(tool, {
+                  checked: toolsEnabled && !disabledToolSet.has(tool.name),
+                  disabled: itemsDisabled,
+                  onToggle: (next) => handleToolToggle(tool.name, next),
+                }),
+              ),
+            ),
+          );
+        }
+      }
+      if (showToolsCard) {
+        sectionCards.push(
+          h(
+            'div',
+            { key: 'tools-card', className: 'dsh-host-bridge-card' },
+            h(
+              'div',
+              {
+                key: 'tools-head',
+                className: 'dsh-host-bridge-section-head',
+                'data-dsh-bridge-section': 'tools',
+              },
+              h(
+                'div',
+                { className: 'dsh-host-bridge-cap-body' },
+                h(
+                  'div',
+                  { className: 'dsh-host-bridge-cap-top' },
+                  h('span', { className: 'dsh-host-bridge-section-title' }, translate('menu.section.tools')),
+                  h(
+                    'span',
+                    { className: 'dsh-host-bridge-cap-tag' },
+                    translate('menu.class.ratio', {
+                      enabled: enabledToolsCount,
+                      total: candidateTools.length,
+                    }),
+                  ),
+                ),
+                h(
+                  'span',
+                  { className: 'dsh-host-bridge-cap-desc' },
+                  translate('menu.tools.flatDesc'),
+                ),
+                visibleToolGroups.length > 0
+                  ? h(
+                      'div',
+                      { className: 'dsh-host-bridge-cap-meta' },
+                      renderGroupDisclosure(
+                        toolsSectionExpanded
+                          ? translate('menu.skills.groupsHide')
+                          : translate('menu.skills.groupsShow'),
+                        toolsSectionExpanded,
+                        () =>
+                          setExpandedGroups((prev) => ({
+                            ...prev,
+                            'section:tools': !prev['section:tools'],
+                          })),
+                        { 'data-dsh-bridge-section-toggle': 'tools' },
+                      ),
+                    )
+                  : null,
+              ),
+              h(
+                'span',
+                { className: 'dsh-host-bridge-cap-switch', 'data-size': 'sm' },
+                h(SwitchControl, {
+                  checked: bridgeActive && candidateTools.length > 0 && enabledToolsCount > 0,
+                  disabled: itemsDisabled || candidateTools.length === 0,
+                  label: translate('menu.item.switchAria', { name: translate('menu.section.tools') }),
+                  onChange: (next) => handleToolsMasterToggle(next),
+                }),
+              ),
+            ),
+            candidateTools.length === 0
+              ? h(
+                  'div',
+                  { className: 'dsh-host-bridge-card-items' },
+                  h('p', { key: 'tools-empty', className: 'dsh-host-bridge-empty' }, translate('menu.tools.empty')),
+                )
+              : toolsSectionExpanded && toolCardChildren.length > 0
+                ? h('div', { className: 'dsh-host-bridge-card-items' }, ...toolCardChildren)
+                : null,
+          ),
+        );
+      }
+
+      const showGlobalSearch = globalEnabled && presetId !== 'minimal';
+      const hasAnySearchResult = Boolean(hostContextSection) || sectionCards.length > 0;
+
+      const capabilitySection = sectionCards.length > 0
+        ? h(
+            React.Fragment,
+            null,
+            h(
+              'div',
+              { className: 'dsh-host-bridge-class-list', 'data-dsh-bridge-class-list': 'true' },
+              ...sectionCards,
+            ),
+          )
+        : null;
 
       const popoverBody = h(
         'div',
@@ -1031,111 +2438,100 @@ window.__ModuleLoader__.load({
         },
         h(
           'div',
-          { className: 'dsh-host-bridge-popover-header' },
+          { className: 'dsh-host-bridge-popover-top' },
           h(
-            'span',
-            { className: 'dsh-host-bridge-popover-title' },
+            'div',
+            { className: 'dsh-host-bridge-popover-header' },
             h(
               'span',
-              { className: 'dsh-host-bridge-hint-icon', 'aria-hidden': 'true' },
-              h(BridgeIcon, { muted }),
-            ),
-            translate('menu.title'),
-          ),
-          h(SwitchControl, {
-            checked: bridgeActive,
-            disabled: toggleDisabled,
-            label: translate('menu.toggle.label'),
-            onChange: handleToggleChange,
-          }),
-        ),
-        h('div', { className: 'dsh-host-bridge-popover-sep', role: 'separator' }),
-        !globalEnabled
-          ? h('p', { className: 'dsh-host-bridge-empty' }, translate('menu.toggle.desc.global_off', params))
-          : presetId === 'minimal'
-            ? h('p', { className: 'dsh-host-bridge-empty' }, translate('menu.toggle.desc.minimal', params))
-            : h(
-                React.Fragment,
-                null,
-                hostContextSection,
-                h('div', { className: 'dsh-host-bridge-popover-sep', role: 'separator' }),
-                h(
-                  'div',
-                  { className: 'dsh-host-bridge-section-head' },
-                  h(
-                    'span',
-                    { className: 'dsh-host-bridge-section-title' },
-                    translate('menu.section.tools'),
-                    h(
-                      'span',
-                      { className: 'dsh-host-bridge-section-count' },
-                      translate('menu.section.count', {
-                        enabled: bridgeActive ? enabledToolsCount : 0,
-                        total: candidateTools.length,
-                      }),
-                    ),
-                  ),
-                  h(
-                    'span',
-                    { className: 'dsh-host-bridge-section-actions' },
-                    h(
-                      'button',
-                      {
-                        type: 'button',
-                        className: 'dsh-host-bridge-link-btn',
-                        disabled: itemsDisabled || candidateTools.length === 0 || enabledToolsCount === candidateTools.length,
-                        onClick: handleSelectAll,
-                      },
-                      translate('menu.action.all'),
-                    ),
-                    h(
-                      'button',
-                      {
-                        type: 'button',
-                        className: 'dsh-host-bridge-link-btn',
-                        disabled: itemsDisabled || candidateTools.length === 0 || enabledToolsCount === 0,
-                        onClick: handleSelectNone,
-                      },
-                      translate('menu.action.none'),
-                    ),
-                  ),
-                ),
-                h(
-                  'div',
-                  {
-                    className: 'dsh-host-bridge-cap-list',
-                    'data-dsh-bridge-cap-list': 'true',
-                  },
-                  planModeActive
-                    ? h('p', { className: 'dsh-host-bridge-empty' }, translate('menu.tools.planMode'))
-                    : null,
-                  ...toolItems,
-                  !supportsMcpServers
-                    ? h(
-                        'p',
-                        { className: 'dsh-host-bridge-empty' },
-                        translate('menu.tools.mcpUnsupported', params),
-                      )
-                    : loadingTools && candidateTools.length === 0
-                      ? h('p', { className: 'dsh-host-bridge-empty' }, translate('menu.tools.loading'))
-                      : sessionTools !== undefined && candidateTools.length === 0
-                        ? h('p', { className: 'dsh-host-bridge-empty' }, translate('menu.tools.empty'))
-                        : null,
-                ),
+              { className: 'dsh-host-bridge-popover-title' },
+              h(
+                'span',
+                { className: 'dsh-host-bridge-hint-icon', 'aria-hidden': 'true' },
+                h(BridgeIcon, { muted }),
               ),
-        errorMessage
-          ? h(
-              'p',
-              { className: 'dsh-host-bridge-popover-error', role: 'alert' },
-              translate('menu.error.updateFailed', { reason: errorMessage }),
-            )
-          : null,
+              translate('menu.title'),
+            ),
+            h(
+              'span',
+              { className: 'dsh-host-bridge-popover-header-actions' },
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'dsh-host-bridge-reset-btn',
+                  'data-dsh-bridge-reset': 'true',
+                  title: translate('menu.action.resetTitle'),
+                  disabled: resetDisabled,
+                  onClick: handleResetDefaults,
+                },
+                translate('menu.action.reset'),
+              ),
+              h(SwitchControl, {
+                checked: bridgeActive,
+                disabled: toggleDisabled,
+                label: translate('menu.toggle.label'),
+                onChange: handleToggleChange,
+              }),
+            ),
+          ),
+          showGlobalSearch
+            ? h(
+                'div',
+                { key: 'tools-search', className: 'dsh-host-bridge-tool-search-row' },
+                h(
+                  'div',
+                  { className: 'dsh-host-bridge-tool-search-wrap' },
+                  h(
+                    'span',
+                    { className: 'dsh-host-bridge-tool-search-icon', 'aria-hidden': 'true' },
+                    h(SearchIcon),
+                  ),
+                  h('input', {
+                    type: 'search',
+                    className: 'dsh-host-bridge-tool-search',
+                    placeholder: translate('menu.tools.searchPlaceholder'),
+                    value: toolsQuery,
+                    'data-dsh-bridge-tools-search': 'true',
+                    onChange: (event) => setToolsQuery(event.target.value),
+                  }),
+                ),
+              )
+            : null,
+        ),
         h(
-          'p',
-          { className: 'dsh-host-bridge-popover-note' },
-          !supportsSystemPromptAppend && (!sessionBridgeEnabled || !hostContextEnabled)
-            ? `${translate('menu.note.nextTurn')} ${translate('menu.note.contextFallback')}`
-            : translate('menu.note.nextTurn'),
+          'div',
+          { className: 'dsh-host-bridge-popover-scroll' },
+          !globalEnabled
+            ? h('p', { className: 'dsh-host-bridge-empty' }, translate('menu.toggle.desc.global_off', params))
+            : presetId === 'minimal'
+              ? h('p', { className: 'dsh-host-bridge-empty' }, translate('menu.toggle.desc.minimal', params))
+              : isSearching && !hasAnySearchResult
+                ? h('p', { key: 'search-empty', className: 'dsh-host-bridge-empty' }, translate('menu.tools.searchEmpty'))
+                : h(
+                    React.Fragment,
+                    null,
+                    hostContextSection,
+                    capabilitySection,
+                  ),
+        ),
+        h(
+          'div',
+          { className: 'dsh-host-bridge-popover-footer' },
+          errorMessage
+            ? h(
+                'p',
+                { className: 'dsh-host-bridge-popover-error', role: 'alert' },
+                translate('menu.error.updateFailed', { reason: errorMessage }),
+              )
+            : null,
+          h(
+            'p',
+            { className: 'dsh-host-bridge-popover-note' },
+            !supportsSystemPromptAppend && (!sessionBridgeEnabled || !hostContextEnabled)
+              ? `${translate('menu.note.nextTurn')} ${translate('menu.note.contextFallback')}`
+              : translate('menu.note.nextTurn'),
+          ),
         ),
       );
 

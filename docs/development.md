@@ -10,7 +10,7 @@
 | [`dsh-hybrid-agent-loop`](../packages/dsh-hybrid-agent-loop) | Core hybrid loop, `ctx.externalAgents` registry, Session V4 synthesis & context handoff |
 | [`dsh-external-agent-providers`](../packages/dsh-external-agent-providers) | Composer engine switcher UI + standalone `./codex`, `./claude`, `./antigravity` drivers & `./runtime-kit` |
 | [`dsh-external-session-import`](../packages/dsh-external-session-import) | Shared import workflow and sidebar UI for registered providers |
-| [`dsh-external-host-bridge`](../packages/dsh-external-host-bridge) | Dynamic `dsh_host` MCP bridge, `<dsh-host-environment>` context & preset status hint UI |
+| [`dsh-external-host-bridge`](../packages/dsh-external-host-bridge) | `dsh_host` host-tool bridge, native skills/MCP delivery, `<dsh-host-environment>` context & preset status hint UI |
 
 ## Local Development & Testing
 

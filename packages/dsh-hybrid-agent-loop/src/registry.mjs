@@ -54,6 +54,109 @@ const CONFIG_SCHEMA_VERSION = 1;
 const CONFIG_FILE_NAME = 'external-agents.json';
 
 /**
+ * Tools that remain visible in the bridge UI but start disabled by default until
+ * opted in per preset (Settings) or per session (Harness Bridge popover).
+ */
+export const DEFAULT_DISABLED_TOOLS = Object.freeze([
+  'create_worktree',
+  'ralph',
+  'ralph-loop',
+  'team_task_create',
+  'team_task_get',
+  'team_task_list',
+  'team_task_update',
+  'web_fetch',
+  'web_search',
+  'workflow',
+]);
+
+/**
+ * Built-in per-provider bridge defaults for host context, native MCP/skills, and DSH host tools.
+ * A persisted override is stored only when it differs from the default.
+ */
+export const DEFAULT_BRIDGE_DEFAULTS = Object.freeze({
+  hostContext: true,
+  historyRecall: true,
+  mcp: true,
+  skills: true,
+  tools: true,
+  disabledSkills: Object.freeze([]),
+  disabledMcpServers: Object.freeze([]),
+  disabledTools: DEFAULT_DISABLED_TOOLS,
+});
+
+const BRIDGE_OVERRIDE_FIELDS = Object.freeze({
+  bridgeHostContext: 'hostContext',
+  bridgeHistoryRecall: 'historyRecall',
+  bridgeMcp: 'mcp',
+  bridgeSkills: 'skills',
+  bridgeTools: 'tools',
+});
+
+const BRIDGE_LIST_OVERRIDE_FIELDS = Object.freeze({
+  bridgeDisabledSkills: 'disabledSkills',
+  bridgeDisabledMcpServers: 'disabledMcpServers',
+  bridgeDisabledTools: 'disabledTools',
+});
+
+const PRESET_BRIDGE_BOOL_KEYS = Object.freeze(['hostContext', 'historyRecall', 'mcp', 'skills', 'tools']);
+const PRESET_BRIDGE_LIST_KEYS = Object.freeze(['disabledSkills', 'disabledMcpServers', 'disabledTools']);
+
+function normalizeStringList(raw) {
+  if (!Array.isArray(raw) || raw.length === 0) return [];
+  const seen = new Set();
+  const out = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+    if (out.length >= 512) break;
+  }
+  out.sort();
+  return out;
+}
+
+const EXPLICIT_CLASS_OVERRIDE_KEYS = new Set(['mcp', 'skills']);
+const EXPLICIT_CLASS_OVERRIDE_FIELDS = new Set(['bridgeMcp', 'bridgeSkills']);
+
+function normalizePresetBridgeOverride(raw, fallbackBase = DEFAULT_BRIDGE_DEFAULTS) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out = {};
+  for (const key of PRESET_BRIDGE_BOOL_KEYS) {
+    if (typeof raw[key] !== 'boolean') continue;
+    if (EXPLICIT_CLASS_OVERRIDE_KEYS.has(key) || raw[key] !== fallbackBase[key]) {
+      out[key] = raw[key];
+    }
+  }
+  for (const key of PRESET_BRIDGE_LIST_KEYS) {
+    if (!Array.isArray(raw[key])) continue;
+    const list = normalizeStringList(raw[key]);
+    const baseList = Array.isArray(fallbackBase[key]) ? fallbackBase[key] : [];
+    const same = list.length === baseList.length && list.every((v, i) => v === baseList[i]);
+    if (!same) {
+      out[key] = list;
+    }
+  }
+  return out;
+}
+
+function normalizePresetBridgeMap(raw, fallbackBase = DEFAULT_BRIDGE_DEFAULTS) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const byPreset = {};
+  for (const [presetId, entry] of Object.entries(raw)) {
+    const id = typeof presetId === 'string' ? presetId.trim() : '';
+    if (!id) continue;
+    const normalized = normalizePresetBridgeOverride(entry, fallbackBase);
+    if (Object.keys(normalized).length > 0) {
+      byPreset[id] = normalized;
+    }
+  }
+  return Object.keys(byPreset).length > 0 ? byPreset : undefined;
+}
+
+/**
  * Sanitize one persisted provider override entry.
  * @param {any} raw
  */
@@ -68,6 +171,34 @@ function normalizeProviderOverride(raw) {
   if (typeof raw.exposeUnavailable === 'boolean') {
     entry.exposeUnavailable = raw.exposeUnavailable;
   }
+  for (const [field, classId] of Object.entries(BRIDGE_OVERRIDE_FIELDS)) {
+    if (typeof raw[field] === 'boolean') {
+      if (EXPLICIT_CLASS_OVERRIDE_FIELDS.has(field) || raw[field] !== DEFAULT_BRIDGE_DEFAULTS[classId]) {
+        entry[field] = raw[field];
+      }
+      else delete entry[field];
+    }
+  }
+  for (const field of Object.keys(BRIDGE_LIST_OVERRIDE_FIELDS)) {
+    if (Array.isArray(raw[field])) {
+      const normalized = normalizeStringList(raw[field]);
+      const key = BRIDGE_LIST_OVERRIDE_FIELDS[field];
+      const defaultList = DEFAULT_BRIDGE_DEFAULTS[key] || [];
+      const same = normalized.length === defaultList.length && normalized.every((v, i) => v === defaultList[i]);
+      if (!same) entry[field] = normalized;
+      else delete entry[field];
+    }
+  }
+  const baseDefaults = {};
+  for (const [field, key] of Object.entries(BRIDGE_OVERRIDE_FIELDS)) {
+    baseDefaults[key] = typeof entry[field] === 'boolean' ? entry[field] : DEFAULT_BRIDGE_DEFAULTS[key];
+  }
+  for (const [field, key] of Object.entries(BRIDGE_LIST_OVERRIDE_FIELDS)) {
+    baseDefaults[key] = Array.isArray(entry[field]) ? entry[field] : [...DEFAULT_BRIDGE_DEFAULTS[key]];
+  }
+  const rawByPreset = raw.bridgeByPreset ?? raw.byPreset;
+  const byPreset = normalizePresetBridgeMap(rawByPreset, baseDefaults);
+  if (byPreset) entry.bridgeByPreset = byPreset;
   return entry;
 }
 
@@ -229,6 +360,7 @@ export function normalizeCapabilities(rawCapabilities) {
     forkAtTurn: Boolean(cap.forkAtTurn),
     steer: Boolean(cap.steer),
     mcpServers: Boolean(cap.mcpServers),
+    skills: Boolean(cap.skills),
     reasoningEffort: Boolean(cap.reasoningEffort),
     systemPromptAppend: Boolean(cap.systemPromptAppend),
     permissions: Object.freeze(
@@ -419,6 +551,100 @@ class DriverRecord {
       : this.baseBinaryPath;
   }
 
+  /**
+   * Effective bridge defaults for this provider, with built-in defaults filled in.
+   * When `presetId` is supplied, merges that preset's overrides on top of the
+   * provider's top-level fallback defaults (backward compatible with flat configs).
+   * When omitted, returns the top-level defaults plus `byPreset` (when present).
+   * @param {string} [presetId]
+   */
+  effectiveBridgeDefaults(presetId) {
+    const defaults = {};
+    for (const [field, classId] of Object.entries(BRIDGE_OVERRIDE_FIELDS)) {
+      defaults[classId] = typeof this.override[field] === 'boolean'
+        ? this.override[field]
+        : DEFAULT_BRIDGE_DEFAULTS[classId];
+    }
+    for (const [field, key] of Object.entries(BRIDGE_LIST_OVERRIDE_FIELDS)) {
+      defaults[key] = Array.isArray(this.override[field])
+        ? [...this.override[field]]
+        : [...DEFAULT_BRIDGE_DEFAULTS[key]];
+    }
+    const byPresetMap = this.override.bridgeByPreset;
+    if (typeof presetId === 'string' && presetId.trim()) {
+      const presetOverride = byPresetMap?.[presetId.trim()];
+      if (presetOverride && typeof presetOverride === 'object') {
+        for (const key of PRESET_BRIDGE_BOOL_KEYS) {
+          if (typeof presetOverride[key] === 'boolean') defaults[key] = presetOverride[key];
+        }
+        for (const key of PRESET_BRIDGE_LIST_KEYS) {
+          if (Array.isArray(presetOverride[key])) defaults[key] = [...presetOverride[key]];
+        }
+      }
+      return defaults;
+    }
+    if (byPresetMap && typeof byPresetMap === 'object' && Object.keys(byPresetMap).length > 0) {
+      const resolvedByPreset = {};
+      for (const [pid, presetOverride] of Object.entries(byPresetMap)) {
+        const merged = {
+          ...defaults,
+          disabledSkills: [...defaults.disabledSkills],
+          disabledMcpServers: [...defaults.disabledMcpServers],
+          disabledTools: [...defaults.disabledTools],
+        };
+        for (const key of PRESET_BRIDGE_BOOL_KEYS) {
+          if (typeof presetOverride[key] === 'boolean') merged[key] = presetOverride[key];
+        }
+        for (const key of PRESET_BRIDGE_LIST_KEYS) {
+          if (Array.isArray(presetOverride[key])) merged[key] = [...presetOverride[key]];
+        }
+        resolvedByPreset[pid] = merged;
+      }
+      defaults.byPreset = resolvedByPreset;
+    }
+    return defaults;
+  }
+
+  /**
+   * Summary of explicit class-level overrides across provider & presets for Settings UI baseline resolution.
+   */
+  explicitBridgeClassSummary() {
+    const summary = {};
+    if (typeof this.override.bridgeMcp === 'boolean') summary.mcp = this.override.bridgeMcp;
+    if (typeof this.override.bridgeSkills === 'boolean') summary.skills = this.override.bridgeSkills;
+    const byPresetMap = this.override.bridgeByPreset;
+    if (byPresetMap && typeof byPresetMap === 'object') {
+      const explicitByPreset = {};
+      for (const [pid, presetOverride] of Object.entries(byPresetMap)) {
+        const presetExplicit = {};
+        if (typeof presetOverride?.mcp === 'boolean') presetExplicit.mcp = presetOverride.mcp;
+        if (typeof presetOverride?.skills === 'boolean') presetExplicit.skills = presetOverride.skills;
+        if (Object.keys(presetExplicit).length > 0) explicitByPreset[pid] = presetExplicit;
+      }
+      if (Object.keys(explicitByPreset).length > 0) summary.byPreset = explicitByPreset;
+    }
+    return Object.keys(summary).length > 0 ? summary : undefined;
+  }
+
+  /**
+   * Return explicit provider/preset overrides for class-level switches (`mcp`, `skills`)
+   * so callers can distinguish an explicit `true` from an inherited built-in default.
+   * @param {string} [presetId]
+   */
+  explicitBridgeClassOverrides(presetId) {
+    const overrides = {};
+    if (typeof this.override.bridgeMcp === 'boolean') overrides.mcp = this.override.bridgeMcp;
+    if (typeof this.override.bridgeSkills === 'boolean') overrides.skills = this.override.bridgeSkills;
+    if (typeof presetId === 'string' && presetId.trim()) {
+      const presetOverride = this.override.bridgeByPreset?.[presetId.trim()];
+      if (presetOverride && typeof presetOverride === 'object') {
+        if (typeof presetOverride.mcp === 'boolean') overrides.mcp = presetOverride.mcp;
+        if (typeof presetOverride.skills === 'boolean') overrides.skills = presetOverride.skills;
+      }
+    }
+    return Object.keys(overrides).length > 0 ? overrides : undefined;
+  }
+
   supportsBinaryPathOverride() {
     return typeof this.driver.setBinaryPath === 'function';
   }
@@ -559,6 +785,10 @@ class DriverRecord {
       configuredBinaryPath: this.configuredBinaryPath(),
       supportsBinaryPathOverride: this.supportsBinaryPathOverride(),
       exposeUnavailable: this.effectiveExposeUnavailable(),
+      bridgeDefaults: this.effectiveBridgeDefaults(),
+      ...(this.explicitBridgeClassSummary()
+        ? { bridgeExplicitClassOverrides: this.explicitBridgeClassSummary() }
+        : {}),
       hasOverride: Object.keys(this.override || {}).length > 0,
       refreshing: this.isRefreshing(),
       capabilities: {
@@ -567,6 +797,7 @@ class DriverRecord {
         forkAtTurn: capabilities.forkAtTurn,
         steer: capabilities.steer,
         mcpServers: capabilities.mcpServers,
+        skills: capabilities.skills,
         reasoningEffort: capabilities.reasoningEffort,
         systemPromptAppend: capabilities.systemPromptAppend,
         permissions: [...capabilities.permissions],
@@ -881,6 +1112,57 @@ export class ExternalAgentsService extends Service {
             }
             patch.exposeUnavailable = body.exposeUnavailable;
           }
+          for (const field of Object.keys(BRIDGE_OVERRIDE_FIELDS)) {
+            if (!(field in body)) continue;
+            if (typeof body[field] !== 'boolean') {
+              return Response.json({ error: `${field} must be a boolean` }, { status: 400 });
+            }
+            patch[field] = body[field];
+          }
+          for (const field of Object.keys(BRIDGE_LIST_OVERRIDE_FIELDS)) {
+            if (!(field in body)) continue;
+            if (
+              !Array.isArray(body[field]) ||
+              body[field].length > 512 ||
+              body[field].some((item) => typeof item !== 'string')
+            ) {
+              return Response.json(
+                { error: `${field} must be an array of strings (max 512 items)` },
+                { status: 400 },
+              );
+            }
+            patch[field] = body[field];
+          }
+          if ('bridgeByPreset' in body) {
+            if (!body.bridgeByPreset || typeof body.bridgeByPreset !== 'object' || Array.isArray(body.bridgeByPreset)) {
+              return Response.json({ error: 'bridgeByPreset must be an object keyed by presetId' }, { status: 400 });
+            }
+            for (const [presetId, entry] of Object.entries(body.bridgeByPreset)) {
+              if (!presetId.trim()) {
+                return Response.json({ error: 'bridgeByPreset keys must be non-empty strings' }, { status: 400 });
+              }
+              if (entry === null) continue;
+              if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+                return Response.json({ error: `bridgeByPreset.${presetId} must be an object or null` }, { status: 400 });
+              }
+              for (const key of PRESET_BRIDGE_BOOL_KEYS) {
+                if (key in entry && entry[key] !== null && typeof entry[key] !== 'boolean') {
+                  return Response.json({ error: `bridgeByPreset.${presetId}.${key} must be a boolean or null` }, { status: 400 });
+                }
+              }
+              for (const key of PRESET_BRIDGE_LIST_KEYS) {
+                if (key in entry && entry[key] !== null) {
+                  if (!Array.isArray(entry[key]) || entry[key].length > 512 || entry[key].some((v) => typeof v !== 'string')) {
+                    return Response.json(
+                      { error: `bridgeByPreset.${presetId}.${key} must be an array of strings (max 512 items) or null` },
+                      { status: 400 },
+                    );
+                  }
+                }
+              }
+            }
+            patch.bridgeByPreset = body.bridgeByPreset;
+          }
           try {
             const updated = this.updateDriverConfig(driverId, patch);
             const drivers = this.listDrivers();
@@ -921,6 +1203,26 @@ export class ExternalAgentsService extends Service {
 
   getProviderOverrides() {
     return structuredClone(this.providerOverrides);
+  }
+
+  /**
+   * Effective bridge defaults for one provider route (used by the host bridge).
+   * @param {string | undefined} providerId
+   * @param {string | undefined} [presetId]
+   */
+  getBridgeDefaults(providerId, presetId) {
+    if (typeof providerId !== 'string' || !providerId) return undefined;
+    return this.driversByProvider.get(providerId)?.effectiveBridgeDefaults(presetId);
+  }
+
+  /**
+   * Read explicit class-level bridge overrides (`mcp`, `skills`) configured for `providerId` / `presetId`.
+   * @param {string | undefined} providerId
+   * @param {string | undefined} [presetId]
+   */
+  getExplicitBridgeClassOverrides(providerId, presetId) {
+    if (typeof providerId !== 'string' || !providerId) return undefined;
+    return this.driversByProvider.get(providerId)?.explicitBridgeClassOverrides(presetId);
   }
 
   /**
@@ -999,7 +1301,7 @@ export class ExternalAgentsService extends Service {
    * Update persisted runtime settings for one registered driver and apply them live.
    *
    * @param {string} driverId
-   * @param {{ enabled?: boolean; binaryPath?: string; exposeUnavailable?: boolean }} patch
+   * @param {{ enabled?: boolean; binaryPath?: string; exposeUnavailable?: boolean; bridgeMcp?: boolean; bridgeSkills?: boolean }} patch
    */
   updateDriverConfig(driverId, patch = {}) {
     const record = this.driversById.get(driverId);
@@ -1015,7 +1317,8 @@ export class ExternalAgentsService extends Service {
           display: this.displaySettings,
           handoff: this.handoffSettings,
         };
-    const current = patch.reset === true ? {} : { ...stored.providers[driverId] };
+    const current =
+      patch.reset === true ? {} : normalizeProviderOverride({ ...stored.providers[driverId] });
 
     if (patch.reset !== true) {
       if (typeof patch.enabled === 'boolean') {
@@ -1033,6 +1336,47 @@ export class ExternalAgentsService extends Service {
       if (typeof patch.exposeUnavailable === 'boolean') {
         if (patch.exposeUnavailable === record.baseExposeUnavailable) delete current.exposeUnavailable;
         else current.exposeUnavailable = patch.exposeUnavailable;
+      }
+      for (const [field, classId] of Object.entries(BRIDGE_OVERRIDE_FIELDS)) {
+        if (typeof patch[field] !== 'boolean') continue;
+        if (!EXPLICIT_CLASS_OVERRIDE_FIELDS.has(field) && patch[field] === DEFAULT_BRIDGE_DEFAULTS[classId]) delete current[field];
+        else current[field] = patch[field];
+      }
+      for (const field of Object.keys(BRIDGE_LIST_OVERRIDE_FIELDS)) {
+        if (!Array.isArray(patch[field])) continue;
+        const normalized = normalizeStringList(patch[field]);
+        const key = BRIDGE_LIST_OVERRIDE_FIELDS[field];
+        const defaultList = DEFAULT_BRIDGE_DEFAULTS[key] || [];
+        const same = normalized.length === defaultList.length && normalized.every((v, i) => v === defaultList[i]);
+        if (same) delete current[field];
+        else current[field] = normalized;
+      }
+      if (patch.bridgeByPreset && typeof patch.bridgeByPreset === 'object' && !Array.isArray(patch.bridgeByPreset)) {
+        const baseDefaults = {};
+        for (const [field, key] of Object.entries(BRIDGE_OVERRIDE_FIELDS)) {
+          baseDefaults[key] = typeof current[field] === 'boolean' ? current[field] : DEFAULT_BRIDGE_DEFAULTS[key];
+        }
+        for (const [field, key] of Object.entries(BRIDGE_LIST_OVERRIDE_FIELDS)) {
+          baseDefaults[key] = Array.isArray(current[field]) ? current[field] : [...DEFAULT_BRIDGE_DEFAULTS[key]];
+        }
+        const nextByPreset = { ...(current.bridgeByPreset || {}) };
+        for (const [rawId, entry] of Object.entries(patch.bridgeByPreset)) {
+          const presetId = typeof rawId === 'string' ? rawId.trim() : '';
+          if (!presetId) continue;
+          if (entry === null) {
+            delete nextByPreset[presetId];
+            continue;
+          }
+          const merged = { ...(nextByPreset[presetId] || {}), ...entry };
+          for (const [k, v] of Object.entries(entry)) {
+            if (v === null) delete merged[k];
+          }
+          const normalizedEntry = normalizePresetBridgeOverride(merged, baseDefaults);
+          if (Object.keys(normalizedEntry).length > 0) nextByPreset[presetId] = normalizedEntry;
+          else delete nextByPreset[presetId];
+        }
+        if (Object.keys(nextByPreset).length > 0) current.bridgeByPreset = nextByPreset;
+        else delete current.bridgeByPreset;
       }
     }
 
@@ -1347,8 +1691,10 @@ export class ExternalAgentsService extends Service {
    * @param {{ sessionId: string; driver: any; permission: string; cwd: string; signal: AbortSignal; isResuming?: boolean; agentPresetId?: string | null; planMode?: boolean }} info
    */
   async prepareTurnContributions(info) {
-    /** @type {Record<string, { command: string; args: string[]; env?: Record<string, string> }>} */
+    /** @type {Record<string, any>} */
     const mcpServers = {};
+    /** @type {Array<any>} */
+    const skills = [];
     /** @type {Record<string, string>} */
     const env = {};
     /** @type {string[]} */
@@ -1375,14 +1721,61 @@ export class ExternalAgentsService extends Service {
         if (typeof name !== 'string' || !name) {
           throw new TypeError('addMcpServer: name must be a non-empty string');
         }
-        if (!serverConfig || typeof serverConfig.command !== 'string') {
-          throw new TypeError('addMcpServer: serverConfig.command must be a string');
+        if (!serverConfig || typeof serverConfig !== 'object') {
+          throw new TypeError('addMcpServer: serverConfig must be an object');
         }
-        mcpServers[name] = {
-          command: serverConfig.command,
-          args: Array.isArray(serverConfig.args) ? [...serverConfig.args] : [],
-          env: serverConfig.env && typeof serverConfig.env === 'object' ? { ...serverConfig.env } : {},
+        const transport = serverConfig.transport === 'streamable-http' ? 'streamable-http' : 'stdio';
+        if (transport === 'stdio') {
+          if (typeof serverConfig.command !== 'string' || !serverConfig.command) {
+            throw new TypeError('addMcpServer: stdio serverConfig.command must be a non-empty string');
+          }
+          mcpServers[name] = {
+            transport: 'stdio',
+            command: serverConfig.command,
+            args: Array.isArray(serverConfig.args) ? [...serverConfig.args] : [],
+            env: serverConfig.env && typeof serverConfig.env === 'object' ? { ...serverConfig.env } : {},
+            ...(typeof serverConfig.cwd === 'string' && serverConfig.cwd
+              ? { cwd: serverConfig.cwd }
+              : {}),
+          };
+        } else {
+          if (typeof serverConfig.url !== 'string' || !serverConfig.url) {
+            throw new TypeError('addMcpServer: streamable-http serverConfig.url must be a non-empty string');
+          }
+          mcpServers[name] = {
+            transport: 'streamable-http',
+            url: serverConfig.url,
+            headers:
+              serverConfig.headers && typeof serverConfig.headers === 'object'
+                ? { ...serverConfig.headers }
+                : {},
+          };
+        }
+      },
+      addSkill(skill) {
+        if (!skill || typeof skill !== 'object') {
+          throw new TypeError('addSkill: skill must be an object');
+        }
+        if (typeof skill.name !== 'string' || !skill.name) {
+          throw new TypeError('addSkill: skill.name must be a non-empty string');
+        }
+        if (typeof skill.content !== 'string') {
+          throw new TypeError('addSkill: skill.content must be a string');
+        }
+        const normalized = {
+          name: skill.name,
+          description: typeof skill.description === 'string' ? skill.description : '',
+          content: skill.content,
+          ...(typeof skill.whenToUse === 'string' && skill.whenToUse
+            ? { whenToUse: skill.whenToUse }
+            : {}),
+          ...(typeof skill.provider === 'string' && skill.provider ? { provider: skill.provider } : {}),
+          ...(typeof skill.source === 'string' && skill.source ? { source: skill.source } : {}),
+          ...(skill.resourceBase && typeof skill.resourceBase === 'object'
+            ? { resourceBase: skill.resourceBase }
+            : {}),
         };
+        skills.push(normalized);
       },
       addEnv(key, value) {
         if (typeof key !== 'string' || !key) return;
@@ -1424,6 +1817,7 @@ export class ExternalAgentsService extends Service {
 
     return {
       mcpServers,
+      skills,
       env,
       promptPrefixes,
       systemPromptAppends,

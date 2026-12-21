@@ -699,7 +699,7 @@ test('DSH web-app bridges PTC tools and imports provider history through the bun
 
       assert.ok(captured, 'mock driver should have queried dsh_host');
       assert.equal(captured.tools.includes('schedule_list'), true);
-      assert.equal(captured.tools.includes('skill'), true);
+      assert.equal(captured.tools.includes('skill'), false);
       assert.equal(captured.tools.includes('run_code'), false);
       assert.equal(captured.scheduleResult?.isError ?? false, false);
       assert.match(captured.scheduleResult?.content?.[0]?.text || '', /"items":\[\]/);

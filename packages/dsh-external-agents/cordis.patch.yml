@@ -54,6 +54,5 @@
       disabled: *pending
       config:
         enabled: true
-        bridgeWebTools: false
         bridgeMcpTools: true
-        bridgeSubagentTools: true
+        bridgeSkills: true

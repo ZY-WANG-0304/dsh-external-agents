@@ -8,6 +8,7 @@ import { execFile } from 'node:child_process';
 import { readFileSync, statSync } from 'node:fs';
 import { delimiter } from 'node:path';
 import { acpActivity } from '../activity.mjs';
+import { createAntigravitySkillHome, removeSkillRoot } from '../skill-delivery.mjs';
 import { findBinaryExecutable, searchPaths, spawnJsonLineProcess } from '../runtime-kit.mjs';
 
 const DEFAULT_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
@@ -215,6 +216,7 @@ export function createAntigravityDriver(options = {}) {
       forkAtTurn: false,
       steer: false,
       mcpServers: true,
+      skills: true,
       reasoningEffort: true,
       systemPromptAppend: true,
       permissions: ['readOnly', 'default', 'full'],
@@ -245,10 +247,14 @@ export function createAntigravityDriver(options = {}) {
 
       let loadingHistory = false;
       const isPlanMode = Boolean(input.planMode);
+      let skillHome = null;
+      if (Array.isArray(input.skills) && input.skills.length > 0) {
+        skillHome = createAntigravitySkillHome(input.skills);
+      }
 
       const proc = spawnJsonLineProcess({
         binary,
-        args: ['acp'],
+        args: skillHome ? ['acp', '--gemini-dir', skillHome] : ['acp'],
         cwd: input.cwd,
         env: input.env,
         signal: input.signal,
@@ -322,15 +328,28 @@ export function createAntigravityDriver(options = {}) {
         if (input.mcpServers && typeof input.mcpServers === 'object') {
           for (const [name, server] of Object.entries(input.mcpServers)) {
             if (isPlanMode && name !== HOST_MCP_SERVER_NAME) continue;
-            mcpServers.push({
-              name,
-              command: server.command,
-              args: server.args || [],
-              env: Object.entries(server.env || {}).map(([envName, value]) => ({
-                name: envName,
-                value: String(value),
-              })),
-            });
+            if (!server || typeof server !== 'object') continue;
+            if (server.transport === 'streamable-http' || (typeof server.url === 'string' && server.url)) {
+              mcpServers.push({
+                name,
+                type: 'http',
+                url: String(server.url || ''),
+                ...(server.headers && typeof server.headers === 'object'
+                  ? { headers: { ...server.headers } }
+                  : {}),
+              });
+            } else {
+              mcpServers.push({
+                name,
+                command: server.command,
+                args: server.args || [],
+                env: Object.entries(server.env || {}).map(([envName, value]) => ({
+                  name: envName,
+                  value: String(value),
+                })),
+                ...(typeof server.cwd === 'string' && server.cwd ? { cwd: server.cwd } : {}),
+              });
+            }
           }
         }
         const systemPromptAppend =
@@ -459,7 +478,7 @@ export function createAntigravityDriver(options = {}) {
         proc.complete();
       })();
 
-      const done = Promise.all([bootTurn, proc.done]).then(() => undefined);
+      const done = Promise.all([bootTurn, proc.done]).finally(() => removeSkillRoot(skillHome));
       bootTurn.catch((err) => proc.fail(err));
 
       return { done };

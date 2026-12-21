@@ -9,6 +9,7 @@ import { homedir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { codexActivity } from '../activity.mjs';
+import { createSkillRoot, removeSkillRoot } from '../skill-delivery.mjs';
 import {
   findBinaryExecutable,
   searchPaths,
@@ -213,6 +214,7 @@ export function createCodexDriver(options = {}) {
       forkAtTurn: true,
       steer: true,
       mcpServers: true,
+      skills: true,
       reasoningEffort: true,
       systemPromptAppend: true,
       permissions: ['readOnly', 'default', 'full'],
@@ -250,6 +252,10 @@ export function createCodexDriver(options = {}) {
       let activeTurnId = null;
       let bootFinished = false;
       let completedBeforeBoot = false;
+      let skillRoot = null;
+      if (Array.isArray(input.skills) && input.skills.length > 0) {
+        skillRoot = createSkillRoot(input.skills);
+      }
 
       const proc = spawnJsonLineProcess({
         binary,
@@ -390,12 +396,39 @@ export function createCodexDriver(options = {}) {
           capabilities: { experimentalApi: true },
         });
         proc.writeLine({ method: 'initialized' });
+        if (skillRoot) {
+          try {
+            await proc.rpc('skills/extraRoots/set', { extraRoots: [skillRoot] });
+          } catch (error) {
+            sink.emit({
+              type: 'notice',
+              text: `DSH skills could not be registered with this Codex version: ${
+                error instanceof Error ? error.message : String(error)
+              }`,
+            });
+          }
+        }
 
         const mcpConfig = {};
         if (input.mcpServers && typeof input.mcpServers === 'object') {
           for (const [name, server] of Object.entries(input.mcpServers)) {
             if (isPlanMode && name !== HOST_MCP_SERVER_NAME) continue;
-            mcpConfig[`mcp_servers.${name}`] = server;
+            if (!server || typeof server !== 'object') continue;
+            if (server.transport === 'streamable-http' || (typeof server.url === 'string' && server.url)) {
+              mcpConfig[`mcp_servers.${name}`] = {
+                url: String(server.url || ''),
+                ...(server.headers && typeof server.headers === 'object'
+                  ? { http_headers: { ...server.headers } }
+                  : {}),
+              };
+            } else {
+              mcpConfig[`mcp_servers.${name}`] = {
+                command: String(server.command || ''),
+                args: Array.isArray(server.args) ? server.args : [],
+                env: server.env && typeof server.env === 'object' ? { ...server.env } : {},
+                ...(typeof server.cwd === 'string' && server.cwd ? { cwd: server.cwd } : {}),
+              };
+            }
           }
         }
         const instructionParts = [];
@@ -474,7 +507,7 @@ export function createCodexDriver(options = {}) {
         }
       })();
 
-      const done = Promise.all([bootTurn, proc.done]).then(() => undefined);
+      const done = Promise.all([bootTurn, proc.done]).finally(() => removeSkillRoot(skillRoot));
       bootTurn.catch((err) => proc.fail(err));
 
       return {

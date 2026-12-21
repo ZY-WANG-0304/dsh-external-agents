@@ -43,7 +43,7 @@ DSH passes conversation context to the next engine. Each CLI can keep its own na
 
 ## Configure agents
 
-Open **Settings → External Agents** to enable a driver, set its executable path, or refresh its models. Drag a card to change its position in the engine selector and model list. If the CLI is missing, install it or use **Configure** to set the absolute path.
+Open **Settings → External Agents** to enable a driver, set its executable path, or refresh its models. Each provider card also sets default delivery for native MCP and skills. Drag a card to change its position in the engine selector and model list. If the CLI is missing, install it or use **Configure** to set the absolute path.
 
 ### Reply badges
 
@@ -55,9 +55,15 @@ The reply badge uses the saved `assistant/message.source`. Replies without a rec
 
 ## Choose host tools
 
-Open **Harness Bridge** in the composer. Use **View content** to inspect the workspace, skills, and preset guidance. You can disable host context separately from tools, turn off individual tools, or disable the bridge for the session. The next turn uses your choices.
+Open **Harness Bridge** in the composer. Use **View content** to inspect the workspace and preset guidance. The menu follows DSH's own split:
 
-Drivers without per-turn MCP support can receive host context only. Minimal mode omits bridged tools. In Plan Mode, only read-only tools are available. DSH still applies its approval policy to each tool call.
+- **Skills** — DSH skills, grouped by DSH skill provider. Sources (`project-*`, `user-*`, `custom`, `bundled`) are per-skill tags, not a second grouping level. The section switch controls whether skills are passed, and each provider group and skill can be switched off. The provider loads them through its own native skill mechanism; the DSH `skill` tool is not exposed. For host tools that are admitted only after a DSH skill load (such as Office), the bridge performs the DSH-side activation internally once per agent.
+- **MCP** — DSH MCP servers, switched at server level. Each server row can expand to list the DSH-visible interfaces; the interfaces themselves have no switches. The server configuration is handed to the provider's own MCP client. Individual MCP tools are not proxied, so per-tool MCP switches and DSH-side MCP approvals do not apply. Servers that need DSH-managed credentials are shown as unavailable.
+- **Official tools** and **User plugin tools** — separate top-level sections, each collapsed by default with its own section switch and per-tool switches; use the shared search box to filter. Tools from officially preinstalled DSH packages carry curated Chinese/English family labels; tools from user-installed plugins are intentionally untagged because DSH does not expose their owner. Both sections preserve DSH registration order. Subagents and web tools are ordinary host tools here, not groups. Skills and MCP tools are never listed again.
+
+Host context can be disabled separately, or the whole bridge can be closed. The next turn uses your choices; provider defaults fill in MCP and skills you have not switched. In Plan mode, native MCP is not passed and only read-only host tools remain. DSH's approval policy applies to `dsh_host` host tool calls; native MCP calls use the provider's own approval model.
+
+Drivers without per-turn MCP support can receive host context only (and native skills where supported). Minimal mode omits bridged tools.
 
 ### PTC mode
 
@@ -75,7 +81,7 @@ The table assumes the bridge is enabled and the preset exposes host tools.
 | **Workspace write** (`workspace-write` + `ask`) | `sandbox: workspace-write`, ask via DSH | `--permission-mode acceptEdits` | `accept-edits` mode | Enabled |
 | **Full access** (`danger-full-access` + `never`) | `sandbox: danger-full-access`, `never` | `--permission-mode bypassPermissions` | Auto-allow | Enabled |
 | **Auto review** *(experimental)* | Explicitly rejected (never silently escalated) | Explicitly rejected | Explicitly rejected | — |
-| **Plan Mode** *(orthogonal toggle)* | `read-only` + `collaborationMode: plan` | `--permission-mode plan` + readonly allowlist | `plan` mode + deny mutations | Read-only host tools (`skill`, `cordis_inspect_*`, `session_*`, …) |
+| **Plan Mode** *(orthogonal toggle)* | `read-only` + `collaborationMode: plan` | `--permission-mode plan` + readonly allowlist | `plan` mode + deny mutations | Read-only host tools (`cordis_inspect_*`, `session_*`, …); native MCP not passed |
 
 ## Import sessions
 

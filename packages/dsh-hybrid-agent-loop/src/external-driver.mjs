@@ -993,6 +993,7 @@ export async function executeExternalCliTurn(params) {
           ...(forkFromId ? { forkFromSessionId: forkFromId } : {}),
           ...(forkTurnId ? { forkAtTurnId: forkTurnId } : {}),
           mcpServers: contributions.mcpServers,
+          skills: contributions.skills,
           env: contributions.env,
           signal,
         },
