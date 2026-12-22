@@ -1,4 +1,3 @@
-import { agentCarrier } from '@deepseek-ai/dsh-agent';
 import { executeExternalCliTurn, readCliBinding } from './external-driver.mjs';
 export { CliInputError, CliPermissionError } from './external-driver.mjs';
 
@@ -22,8 +21,18 @@ export function selectTurnRoute(agent, current, route) {
   return route;
 }
 
+export function takeLiveAdmission(route, claimed, step) {
+  const admission = route.liveAdmission;
+  if (!admission) return;
+  delete route.liveAdmission;
+  if (!claimed.includes(admission.message)) return;
+  if ('error' in admission) throw admission.error;
+  if (admission.decision.kind === 'reject') return admission.decision;
+  if (claimed.length === 1 && admission.step === step && admission.eligibleNow()) return admission.decision;
+}
+
 export function executionHost(params, StreamAttempt) {
-  const { agent, turn, session, nextAttempt, nextRevision, dispatch } = params;
+  const { agent, turn, session, nextAttempt, nextRevision, dispatch, selection, route } = params;
   return {
     pendingClaim: () => agent.inbox.readState().claim.pending,
     markFailed() { agent.phase.externalFailed = true; },
@@ -32,8 +41,27 @@ export function executionHost(params, StreamAttempt) {
     live: {
       lifetime: agent.lifetimeSignal,
       head: () => agent.inbox.nextStep[0],
-      canOffer: () => !agent.loopCtx.events.dispatch('waterfall', [agentCarrier(agent), 'agent/pre-step']).length,
-      acknowledge: message => agent.inbox.acknowledgeLive(message, turn),
+      async admit(message, signal, eligibleNow) {
+        const step = agent.phase.step + 1;
+        const messages = [message];
+        let decision;
+        try {
+          decision = await dispatch.waterfall('agent/pre-step', {
+            turn, step, signal, messages, modelSelection: selection,
+          }, async () => ({ kind: 'enter', messages }));
+        } catch (error) {
+          if (!signal.aborted && agent.inbox.nextStep[0] === message) route.liveAdmission = { message, error };
+          return false;
+        }
+        if (signal.aborted || agent.inbox.nextStep[0] !== message) return false;
+        route.liveAdmission = { message, decision, step, eligibleNow };
+        return step === agent.phase.step + 1 && decision.kind === 'enter' && !decision.startsRequestSeries &&
+          decision.messages.length === 1 && decision.messages[0] === message;
+      },
+      acknowledge(message) {
+        delete route.liveAdmission;
+        agent.inbox.acknowledgeLive(message, turn);
+      },
       onDiscard: schedule => agent.ctx.on('agent/inbox/discarded', ({ agent: owner }) => {
         if (owner === agent) schedule();
       }),
@@ -44,6 +72,7 @@ export function executionHost(params, StreamAttempt) {
 
 export async function executeSelectedTurn(agent, route, turn, signal, claimedMessages, step, StreamAttempt) {
   const params = {
+    route,
     expectedDriver: route.driver,
     ctx: agent.loopCtx,
     agent,

@@ -35,7 +35,7 @@ Paths without a package prefix refer to `dsh-hybrid-agent-loop/src`.
 | `dsh-agent-loop` phase, wake, cancel, turn and step ordering | `loop.mjs` inline native path; `compatibility.mjs` failure latch | native-diff, rc1 |
 | Inbox claim, splice, recovery and synchronous insert events | `loop.mjs` projection, `compatibility.mjs` live delivery | native-diff, rc1 JSONL + SQLite |
 | `dsh-agent` AgentModel.current, modelSelectionProjectionDefinition pending/lastUsed | `compatibility.mjs` selectTurnRoute, Host Bridge `host-context.mjs` | native-diff, turn route |
-| `agent/pre-step` waterfall, `agent/turn-stopping` serial, Cordis dispatch | `loop.mjs`, `compatibility.mjs` canOffer | turn route, rc1 |
+| `agent/pre-step` waterfall, `agent/turn-stopping` serial, Cordis dispatch | `loop.mjs`, `compatibility.mjs` live.admit and takeLiveAdmission | turn route, live admission, rc1 |
 | AssistantStreamAttempt constructor, attempt counter, revision, requestHeaderLogged and requestSurfaceGeneration | `compatibility.mjs` executionHost and executeSelectedTurn; `loop.mjs` supplies class | rc1, native-diff |
 | `dsh-session-store` surface nodes, deriveEventMessage, request/header and plugin records | `history.mjs`, `binding-store.mjs`, `session-projection.mjs` | rc1, bundle-boot |
 | `dsh-session` ToolCallRecovery, V4 assistant/attempt and `dsh-token-meter` replacement rules | `session-projection.mjs` step/event projection | rc1 usage and interrupted tools |
@@ -100,7 +100,10 @@ use defaults against preset-scoped discovery; no change to the host preset.
 The old CUA build cleanup guide does not apply to npm runtime packages.
 
 - RC.4 Web PTC, isolated Chrome: hold the first Codex response, select Claude,
-  steer, then send a new turn. Observed Codex, Codex, Claude in two turns.
+  steer, then send a new turn. The original probe counted HTTP requests
+  (Codex, Codex, Claude), not CLI turns. For UAT-01 require a live Inbox ACK
+  before releasing the first response, a single Codex turn ID, the steer in
+  the next model request and Claude only on the following DSH turn.
   The running icon reads `lastUsed`; the picker shows the pending selection.
 - Codex 0.178.0 and Claude Code 2.1.351 used real processes against local
   deterministic HTTP responses. Fresh, cross-process resume and distinct fork

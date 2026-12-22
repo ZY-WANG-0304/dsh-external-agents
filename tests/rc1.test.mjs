@@ -78,7 +78,7 @@ for (const action of ['cancel', 'continue']) {
     const restored = await ctx.agents.resume({ resumeSessionId: 'probe-session' });
     restored.agent.followup(user('C'));
     await restored.agent.whenIdle();
-    assert.deepEqual(calls, action === 'cancel' ? ['probe', 'other'] : ['probe', 'probe', 'other']);
+    assert.deepEqual(calls, action === 'cancel' ? ['probe', 'other'] : ['probe', 'live', 'other']);
     await restored.dispose();
   });
 }
@@ -590,6 +590,66 @@ test('external attempt: failed preparation restores unstarted input without a re
   assert.equal(agent.inbox.nextTurn[0].content[0].text, 'A');
 });
 
+for (const mode of ['pass', 'switch', 'reject', 'policy', 'decline', 'edit', 'finish', 'series', 'error']) {
+  test('live admission: ' + mode, async t => {
+    const calls = [], offers = [], selections = [];
+    const ready = Promise.withResolvers(), done = Promise.withResolvers(), gate = Promise.withResolvers();
+    let plan = false;
+    const { ctx, agent } = await harness(t, (input, sink) => {
+      calls.push(input.prompt);
+      sink.emit({ type: 'session_bound', sessionId: 'thread' });
+      ready.resolve();
+      return { done: done.promise, steer(text) { offers.push(text); return mode !== 'decline'; } };
+    });
+    ctx.provide('planMode', { selectedActive: () => plan });
+    ctx.externalAgents.registerDriver({ contractVersion: 1, id: 'other', provider: { id: 'other', displayName: 'Other' },
+      initialModels: [{ id: 'default', name: 'Default' }], startTurn() { assert.fail('pending engine ran'); } });
+    ctx.on('agent/pre-step', async ({ messages, modelSelection }, next) => {
+      if (messages[0]?.content[0].text === 'B') {
+        selections.push(modelSelection.provider);
+        await gate.promise;
+        if (mode === 'reject') return { kind: 'reject' };
+        if (mode === 'error') throw new Error('admission failed');
+        if (mode === 'series') return { kind: 'enter', messages, startsRequestSeries: true };
+      }
+      return next();
+    });
+    agent.followup(user('A'));
+    await ready.promise;
+    if (mode === 'switch') agent.model.select({ provider: 'other', model: 'default' });
+    const pending = user('B');
+    agent.followup(pending);
+    agent.inbox.remove(pending.id);
+    agent.steer(pending);
+    await tick();
+    const before = [...selections];
+    assert.deepEqual(offers, []);
+    if (mode === 'policy') plan = true;
+    if (mode === 'edit') agent.inbox.replace(pending.id, { ...user('C'), id: pending.id });
+    if (mode === 'finish') { done.resolve(); await tick(); }
+    gate.resolve();
+    await tick();
+    done.resolve();
+    await agent.whenIdle();
+    assert.deepEqual(before, ['probe']);
+    if (mode !== 'policy' && mode !== 'finish') assert.deepEqual(selections, ['probe']);
+    if (mode === 'error') {
+      assert.deepEqual(offers, []);
+      assert.deepEqual(calls, ['A']);
+      assert.equal(agent.session.snapshotEvents().at(-1).data.reason.kind, 'error');
+      assert.deepEqual(agent.inbox.nextTurn.map(message => message.id), [pending.id]);
+      return;
+    }
+    const live = mode === 'pass' || mode === 'switch';
+    assert.deepEqual(offers, live || mode === 'decline' ? ['B'] : []);
+    assert.deepEqual(calls, live || mode === 'reject' ? ['A'] : ['A', mode === 'edit' ? 'C' : 'B']);
+    const events = agent.session.snapshotEvents();
+    assert.equal(events.at(-1).data.reason.kind, mode === 'reject' ? 'blocked' : 'completed');
+    assert.equal(events.filter(event => event.type === 'agent/inbox/spliced' && event.data.live).length, Number(live));
+    assert.equal(events.filter(event => event.type === 'user/message' && event.data.id === pending.id).length, Number(mode !== 'reject'));
+  });
+}
+
 test('external admission: pre-step owns live edits', async t => {
   const seen = [];
   const ready = Promise.withResolvers();
@@ -600,7 +660,8 @@ test('external admission: pre-step owns live edits', async t => {
     ready.resolve();
     return { done: done.promise, steer: text => seen.push(text) };
   });
-  ctx.on('agent/pre-step', ({ messages }, next) => messages[0]?.content[0].text === 'B'
+  let edits = 0;
+  ctx.on('agent/pre-step', ({ messages }, next) => messages[0]?.content[0].text === 'B' && ++edits === 1
     ? { kind: 'enter', messages: [user('  edited  ')] } : next());
   agent.followup(user('A'));
   await ready.promise;
@@ -609,6 +670,7 @@ test('external admission: pre-step owns live edits', async t => {
   done.resolve();
   await agent.whenIdle();
   assert.deepEqual(seen, ['A', '  edited  ']);
+  assert.equal(edits, 1);
 });
 
 test('external admission: policy change during preparation precedes admission', async t => {

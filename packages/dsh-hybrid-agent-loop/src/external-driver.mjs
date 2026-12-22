@@ -283,11 +283,11 @@ function prepareInvocation(params, host) {
     return policy.permission === permission && policy.cwd === cwd &&
       resolvePlanModeActive(ctx, agent, session) === planMode && resolveAgentPresetId(ctx, agent, session) === agentPresetId;
   };
-  const livePayload = message => {
+  const liveEligible = () => {
+    checkOwner();
     const current = agent.model.current();
-    if (current?.provider !== selection.provider || current.model !== selection.model ||
-        current.reasoningEffort !== selection.reasoningEffort || !policyMatches()) return;
-    return extract([message]);
+    return current && (current.provider !== selection.provider ||
+      (current.model === selection.model && current.reasoningEffort === selection.reasoningEffort)) && policyMatches();
   };
   const existingBinding = readCliBinding(session, engine);
 
@@ -347,7 +347,7 @@ function prepareInvocation(params, host) {
     driver, capabilities, signal, plan, checkOwner, buildEffectivePrompt, policyMatches,
     cwd, modelArg, reasoningArg, permission, planMode, imageAttachments,
     output: sessionProjection(params, host, resolvedModel),
-    live: host.live, livePayload, onSteerReady, markFailed: host.markFailed,
+    live: host.live, liveEligible, livePayload: message => extract([message]), onSteerReady, markFailed: host.markFailed,
     inject: context => agent.inject(context),
     warn: (...args) => ctx.logger?.warn(...args),
     prepareContributions: callbacks => externalAgents.prepareTurnContributions({

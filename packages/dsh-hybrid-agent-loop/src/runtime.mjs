@@ -5,7 +5,7 @@ export async function runInvocation(prepare, reprepared = false) {
   const {
     driver, capabilities, signal, plan, output, saveBinding, prepareContributions,
     policyMatches, checkOwner, buildEffectivePrompt, markFailed, inject, requestApproval,
-    live, livePayload, onSteerReady, warn, cwd, modelArg, reasoningArg, permission, planMode, imageAttachments,
+    live, liveEligible, livePayload, onSteerReady, warn, cwd, modelArg, reasoningArg, permission, planMode, imageAttachments,
   } = prepare();
   const activeTools = new Map();
   const settledTools = new Set();
@@ -204,7 +204,7 @@ export async function runInvocation(prepare, reprepared = false) {
 
       let attemptLive;
       if (capabilities.steer && typeof turnHandle?.steer === 'function') {
-        attemptLive = liveSteering(live, turnHandle, driverSignal, message => {
+        attemptLive = liveSteering(live, turnHandle, driverSignal, owner.hostSignal, liveEligible, message => {
           const payload = livePayload(message);
           if (payload) owner.markStarted();
           return payload;

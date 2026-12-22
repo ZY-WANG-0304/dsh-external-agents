@@ -1,5 +1,5 @@
 // Adapted from @deepseek-ai/dsh-agent-loop (MIT, see LICENSE.deepseek).
-import { CliInputError, CliPermissionError, executeSelectedTurn, selectTurnRoute } from "./compatibility.mjs";
+import { CliInputError, CliPermissionError, executeSelectedTurn, selectTurnRoute, takeLiveAdmission } from "./compatibility.mjs";
 import { ExternalAgentsService } from "./registry.mjs";
 export { ReactLoopAgent as HybridLoopAgent, ReactLoopInbox as HybridLoopInbox, inboxProjectionDefinition, AssistantStreamAttempt };
 import { Service } from "@deepseek-ai/cordis";
@@ -750,7 +750,7 @@ var ReactLoopAgent = class {
 			toolStep
 		});
 		signal.throwIfAborted();
-		const decision = await this.dispatch.waterfall("agent/pre-step", {
+		const decision = takeLiveAdmission(route, claimed, position.step) ?? await this.dispatch.waterfall("agent/pre-step", {
 			messages: claimed,
 			...position,
 			signal,

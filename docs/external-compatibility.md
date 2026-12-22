@@ -18,7 +18,7 @@ scripted drivers and simulated transports, not browser or paid CLI sessions.
 
 | Phase | Current behavior | Regression entry points |
 | --- | --- | --- |
-| 2A | Scoped pre-step listeners or changed policy force queued delivery. Keep text whitespace, mark image positions, reject unresolved input. Render dynamic host context alongside static guidance. Forward authoritative batch contexts and conclude only the CLI invocation. | `rc1.test.mjs` and `dsh-integration.test.mjs`: `external admission` |
+| 2A | Scoped pre-step listeners admit live input; rewrites and changed policy require queued delivery. Keep text whitespace, mark image positions, reject unresolved input. Render dynamic host context alongside static guidance. Forward authoritative batch contexts and conclude only the CLI invocation. | `rc1.test.mjs` and `dsh-integration.test.mjs`: `external admission`, `live admission` |
 | 2B | Retry only explicit pre-execution fork failures without activity. Recreate contribution scope and sink, close callbacks before ACK drain, preserve unstarted claims except permission rejection. | `rc1.test.mjs`: `external attempt`; `dsh-integration.test.mjs`: `Native fork routing` |
 | 2C | Commit external step admission as a single Session batch. Derive each visible node at its actual sequence. Use canonical tool IDs, per-engine confirmed watermarks and provisional binding records. | `rc1.test.mjs`: `external history`, `atomic admission` |
 | 2D | Settle open streams in their owning step, use authoritative block ends, project progress without tool execution, deduplicate terminal activity, and settle usage once. | `rc1.test.mjs`: `external output`; `activity-and-bridge.test.mjs`: simulated provider transports |

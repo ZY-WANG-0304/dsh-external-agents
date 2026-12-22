@@ -1,6 +1,6 @@
 // Only send(..., next-step, wakeup) is eligible. The weak tag carries no
 // ordering or ownership: replacements and injected context stay in the Inbox.
-export function liveSteering(host, handle, signal, extract) {
+export function liveSteering(host, handle, signal, admissionSignal, eligibleNow, extract) {
   const eligible = new WeakSet();
   let accepting = true;
   let closed = false;
@@ -27,7 +27,10 @@ export function liveSteering(host, handle, signal, extract) {
 
   async function deliver(message, cutoff) {
     try {
-      if (!host.canOffer()) return;
+      if (!eligibleNow()) return;
+      const admission = host.admit(message, admissionSignal, eligibleNow);
+      if (!await Promise.race([admission, cutoff])) return;
+      if (!active() || !accepting || host.head() !== message || !eligibleNow()) return;
       const payload = extract(message);
       if (!payload || !active() || !accepting || host.head() !== message) return;
       const { text, imageAttachments } = payload;

@@ -249,9 +249,13 @@ the input in the native Inbox. Only an eligible queue head can be sent, with
 one request in flight. `done` ends the driver turn and stops new offers. Only
 the result returned by `steer()` determines acceptance.
 
-Live delivery is an optimization. A matching `agent/pre-step` listener, a
-changed model, execution policy, workspace, preset or plan mode keeps the
-message queued for normal admission. Do not run the waterfall inside a driver.
+Live delivery is an optimization. The host runs scoped `agent/pre-step` hooks
+with the active selection, not a pending engine switch. Only an unchanged
+single message without a new request series can go live. Rewrites and added
+context stay queued; rejection blocks delivery. The same single occurrence
+at the same proposed step can reuse its decision on fallback. A changed
+batch, same-driver model or effort, execution policy, workspace, preset or
+plan mode requires fresh admission. Never run the waterfall inside a driver.
 The active CLI is not reconfigured by a settings change. Once `done` settles
 the sink is closed even while an outstanding steer ACK is being drained.
 
