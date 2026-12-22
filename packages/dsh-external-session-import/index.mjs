@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { mkdir, realpath, stat } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { groupingFor } from './grouping.mjs';
-import { basename, isAbsolute, join } from 'node:path';
+import { basename, isAbsolute, join, resolve } from 'node:path';
 import { installModelSelection } from '@deepseek-ai/dsh-agent';
 import {
   AssistantStreamAccumulator,
@@ -39,8 +39,9 @@ function digest(data) {
 // lock files bounds disk usage. Colliding threads wait but never share data.
 // This lock always precedes the short global JSONL publication lock.
 async function withImportLock(persistence, key, signal, action) {
-  const root = persistence?.config?.root ?? persistence?.rootPath;
-  if (!root) return action();
+  const rawRoot = persistence?.config?.root ?? persistence?.rootPath;
+  if (!rawRoot) return action();
+  const root = resolve(rawRoot);
   await mkdir(join(root, '.import-staging'), { recursive: true, mode: 0o700 });
   const { DatabaseSync } = await import('node:sqlite');
   const db = new DatabaseSync(join(root, '.import-staging', `thread-${key.slice(0, 2)}.sqlite`));
@@ -53,7 +54,7 @@ async function withImportLock(persistence, key, signal, action) {
         db.exec('BEGIN IMMEDIATE');
         break;
       } catch (error) {
-        if (error.errcode !== 5 || performance.now() >= deadline) throw error; // SQLITE_BUSY
+        if ((error?.errcode & 0xff) !== 5 || performance.now() >= deadline) throw error; // SQLITE_BUSY
         await delay(20, undefined, { signal });
       }
     }
@@ -206,7 +207,7 @@ function buildAssistantStream(blocks) {
 
 function makeSeed(sessionId, source, snapshot, titleEnabled, driver, initialModelSelection, executionPath, historyDirectory, historyOnly) {
   const session = Session.create(sessionId);
-  if (historyOnly) {
+  if (historyOnly && executionPath && historyDirectory) {
     // Missing history has no executable checkout. Keep the unavailable root
     // so the native directory fallback cannot run it in the parent project.
     if (KNOWN_SESSION_EVENT_TYPES.has('workspace-root/change')) {

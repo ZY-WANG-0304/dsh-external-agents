@@ -31,7 +31,7 @@ export function* importBatches(events, historyLength, signal) {
 // SQLite releases its write lock on close or process exit, including crashes.
 async function withStorageLock(root, signal, action, name = 'publish.sqlite') {
   const { DatabaseSync } = await import('node:sqlite');
-  const db = new DatabaseSync(join(root, '.import-staging', name));
+  const db = new DatabaseSync(join(resolve(root), '.import-staging', name));
   try {
     db.exec('PRAGMA busy_timeout = 0');
     const deadline = performance.now() + 10000;
@@ -41,7 +41,7 @@ async function withStorageLock(root, signal, action, name = 'publish.sqlite') {
         db.exec('BEGIN IMMEDIATE');
         break;
       } catch (error) {
-        if (error.errcode !== 5 || performance.now() >= deadline) throw error; // SQLITE_BUSY
+        if ((error?.errcode & 0xff) !== 5 || performance.now() >= deadline) throw error; // SQLITE_BUSY
         await delay(20, undefined, { signal });
       }
     }
@@ -49,16 +49,6 @@ async function withStorageLock(root, signal, action, name = 'publish.sqlite') {
   } finally {
     db.close();
   }
-}
-
-// Keep the identity lock through setup and live-event flush. A fixed set of
-// lock files bounds disk usage. Colliding threads wait but never share data.
-// This lock always precedes the short global JSONL publication lock.
-export async function withImportLock(persistence, digest, signal, action) {
-  const root = persistence?.config?.root ?? persistence?.rootPath;
-  if (!root) return action();
-  await mkdir(join(root, '.import-staging'), { recursive: true, mode: 0o700 });
-  return withStorageLock(root, signal, action, `thread-${digest.slice(0, 2)}.sqlite`);
 }
 
 // The JSONL backend publishes its first append. Keep multi-batch writes in a

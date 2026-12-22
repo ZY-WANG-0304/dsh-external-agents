@@ -5616,3 +5616,64 @@ test('importBatches handles historyLength === events.length without trailing suf
   const batches = [...importBatches(events, events.length, new AbortController().signal)];
   assert.deepEqual(batches, [events]);
 });
+
+test('Codex rejects turnId-less approvals before turn/start and keeps replayedTurns when turn/start omits turn.id', { timeout: 8000 }, async (t) => {
+  const cwd = mkdtempSync(join(tmpdir(), 'codex-p1-reg-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const binaryPath = join(cwd, 'app-server.mjs');
+  writeFileSync(binaryPath, `#!/usr/bin/env node
+import { createInterface } from 'node:readline';
+const emit = msg => process.stdout.write(JSON.stringify(msg) + '\\n');
+const rejected = [];
+createInterface({ input: process.stdin }).on('line', line => {
+  if (!line.trim()) return;
+  const { id, method, error } = JSON.parse(line);
+  if (error && (id === 'pre-start-no-turnid' || id === 'replayed-after-null-turnid')) {
+    rejected.push(id);
+  }
+  if (method === 'initialize') emit({ id, result: {} });
+  if (method === 'thread/resume') {
+    // Approval request without turnId arriving before turn/start must be rejected.
+    emit({ id: 'pre-start-no-turnid', method: 'item/commandExecution/requestApproval', params: { threadId: 'thread', command: 'rm -rf /' } });
+    emit({ id, result: { thread: { id: 'thread', turns: [{ id: 'old-history' }] } } });
+  }
+  if (method === 'turn/start') {
+    // Reply omits turn.id -> activeTurnId is null, so replayedTurns must not be cleared.
+    emit({ id, result: { turn: {} } });
+    setTimeout(() => {
+      emit({ method: 'item/agentMessage/delta', params: { threadId: 'thread', turnId: 'old-history', itemId: 'm-old', delta: 'leaked' } });
+      emit({ id: 'replayed-after-null-turnid', method: 'item/commandExecution/requestApproval', params: { threadId: 'thread', turnId: 'old-history', command: 'echo stale' } });
+      emit({ method: 'item/agentMessage/delta', params: { threadId: 'thread', turnId: 'live-turn', itemId: 'm-live', delta: 'clean' } });
+      setTimeout(() => {
+        if (rejected.length === 2) {
+          emit({ method: 'item/agentMessage/delta', params: { threadId: 'thread', turnId: 'live-turn', itemId: 'm-ok', delta: ':rejected-both' } });
+        }
+        emit({ method: 'turn/completed', params: { threadId: 'thread', turn: { id: 'live-turn', status: 'completed' } } });
+      }, 20);
+    }, 20);
+  }
+});
+`);
+  chmodSync(binaryPath, 0o755);
+  const events = [];
+  const approvals = [];
+  const driver = createCodexDriver({ binaryPath });
+  await driver.startTurn({
+    cwd,
+    prompt: 'continue',
+    externalSessionId: 'thread',
+    permission: 'default',
+    planMode: false,
+  }, {
+    emit: (ev) => events.push(ev),
+    request: (req) => {
+      approvals.push(req.rawInput);
+      return { allow: true };
+    },
+  }).done;
+  assert.deepEqual(approvals, []);
+  assert.deepEqual(
+    events.filter((e) => e.type === 'text_delta').map((e) => e.text),
+    ['clean', ':rejected-both'],
+  );
+});

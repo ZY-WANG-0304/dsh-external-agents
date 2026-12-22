@@ -263,10 +263,10 @@ export function createCodexDriver(options = {}) {
       const inactive = (params) => {
         const turnId = params.turnId ?? params.turn?.id;
         if (params.threadId && activeThreadId && params.threadId !== activeThreadId) return true;
+        if (!turnRequested) return true;
         if (!turnId) return false;
         if (activeTurnId) return turnId !== activeTurnId;
         return (
-          !turnRequested ||
           replayedTurns.has(turnId) ||
           (announcedTurnId && turnId !== announcedTurnId)
         );
@@ -371,8 +371,12 @@ export function createCodexDriver(options = {}) {
             // The server may need an approval before replying to turn/start.
             // Never block the serial message queue on that reply.
             const id = params.turnId ?? params.turn?.id;
-            const threadId = activeThreadId ?? input.externalSessionId ?? input.forkFromSessionId;
-            if (!activeTurnId && id && (!params.threadId || params.threadId === threadId)) {
+            const threadId = activeThreadId ?? input.externalSessionId;
+            const matchesThread =
+              (!activeThreadId && !turnRequested) ||
+              !params.threadId ||
+              params.threadId === threadId;
+            if (!activeTurnId && (!turnRequested || earlyNotifications) && id && matchesThread) {
               if (!turnRequested || msg.method === 'turn/completed') {
                 replayedTurns.add(id);
                 if (announcedTurnId === id) announcedTurnId = undefined;
@@ -563,12 +567,13 @@ export function createCodexDriver(options = {}) {
           started = await proc.rpc('turn/start', baseTurnParams);
         }
         activeTurnId = started?.turn?.id ?? null;
-        replayedTurns.clear();
         if (activeTurnId) {
+          replayedTurns.clear();
           sink.emit({ type: 'turn_bound', turnId: activeTurnId });
         }
-        for (const [msg, helpers] of earlyNotifications) notify(msg, helpers);
+        const queued = earlyNotifications;
         earlyNotifications = null;
+        for (const [msg, helpers] of queued) notify(msg, helpers);
       })();
 
       const done = Promise.all([bootTurn, proc.done]).finally(() => removeSkillRoot(skillRoot));
