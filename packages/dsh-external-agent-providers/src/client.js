@@ -725,10 +725,9 @@ window.__ModuleLoader__.load({
 
     // Compatibility adapter for DSH's running-status DOM. Keep React-owned
     // children intact and fail open to the original whale on unknown layouts.
-    function installRunningIconOverride(trigger) {
-      const root = trigger?.closest('[data-conversation-content][data-conversation-session]');
-      const source = trigger?.querySelector('.dsh-ext-engine-icon');
-      if (!root || !source || trigger.dataset.dshEngine === 'native') return () => {};
+    function installRunningIconOverride(source) {
+      const root = source?.closest('[data-conversation-content][data-conversation-session]');
+      if (!root) return () => {};
       const doc = root.ownerDocument;
       const Observer = doc.defaultView.MutationObserver;
       const overlays = new Map();
@@ -1016,7 +1015,7 @@ window.__ModuleLoader__.load({
         uidRef.current = String(iconInstanceCounter);
       }
       const lastSelectionByEngineRef = React.useRef({});
-      const triggerRef = React.useRef(null);
+      const runningIconRef = React.useRef(null);
 
       React.useEffect(() => {
         ensureStyles();
@@ -1037,10 +1036,14 @@ window.__ModuleLoader__.load({
       const currentEngine = currentProvider ? (currentDriver ? currentDriver.id : 'native') : null;
 
       const useEngineRunningIcon = driversSnapshot.display?.useEngineRunningIcon !== false;
+      const activeProvider = React.useSyncExternalStore(
+        listener => props.modelSelection?.subscribe(listener) ?? (() => {}),
+        () => props.modelSelection?.getSnapshot()?.lastUsed?.provider,
+      );
+      const runningDriver = useEngineRunningIcon && available && driversLoaded && driverByProvider.get(activeProvider);
       React.useEffect(() => {
-        if (!useEngineRunningIcon || !available || !driversLoaded || !currentEngine || currentEngine === 'native') return;
-        return installRunningIconOverride(triggerRef.current);
-      }, [useEngineRunningIcon, available, driversLoaded, currentEngine, currentDriver]);
+        if (runningDriver) return installRunningIconOverride(runningIconRef.current);
+      }, [runningDriver, currentEngine]);
 
       React.useEffect(() => {
         if (!driversLoaded) return;
@@ -1174,7 +1177,6 @@ window.__ModuleLoader__.load({
         {
           type: 'button',
           className: 'dsh-ext-engine-trigger',
-          ref: triggerRef,
           'data-dsh-engine': currentEngine,
           'data-single': canSwitch ? undefined : 'true',
           'aria-label': translate('aria.trigger', { engine: engineLabel }),
@@ -1197,6 +1199,9 @@ window.__ModuleLoader__.load({
           { className: 'dsh-ext-engine-icon', 'aria-hidden': 'true' },
           h(EngineGlyph, { engineKey: currentEngine, driver: currentDriver, uid: `${uidRef.current}_trigger` }),
         ),
+        runningDriver ? h('span', { hidden: true, 'aria-hidden': 'true' },
+          h('span', { ref: runningIconRef },
+            h(EngineGlyph, { engineKey: runningDriver.id, driver: runningDriver, uid: `${uidRef.current}_active` }))) : null,
         canSwitch
           ? h(
               'span',
@@ -2350,6 +2355,7 @@ window.__ModuleLoader__.load({
                 const directory = models.directoryFor(sessionId);
                 return {
                   available,
+                  modelSelection: sessions.binding?.(sessionId)?.session?.projections?.faceOf('modelSelection'),
                   directory: directory.store,
                   driversStore,
                   load: () => {

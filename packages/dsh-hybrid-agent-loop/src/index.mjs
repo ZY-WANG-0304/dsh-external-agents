@@ -1,3 +1,11 @@
+import { AssistantStreamAttempt } from './loop.mjs';
+import { executionHost } from './compatibility.mjs';
+import { executeExternalCliTurn as execute } from './external-driver.mjs';
+
+export function executeExternalCliTurn(params) {
+  return execute(params, executionHost(params, AssistantStreamAttempt));
+}
+
 export {
   AgentLoop as HybridAgentLoop,
   default,
@@ -18,7 +26,6 @@ export {
 export {
   CLI_BINDING_RECORD_TYPE,
   buildHandoffSummary,
-  executeExternalCliTurn,
   extractPromptPayload,
   readCliBinding,
   resolveCliExecutionPolicy,

@@ -247,6 +247,78 @@ test('tool-filter enforces default exclusions, category switches, include/exclud
   });
   assert.deepEqual(formatted, { content: [{ type: 'text', text: 'installed ok' }] });
 });
+for (const outcome of ['success', 'failure', 'fallback']) {
+  test('standalone invocation: ' + outcome, async () => {
+    const { runInvocation } = await import('../packages/dsh-hybrid-agent-loop/src/runtime.mjs');
+    const records = [], settlements = [], calls = [];
+    let expired;
+    const driver = { startTurn(input, sink) {
+      calls.push(input.forkFromSessionId);
+      if (outcome === 'fallback' && input.forkFromSessionId) {
+        expired = sink;
+        sink.emit({ type: 'session_bound', sessionId: 'discard' });
+        return { done: Promise.reject(Object.assign(new Error('unsupported'), { code: 'EXTERNAL_FORK_UNAVAILABLE' })) };
+      }
+      expired?.emit({ type: 'usage', cacheReadTokens: 999 });
+      sink.emit({ type: 'session_bound', sessionId: 'child' });
+      sink.emit({ type: 'usage', inputTokens: 3, outputTokens: 2 });
+      sink.emit({ type: 'usage', inputTokens: 5 });
+      return { done: outcome === 'failure' ? Promise.reject(new Error('driver failed')) : Promise.resolve() };
+    } };
+    const done = runInvocation(() => ({
+      driver, capabilities: {}, signal: new AbortController().signal,
+      plan: { mode: 'fork', forkFromSessionId: 'parent', syncedUpToSeq: 7, syncedUpToTurn: 1 },
+      prepareContributions: async () => ({ systemPromptAppends: [], cleanup() {}, confirm() {} }),
+      policyMatches: () => true, checkOwner() {}, buildEffectivePrompt: () => 'hello',
+      markFailed() {}, saveBinding: record => records.push(record),
+      output: { admit() {}, finish: usage => settlements.push(usage), fail: usage => settlements.push(usage) },
+    }));
+    if (outcome === 'failure') await assert.rejects(done, /driver failed/);
+    else await done;
+    assert.deepEqual(calls, outcome === 'fallback' ? ['parent', undefined] : ['parent']);
+    assert.deepEqual(settlements, [{ inputTokens: 5, outputTokens: 2 }]);
+    assert.deepEqual(records.map(record => record.externalSessionId), outcome === 'failure' ? ['child'] : ['child', 'child']);
+    assert.equal(records[0].syncedUpToSeq, outcome === 'fallback' ? -1 : 7);
+    assert.equal(Boolean(records.at(-1).unconfirmed), outcome === 'failure');
+  });
+}
+
+test('standalone invocation: tool terminal events and usage settle once', async () => {
+  const { runInvocation } = await import('../packages/dsh-hybrid-agent-loop/src/runtime.mjs');
+  const events = [];
+  await runInvocation(() => ({
+    capabilities: {}, signal: new AbortController().signal, plan: { mode: 'fresh' },
+    prepareContributions: async () => ({ systemPromptAppends: [], cleanup() {}, confirm() {} }),
+    policyMatches: () => true, checkOwner() {}, buildEffectivePrompt: () => 'tools', markFailed() {},
+    driver: { startTurn(input, sink) {
+      for (const [id, activityStatus] of [['A', 'running'], ['B', 'running'], ['A', 'running'], ['B', 'completed'], ['B', 'failed']]) {
+        sink.emit({ type: 'activity', id, activityStatus });
+      }
+      sink.emit({ type: 'usage', cacheReadTokens: 9 });
+      return { done: Promise.resolve() };
+    } },
+    output: {
+      admit() {},
+      describeTool: activity => activity.id,
+      startTool(handle) { events.push(handle); },
+      completeTool(handle, activity, last) { events.push([handle, activity.activityStatus, last]); },
+      finish(usage) { events.push(usage); }, fail() {},
+    },
+  }));
+  assert.deepEqual(events, ['A', 'B', ['B', 'completed', false], ['A', 'interrupted', true], { cacheReadTokens: 9 }]);
+});
+
+test('external execution does not import the Loop or access its private state', () => {
+  for (const file of ['external-driver.mjs', 'live-steer.mjs', 'handoff-budget.mjs', 'history.mjs', 'binding-store.mjs', 'runtime.mjs', 'binding.mjs', 'session-projection.mjs']) {
+    const source = readFileSync(new URL(`../packages/dsh-hybrid-agent-loop/src/${file}`, import.meta.url), 'utf8');
+    if (['runtime.mjs', 'binding.mjs', 'live-steer.mjs'].includes(file)) {
+      assert.doesNotMatch(source, /@deepseek-ai\/|\b(?:session|ctx|agent)\.|['"]\.\/(?:compatibility|external-driver|session-projection|history|binding-store)\.mjs['"]/, file);
+    }
+    assert.doesNotMatch(source, /['"](?:\.\/loop\.mjs|@deepseek-ai\/dsh-agent-loop)['"]|\bAssistantStreamAttempt\b/, file);
+    assert.doesNotMatch(source, /\bagent\??\.(?:phase|loopCtx|assistantAttemptCounter|assistantStreamRevision|requestHeaderLogged|requestSurfaceGeneration|liveSteerHandler|inbox)\b/, file);
+  }
+});
+
 test('zero-@deepseek-ai driver modules and runtime-kit have no DSH core imports and satisfy ExternalAgentDriver v1 contract', () => {
   const zeroDshFiles = [
     '../packages/dsh-external-agent-providers/src/runtime-kit.mjs',
@@ -354,7 +426,7 @@ rl.on('line', (line) => {
     responses.push({ id: msg.response.request_id, behavior: msg.response.response.behavior });
     stage += 1;
     if (stage === 4) {
-      console.log(JSON.stringify({ type: 'result', is_error: false, result: JSON.stringify({ argv, mcpConfigText, userContent, responses }) }));
+      console.log(JSON.stringify({ type: 'result', is_error: false, usage: { input_tokens: 12, output_tokens: 7, cache_read_input_tokens: 4, cache_creation_input_tokens: 3 }, result: JSON.stringify({ argv, mcpConfigText, userContent, responses }) }));
       process.exit(0);
     }
   }
@@ -366,6 +438,7 @@ rl.on('line', (line) => {
     const claudeDriver = createClaudeDriver({ binaryPath: fakeClaude });
     const claudeApprovalsDefault = [];
     let claudeDefaultOut = '';
+    let claudeUsage;
     await claudeDriver.startTurn(
       {
         cwd: tempDir,
@@ -379,11 +452,15 @@ rl.on('line', (line) => {
         signal: new AbortController().signal,
       },
       {
-        emit(ev) { if (ev.type === 'text_delta') claudeDefaultOut += ev.text; },
+        emit(ev) {
+          if (ev.type === 'text_delta') claudeDefaultOut += ev.text;
+          if (ev.type === 'usage') claudeUsage = ev.usage;
+        },
         async request(req) { claudeApprovalsDefault.push(req.toolName); return { kind: 'approval', allow: true }; },
       },
     ).done;
     const claudeDefaultParsed = JSON.parse(claudeDefaultOut);
+    assert.deepEqual(claudeUsage, { inputTokens: 12, outputTokens: 7, cacheReadTokens: 4, cacheWriteTokens: 3 });
     const claudeDefaultPermIdx = claudeDefaultParsed.argv.indexOf('--permission-mode');
     assert.equal(claudeDefaultParsed.argv[claudeDefaultPermIdx + 1], 'acceptEdits');
     assert.ok(claudeDefaultParsed.argv.includes('--append-system-prompt'));
@@ -558,13 +635,26 @@ rl.on('line', (line) => {
     console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { thread: { id: 'th-1', model: 'gpt-5.4' } } }));
   } else if (msg.method === 'turn/start') {
     captured.turnStart = msg.params;
+    for (const [turnId, inputTokens, total] of [['old', 50, 100], ['tu-1', 22, 122]]) {
+      console.log(JSON.stringify({ method: 'thread/tokenUsage/updated', params: { turnId, tokenUsage: {
+        last: { inputTokens, cachedInputTokens: 2, outputTokens: 5 },
+        total: { inputTokens: total, cachedInputTokens: 12, outputTokens: 25 }
+      } } }));
+    }
     console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { turn: { id: 'tu-1' } } }));
     console.log(JSON.stringify({ jsonrpc: '2.0', id: 'elicit-1', method: 'mcpServer/elicitation/request', params: { serverName: 'dsh_host', mode: 'form', message: 'Confirm' } }));
   } else if (msg.id === 'elicit-1') {
     captured.elicitResult = msg.result;
-    console.log(JSON.stringify({ jsonrpc: '2.0', id: 'cmd-1', method: 'item/commandExecution/requestApproval', params: { command: 'rm -rf tmp' } }));
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: 'cmd-1', method: 'item/commandExecution/requestApproval', params: { command: 'rm -rf tmp', threadId: 'thread-id', cwd: '/workspace', reason: 'clean up', additionalPermissions: { network: true } } }));
   } else if (msg.id === 'cmd-1') {
     captured.cmdResult = msg.result;
+    for (const [last, total] of [
+      [[16, 4, 7], [138, 16, 32]],
+      [[16, 4, 7], [138, 16, 32]],
+    ]) {
+      const usage = ([inputTokens, cachedInputTokens, outputTokens]) => ({ inputTokens, cachedInputTokens, outputTokens });
+      console.log(JSON.stringify({ method: 'thread/tokenUsage/updated', params: { tokenUsage: { last: usage(last), total: usage(total) } } }));
+    }
     console.log(JSON.stringify({ method: 'item/agentMessage/delta', params: { itemId: 'm1', delta: JSON.stringify(captured) } }));
     console.log(JSON.stringify({ method: 'turn/completed', params: { turn: { id: 'tu-1', status: 'completed' } } }));
   }
@@ -576,6 +666,7 @@ rl.on('line', (line) => {
     const codexDriver = createCodexDriver({ binaryPath: fakeCodex });
     const codexApprovals = [];
     let codexPlanOut = '';
+    let codexUsage;
     await codexDriver.startTurn(
       {
         cwd: tempDir,
@@ -593,11 +684,15 @@ rl.on('line', (line) => {
         signal: new AbortController().signal,
       },
       {
-        emit(ev) { if (ev.type === 'text_delta') codexPlanOut += ev.text; },
+        emit(ev) {
+          if (ev.type === 'text_delta') codexPlanOut += ev.text;
+          if (ev.type === 'usage') codexUsage = ev.usage;
+        },
         async request(req) { codexApprovals.push(req.toolName); return { kind: 'approval', allow: false }; },
       },
     ).done;
     const codexPlanCaptured = JSON.parse(codexPlanOut);
+    assert.deepEqual(codexUsage, { inputTokens: 32, outputTokens: 12, cacheReadTokens: 6 });
     assert.equal(codexPlanCaptured.threadStart.sandbox, 'read-only');
     assert.match(codexPlanCaptured.threadStart.developerInstructions, /<dsh-host-environment>codex<\/dsh-host-environment>/);
     assert.equal(codexPlanCaptured.turnStart.collaborationMode?.mode, 'plan');
@@ -654,13 +749,16 @@ rl.on('line', (line) => {
       },
       {
         emit(ev) { if (ev.type === 'text_delta') codexNormalOut += ev.text; },
-        async request(req) { codexNormalApprovals.push(req.toolName); return { kind: 'approval', allow: false }; },
+        async request(req) { codexNormalApprovals.push(req); return { kind: 'approval', allow: false }; },
       },
     ).done;
     const codexNormalCaptured = JSON.parse(codexNormalOut);
     assert.equal(codexNormalCaptured.threadStart.sandbox, 'workspace-write');
     assert.equal(codexNormalCaptured.elicitResult?.action, 'accept');
-    assert.deepEqual(codexNormalApprovals, ['codex_command']);
+    assert.deepEqual(codexNormalApprovals.map(req => req.toolName), ['codex_command']);
+    assert.match(codexNormalApprovals[0].detail, /Working directory: \/workspace\nReason: clean up\n.*additionalPermissions/);
+    assert.doesNotMatch(codexNormalApprovals[0].detail, /thread-id/);
+    assert.equal(codexNormalApprovals[0].rawInput.threadId, 'thread-id');
 
     // Codex image-only prompt omits empty text block; unsupported image MIME falls back to text note
     let codexImgOnlyOut = '';
@@ -776,7 +874,9 @@ rl.on('line', (line) => {
   } else if (msg.id === 'conflictMcp') {
     captured.conflictMcp = msg.result.outcome.outcome;
     console.log(JSON.stringify({ method: 'session/update', params: { update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: JSON.stringify(captured) } } } }));
-    console.log(JSON.stringify({ jsonrpc: '2.0', id: captured.promptId, result: { stopReason: 'end_turn' } }));
+    const usage = { inputTokens: 2265, outputTokens: 2, cachedReadTokens: 11867, cachedWriteTokens: 3, totalTokens: 14137 };
+    console.log(JSON.stringify({ method: 'session/update', params: { update: { sessionUpdate: 'usage_update', used: 14137, size: 1000000, _meta: { antigravity: { turnUsage: usage } } } } }));
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: captured.promptId, result: { stopReason: 'end_turn', usage } }));
   }
 });
 `,
@@ -785,6 +885,7 @@ rl.on('line', (line) => {
 
     const agyDriver = createAntigravityDriver({ binaryPath: fakeAgy });
     let agyPlanOut = '';
+    const agyUsage = [];
     await agyDriver.startTurn(
       {
         cwd: tempDir,
@@ -801,11 +902,15 @@ rl.on('line', (line) => {
         signal: new AbortController().signal,
       },
       {
-        emit(ev) { if (ev.type === 'text_delta') agyPlanOut += ev.text; },
+        emit(ev) {
+          if (ev.type === 'text_delta') agyPlanOut += ev.text;
+          if (ev.type === 'usage') agyUsage.push(ev.usage);
+        },
         async request() { return { kind: 'approval', allow: true }; },
       },
     ).done;
     const agyPlanCaptured = JSON.parse(agyPlanOut);
+    assert.deepEqual(agyUsage, [{ inputTokens: 2265, outputTokens: 2, cacheReadTokens: 11867, cacheWriteTokens: 3 }]);
     assert.deepEqual(agyPlanCaptured.modesSet, ['plan']);
     // Native `_meta.antigravity.systemPrompt.append` carried on `session/new`, NOT duplicated in prompt text
     assert.equal(
@@ -1051,7 +1156,7 @@ test('packages enforce tight public exports allowlists and pack subpath locales'
   const hybridPkg = JSON.parse(
     readFileSync(new URL('../packages/dsh-hybrid-agent-loop/package.json', import.meta.url), 'utf8'),
   );
-  assert.deepEqual(Object.keys(hybridPkg.exports).sort(), ['.', './locale/*.json', './package.json']);
+  assert.deepEqual(Object.keys(hybridPkg.exports).sort(), ['.', './binding-store', './history', './locale/*.json', './package.json']);
 });
 
 test('runtime-kit.mjs copies in hybrid-agent-loop and external-agent-providers stay byte-identical and zero-@deepseek-ai/*', () => {
@@ -1165,6 +1270,7 @@ test('external-agent-providers client triggers on-demand refresh-models on menu 
     };
     const tree = engineSlot.Comp({
       available: true,
+      modelSelection: { getSnapshot: () => ({ lastUsed: { provider: 'local-codex' }, next: directorySnapshot.current }) },
       directory: { subscribe: () => () => {}, getSnapshot: () => directorySnapshot },
       driversStore: {
         subscribe: () => () => {},
@@ -1181,6 +1287,9 @@ test('external-agent-providers client triggers on-demand refresh-models on menu 
     const menuEl = tree.children[0];
     assert.equal(menuEl.type, Menu);
     const triggerBtn = menuEl.props.anchor;
+    assert.equal(triggerBtn.props['data-dsh-engine'], 'native');
+    const runningIcon = triggerBtn.children.find(child => child?.props.hidden);
+    assert.equal(runningIcon.children[0].children[0].props.engineKey, 'codex');
     fetchCalls.length = 0;
 
     triggerBtn.props.onClick();
@@ -2821,6 +2930,28 @@ test('buildBudgetedHandoff preserves complete turns, tool activities, first inte
   assert.doesNotMatch(recalled.content[0].text, /Middle turn 5 request/);
 });
 
+test('history and incremental handoff share visible blocks, tool identity and host turn boundaries', () => {
+  const events = [
+    { type: 'turn/start', data: { turn: 8 } },
+    { role: 'assistant', content: [{ type: 'reasoning', text: 'private' }] },
+    { role: 'user', content: [{ type: 'text', text: 'old' }] },
+    { role: 'tool', source: { callId: 'source-id' }, content: [{ type: 'file', attachment: { name: 'result.pdf' } }] },
+    { role: 'user', source: { kind: 'runtime-context' }, content: [{ type: 'text', text: 'private' }] },
+    { role: 'user', content: [{ type: 'text', text: 'steer' }] },
+    { type: 'turn/start', data: { turn: 9 } },
+    { role: 'assistant', content: [{ type: 'text', text: 'later' }] },
+  ];
+  const session = { snapshotEvents: () => events, surface: { nodes: [1, 2, 3, 4, 5, 7] }, deriveEventMessage: event => event };
+  const handoff = buildBudgetedHandoff(session, { afterSeq: 2, throughSeq: 5 });
+  const history = executeSessionHistoryTool(session, { fromSeq: 3, toTurn: 1 }).content[0].text;
+  assert.equal(handoff.totalTurns, 1);
+  assert.match(history, /Turn 1 \(seq 3\.\.5\)[\s\S]*source-id/);
+  for (const text of [history, handoff.text]) {
+    assert.match(text, /result\.pdf[\s\S]*steer/);
+    assert.doesNotMatch(text, /old|private|later/);
+  }
+});
+
 test('Codex and Claude drivers forward native fork parameters (thread/fork + lastTurnId, --fork-session)', async () => {
   const root = mkdtempSync(join(tmpdir(), 'dsh-ext-fork-drivers-'));
   try {
@@ -2974,6 +3105,7 @@ rl.on('line', (line) => {
       { emit: (ev) => agyEvents.push(ev), request: async () => ({ supported: false }) },
     ).done;
     const agyCalls = JSON.parse(readFileSync(agyLogPath, 'utf8'));
+    assert.equal(agyEvents.some((event) => event.type === 'usage'), false);
     const agyForkCall = agyCalls.find((c) => c.method === 'session/fork');
     assert.ok(agyForkCall, 'Antigravity driver must call session/fork when forkFromSessionId is provided');
     assert.equal(agyForkCall.params.sessionId, 'agy-parent-1');

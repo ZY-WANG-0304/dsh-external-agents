@@ -13,6 +13,7 @@ import {
   createUserMessage,
 } from '@deepseek-ai/dsh-llm';
 import { Session, appendPluginRecord, pluginRecordOf } from '@deepseek-ai/dsh-session-store';
+import { CLI_BINDING_RECORD_TYPE, saveCliBinding } from 'dsh-hybrid-agent-loop/binding-store';
 import { stageImportHistory, withImportLock } from './import-history.mjs';
 import { buildSessionHeader, checkSessionLog } from '@deepseek-ai/dsh-session';
 import { ArraySessionData } from '@deepseek-ai/dsh-session-data';
@@ -22,7 +23,6 @@ export const inject = ['agents', 'externalAgents', 'sessionPersistence', 'sessio
 
 const API = '/api/dsh-external-agents/session-import';
 const SOURCE_RECORD = 'plugin:dsh-external-agents/session-import';
-const CLI_BINDING_RECORD = 'plugin:dsh-external-agents/cli-binding';
 const append = { surfaceOp: 'append' };
 
 class ImportError extends Error {
@@ -394,8 +394,7 @@ function makeSeed(service, sessionId, source, snapshot, titleEnabled, driver, in
       session.append('model/selection', initialModelSelection);
     }
     if (driver?.id && snapshot.externalSessionId && driver.capabilities?.resume !== false) {
-      const syncedUpToSeq = historyLength;
-      appendPluginRecord(session, CLI_BINDING_RECORD, {
+      saveCliBinding(session, turn, {
         engine: driver.id,
         provider: source.providerId,
         model: snapshot.model === 'default' ? '' : snapshot.model,
@@ -403,9 +402,6 @@ function makeSeed(service, sessionId, source, snapshot, titleEnabled, driver, in
         permission: 'default',
         planMode: false,
         externalSessionId: snapshot.externalSessionId,
-        dshSessionId: sessionId,
-        syncedUpToTurn: turn,
-        syncedUpToSeq,
         imported: true,
       });
     }
@@ -457,7 +453,7 @@ function extractRecordKeys(sessionId, event) {
   if (!record || !record.data || typeof record.data !== 'object') return [];
   const data = record.data;
   const keys = [];
-  if (record.type === CLI_BINDING_RECORD) {
+  if (record.type === CLI_BINDING_RECORD_TYPE) {
     // The source record indexes both IDs. A staged binding is not a commit.
     if (data.imported === true) return [];
     if (typeof data.dshSessionId === 'string' && data.dshSessionId !== sessionId) return [];

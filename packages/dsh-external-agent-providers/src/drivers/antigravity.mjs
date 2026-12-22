@@ -197,6 +197,7 @@ function probeAntigravityModels(resolveBinary, onUpdate, onDone) {
 export function createAntigravityDriver(options = {}) {
   let configuredBinaryPath = typeof options.binaryPath === 'string' ? options.binaryPath.trim() : '';
   const resolveBinary = () => findBinaryExecutable('agy', configuredBinaryPath || undefined);
+  const legacyGuidance = new Map();
 
   return {
     contractVersion: 1,
@@ -352,7 +353,7 @@ export function createAntigravityDriver(options = {}) {
               info?.agentCapabilities?.session_capabilities?.fork,
           );
           if (!supportsFork) {
-            throw new Error('Installed Antigravity CLI does not support session/fork');
+            throw Object.assign(new Error('Installed Antigravity CLI does not support session/fork'), { code: 'EXTERNAL_FORK_UNAVAILABLE' });
           }
           loadingHistory = true;
           try {
@@ -430,12 +431,9 @@ export function createAntigravityDriver(options = {}) {
           }
         }
         const promptPrefixes = [];
-        if (
-          systemPromptAppend &&
-          !supportsNativeSystemPromptAppend &&
-          !input.externalSessionId &&
-          !input.forkFromSessionId
-        ) {
+        const legacyKey = JSON.stringify([input.cwd, sessionId]);
+        if (systemPromptAppend && !supportsNativeSystemPromptAppend &&
+            (!input.externalSessionId || legacyGuidance.get(legacyKey) !== systemPromptAppend)) {
           promptPrefixes.push(systemPromptAppend);
         }
         if (isPlanMode && !usedNativePlanMode) {
@@ -450,12 +448,23 @@ export function createAntigravityDriver(options = {}) {
           sessionId,
           prompt: buildAcpPromptBlocks(promptText, input.attachments, supportsImage),
         });
+        if (result?.usage) {
+          const { inputTokens, outputTokens, cachedReadTokens, cachedWriteTokens } = result.usage;
+          sink.emit({
+            type: 'usage',
+            usage: { inputTokens, outputTokens, cacheReadTokens: cachedReadTokens, cacheWriteTokens: cachedWriteTokens },
+          });
+        }
         if (result?.stopReason === 'cancelled') {
           throw new DOMException('Antigravity cancelled turn', 'AbortError');
         }
         if (result?.stopReason && result.stopReason !== 'end_turn') {
           throw new Error(`Antigravity stopped early: ${result.stopReason}`);
         }
+        if (!supportsNativeSystemPromptAppend && systemPromptAppend) {
+          legacyGuidance.set(legacyKey, systemPromptAppend);
+          if (legacyGuidance.size > 64) legacyGuidance.delete(legacyGuidance.keys().next().value);
+        } else legacyGuidance.delete(legacyKey);
         proc.complete();
       })();
 

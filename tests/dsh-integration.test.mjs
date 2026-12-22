@@ -25,6 +25,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { createInterface } from 'node:readline';
 import test from 'node:test';
 import { Context } from '@deepseek-ai/cordis';
@@ -254,6 +255,102 @@ async function bootTestHarness(workspaceDir, sessionsDir, { withRegistry = true,
 
   return { ctx, mockNative };
 }
+
+const routeSelection = provider => ({ provider, model: provider === 'mock-native' ? 'mock-native-1' : 'default' });
+
+for (const [first, next] of [['alpha', 'beta'], ['alpha', 'mock-native'], ['mock-native', 'alpha']]) {
+  for (const method of ['inject', 'steer']) {
+    test(`turn route: ${first} to ${next} with ${method}`, async t => {
+      const root = mkdtempSync(join(tmpdir(), 'turn-route-'));
+      const { ctx, mockNative } = await bootTestHarness(root, join(root, 'sessions'));
+      t.after(async () => { await ctx.fiber.dispose(); rmSync(root, { recursive: true, force: true }); });
+      const calls = [], contexts = [], selections = [];
+      ctx.on('agent/pre-step', ({ modelSelection }, nextStep) => {
+        selections.push(modelSelection.provider);
+        return nextStep();
+      });
+      for (const id of ['alpha', 'beta']) {
+        ctx.externalAgents.registerDriver(createMockDriver({ id, providerId: id, displayName: id,
+          onTurn({ output }) { calls.push(id); output('assistant', 'OK'); },
+        }));
+      }
+      ctx.externalAgents.registerTurnContributor({ id: 'route-observer', prepare(info) {
+        contexts.push(info.modelSelection?.provider);
+      } });
+      const { agent } = await ctx.agents.create({ sessionId: 'route', meta: { cwd: root }, agentOptions: routeSelection(first) });
+      let switched = false;
+      ctx.on('agent/turn-stopping', () => {
+        if (switched) return;
+        switched = true;
+        agent.model.select(routeSelection(next));
+        agent[method](userTextMessage('B'));
+        agent.followup(userTextMessage('C'));
+      });
+      agent.followup(userTextMessage('A'));
+      await agent.whenIdle();
+      const events = agent.session.snapshotEvents();
+      const expected = [first, first, next];
+      assert.deepEqual(events.filter(event => event.type === 'step/start').map(event => event.data.turn), [1, 1, 2]);
+      assert.deepEqual(selections, expected);
+      assert.deepEqual(events.filter(event => event.type === 'request/context').map(event => event.data.provider), [first, next]);
+      assert.deepEqual(events.filter(event => event.type === 'turn/end').map(event => event.data.reason.kind), ['completed', 'completed']);
+      assert.deepEqual(calls, expected.filter(provider => provider !== 'mock-native'));
+      assert.deepEqual(contexts, calls);
+      assert.equal(mockNative.requests.length, 3 - calls.length);
+      assert.equal(agent.model.current().provider, next);
+    });
+  }
+}
+
+if (process.env.YI_DRIVER_DIR) test('independent Yi v1: register, run, resume and unload', async t => {
+  const dir = process.env.YI_DRIVER_DIR;
+  const manifest = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'));
+  assert.equal(manifest.name, 'dsh-external-agent-yi');
+  const plugin = await import(pathToFileURL(join(dir, manifest.main)));
+  const root = mkdtempSync(join(tmpdir(), 'yi-integration-'));
+  const { ctx } = await bootTestHarness(root, join(root, 'sessions'));
+  t.after(async () => { await ctx.fiber.dispose(); rmSync(root, { recursive: true, force: true }); });
+  const binaryPath = join(root, 'yi-agent');
+  const modelsPath = join(root, 'models.json');
+  writeFileSync(modelsPath, JSON.stringify({ models: [{ name: 'probe' }] }));
+  writeFileSync(binaryPath, `#!/usr/bin/env node
+const { createInterface } = require('node:readline');
+let route;
+const send = value => console.log(JSON.stringify({ jsonrpc: '2.0', ...value }));
+createInterface({ input: process.stdin }).on('line', line => {
+  const { id, method, params } = JSON.parse(line);
+  if (id === undefined) return;
+  if (method === 'thread/start') route = 'fresh';
+  if (method === 'thread/resume') route = 'resume:' + params.threadId;
+  send({ id, result: { thread_id: 'yi-thread' } });
+  if (method === 'turn/start') {
+    send({ method: 'item/started', params: { item: { type: 'agentMessage', id: 'reply', text: route } } });
+    send({ method: 'turn/completed', params: { status: 'completed' } });
+  }
+});
+`, { mode: 0o755 });
+  const load = () => ctx.plugin(plugin, { binaryPath, modelsPath, discoverOnStart: false });
+  const fiber = load();
+  await fiber.await();
+  const provider = 'local-yi-agent';
+  const driver = ctx.externalAgents.getDriverByProvider(provider);
+  assert.equal(driver.contractVersion, 1);
+  assert.equal(driver.getBinaryPath(), binaryPath);
+  assert.equal(driver.capabilities.mcpServers, false);
+  assert.equal(ctx.externalAgents.resolveModel(provider, 'probe').id, 'probe');
+  const { agent } = await ctx.agents.create({ sessionId: 'yi-probe', meta: { cwd: root }, agentOptions: { provider, model: 'probe' } });
+  for (const text of ['A', 'B']) {
+    agent.followup(userTextMessage(text));
+    await agent.whenIdle();
+    assert.equal(agent.session.snapshotEvents().at(-1).data.reason.kind, 'completed');
+  }
+  const replies = agent.session.deriveMessages().filter(message => message.role === 'assistant');
+  assert.deepEqual(replies.map(message => message.content[0].text), ['fresh', 'resume:yi-thread']);
+  await fiber.dispose();
+  assert.equal(ctx.externalAgents.isExternalProvider(provider), false);
+  await load().await();
+  assert.equal(ctx.externalAgents.isExternalProvider(provider), true);
+});
 
 test('DSH full Cordis runtime: external CLI turn, approval, V4 JSONL reload, provider switch, and optional turn rollback', async () => {
   assert.equal(CLI_BINDING_RECORD_TYPE, 'plugin:dsh-external-agents/cli-binding');
@@ -1109,6 +1206,116 @@ async function queryMcpStdio(serverConfig, call) {
   }
 }
 
+test('external attempt: pending approval is cancelled inside its turn on driver failure', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'bridge-approval-'));
+  const { ctx } = await bootTestHarness(root, join(root, 'sessions'));
+  t.after(async () => { await ctx.fiber.dispose(); rmSync(root, { recursive: true, force: true }); });
+  const ready = Promise.withResolvers(), answer = Promise.withResolvers();
+  ctx.on('approval/request', () => { ready.resolve(); return answer.promise; });
+  let pending;
+  ctx.externalAgents.registerDriver(createMockDriver({ id: 'probe', providerId: 'probe', displayName: 'Probe',
+    async onTurn({ sink }) {
+      pending = sink.request({ kind: 'approval', toolName: 'probe' });
+      await ready.promise;
+      throw new Error('driver exited');
+    },
+  }));
+  const { agent } = await ctx.agents.create({ sessionId: 'approval', meta: { cwd: root }, agentOptions: { provider: 'probe', model: 'default' } });
+  agent.followup(userTextMessage('A'));
+  await agent.whenIdle();
+  answer.resolve('allowed-once');
+  assert.equal((await pending).allow, false);
+  const events = agent.session.snapshotEvents();
+  assert.equal(events.find(event => event.type === 'approval/decided').data.outcome, 'cancelled');
+  assert.equal(events.at(-1).type, 'turn/end');
+});
+
+test('external attempt: driver exit cancels and drains an in-flight host tool', { timeout: 5000 }, async t => {
+  const root = mkdtempSync(join(tmpdir(), 'bridge-pending-'));
+  const { ctx } = await bootTestHarness(root, join(root, 'sessions'));
+  t.after(async () => { await ctx.fiber.dispose(); rmSync(root, { recursive: true, force: true }); });
+  const ready = Promise.withResolvers();
+  let finished = false, request;
+  ctx.tools.register({
+    name: 'probe_pending', description: 'Probe', parameters: { type: 'object', properties: {} },
+    output: { schema: { type: 'string' }, render: (_, text) => [{ type: 'text', text }] },
+    execute: async (_, execution) => {
+      ready.resolve();
+      await new Promise(resolve => execution.signal.addEventListener('abort', resolve, { once: true }));
+      await new Promise(resolve => setImmediate(resolve));
+      finished = true;
+      return 'stopped';
+    },
+  });
+  ctx.externalAgents.registerDriver(createMockDriver({ id: 'probe', providerId: 'probe', displayName: 'Probe',
+    async onTurn({ mcpServers }) {
+      request = queryMcpStdio(mcpServers.dsh_host, { name: 'probe_pending' });
+      await ready.promise;
+      throw new Error('driver exited');
+    },
+  }));
+  const { agent } = await ctx.agents.create({ sessionId: 'pending', meta: { cwd: root }, agentOptions: { provider: 'probe', model: 'default' } });
+  agent.followup(userTextMessage('A'));
+  await agent.whenIdle();
+  assert.equal(finished, true);
+  await request;
+});
+
+test('external attempt: failed preparation does not suppress required context on resume', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'bridge-guidance-'));
+  const { ctx } = await bootTestHarness(root, join(root, 'sessions'));
+  t.after(async () => { await ctx.fiber.dispose(); rmSync(root, { recursive: true, force: true }); });
+  const calls = [];
+  ctx.externalAgents.registerDriver(createMockDriver({ id: 'probe', providerId: 'probe', displayName: 'Probe',
+    async onTurn({ text, bind }) { calls.push(text); bind('thread'); },
+  }));
+  const { agent } = await ctx.agents.create({ sessionId: 'guidance', meta: { cwd: root }, agentOptions: { provider: 'probe', model: 'default' } });
+  const send = async text => { agent.followup(userTextMessage(text)); await agent.whenIdle(); };
+  await send('A');
+  ctx.systemPrompt.context({ name: 'required-probe', order: 1, required: true, text: 'REQUIRED_MARKER' });
+  const dispose = ctx.externalAgents.registerTurnContributor({ prepare() { throw new Error('later failure'); } });
+  await send('B');
+  dispose();
+  await send('C');
+  assert.equal(calls.length, 3);
+  assert.match(calls[1], /REQUIRED_MARKER[\s\S]*B$/);
+  assert.equal(calls[2], 'C');
+});
+
+test('external admission: required runtime context and concluding host tool with deferred input', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'bridge-terminal-'));
+  const { ctx } = await bootTestHarness(root, join(root, 'sessions'));
+  t.after(async () => { await ctx.fiber.dispose(); rmSync(root, { recursive: true, force: true }); });
+  ctx.systemPrompt.context({ name: 'required-probe', order: 1, required: true, text: 'REQUIRED_MARKER' });
+  ctx.tools.register({
+    name: 'probe_ping', description: 'Probe', parameters: { type: 'object', properties: {} },
+    output: { schema: { type: 'string' }, render: (_, text) => [{ type: 'text', text }] },
+    execute: async (_, execution) => {
+      execution.deferContext(userTextMessage('DEFERRED_MARKER'));
+      execution.concludeTurn();
+      return 'pong';
+    },
+  });
+  const calls = [];
+  ctx.externalAgents.registerDriver(createMockDriver({ id: 'probe', providerId: 'probe', displayName: 'Probe',
+    async onTurn({ mcpServers, text, bind, signal, output }) {
+      calls.push({ text, signal });
+      bind('thread');
+      if (calls.length === 1) await queryMcpStdio(mcpServers.dsh_host, { name: 'probe_ping' });
+      output('assistant', calls.length === 1 ? 'stale-output' : 'ok');
+    },
+  }));
+  const { agent } = await ctx.agents.create({ sessionId: 'terminal', meta: { cwd: root }, agentOptions: { provider: 'probe', model: 'default' } });
+  agent.followup(userTextMessage('A'));
+  await agent.whenIdle();
+  assert.match(calls[0].text, /REQUIRED_MARKER/);
+  assert.equal(calls[0].signal.aborted, true);
+  assert.equal(calls.length, 2);
+  assert.match(calls[1].text, /DEFERRED_MARKER/);
+  assert.doesNotMatch(JSON.stringify(agent.session.snapshotEvents()), /stale-output/);
+  assert.equal(agent.session.snapshotEvents().at(-1).data.reason.kind, 'completed');
+});
+
 test('dsh_host dynamically bridges Preset/custom tools, skips minimal preset, executes via ctx.tools with single approval, deduplicates <dsh-host-environment>, and passes Plan mode', async () => {
   const root = mkdtempSync(join(tmpdir(), 'dsh-host-bridge-it-'));
   const workspaceDir = join(root, 'workspace');
@@ -1599,7 +1806,7 @@ test('Native fork routing: forkAtTurn truncates mid-session rewind, tip-only for
             // Emit session_bound before failing (simulating thread/fork ok -> turn/start fail)
             // to verify no orphan binding is persisted before fallback.
             sink.emit({ type: 'session_bound', sessionId: 'codex-orphan-failed-fork' });
-            return { done: Promise.reject(new Error('Simulated missing external thread')) };
+            return { done: Promise.reject(Object.assign(new Error('Simulated missing external thread'), { code: 'EXTERNAL_FORK_UNAVAILABLE' })) };
           }
           const sessionId = input.externalSessionId || `codex-th-${++codexThreadSeq}`;
           const turnId = `codex-turn-${++codexTurnSeq}`;

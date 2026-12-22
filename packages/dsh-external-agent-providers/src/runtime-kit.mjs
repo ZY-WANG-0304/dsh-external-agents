@@ -225,7 +225,7 @@ export function spawnJsonLineProcess(options) {
     if (!msg.method && msg.id !== undefined && pending.has(msg.id)) {
       const entry = pending.get(msg.id);
       pending.delete(msg.id);
-      if (msg.error) entry.reject(new Error(msg.error.message || 'RPC error'));
+      if (msg.error) entry.reject(Object.assign(new Error(msg.error.message || 'RPC error'), { rpcCode: msg.error.code }));
       else entry.resolve(msg.result);
       return;
     }

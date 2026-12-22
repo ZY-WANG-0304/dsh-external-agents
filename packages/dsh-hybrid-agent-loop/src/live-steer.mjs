@@ -1,20 +1,18 @@
 // Only send(..., next-step, wakeup) is eligible. The weak tag carries no
 // ordering or ownership: replacements and injected context stay in the Inbox.
-export function liveSteering(agent, handle, signal, turn, extract) {
+export function liveSteering(host, handle, signal, extract) {
   const eligible = new WeakSet();
   let accepting = true;
   let closed = false;
   let flight;
   let scheduled;
-  const active = () => !closed && !signal.aborted && !agent.lifetimeSignal.aborted;
-  const unsubscribe = agent.ctx.on('agent/inbox/discarded', ({ agent: owner }) => {
-    if (owner === agent) schedule();
-  });
+  const active = () => !closed && !signal.aborted && !host.lifetime.aborted;
+  const unsubscribe = host.onDiscard(schedule);
 
   // Let done/abort reactions run before touching the handle. This wakeup
   // carries no message; pump re-reads the current Inbox head.
   function schedule() {
-    if (accepting && active() && !flight && !scheduled && eligible.has(agent.inbox.nextStep[0])) {
+    if (accepting && active() && !flight && !scheduled && eligible.has(host.head())) {
       scheduled = setImmediate(pump);
     }
   }
@@ -28,9 +26,11 @@ export function liveSteering(agent, handle, signal, turn, extract) {
   }
 
   async function deliver(message, cutoff) {
-    const { text, imageAttachments } = extract([message], agent.loopCtx);
-    if (!text && !imageAttachments.length) return;
     try {
+      if (!host.canOffer()) return;
+      const payload = extract(message);
+      if (!payload || !active() || !accepting || host.head() !== message) return;
+      const { text, imageAttachments } = payload;
       // Race the actual driver result, without an async wrapper that could
       // move an already settled ACK past the end of the turn.
       const ack = handle.steer(text, imageAttachments);
@@ -39,19 +39,19 @@ export function liveSteering(agent, handle, signal, turn, extract) {
 
     // Cancellation stops new offers. The Inbox still owns the exact occurrence
     // and ignores ACKs for cleared, removed or edited messages.
-    if (!closed && !agent.lifetimeSignal.aborted) agent.inbox.acknowledgeLive(message, turn);
+    if (!closed && !host.lifetime.aborted) host.acknowledge(message);
   }
 
   function pump() {
     scheduled = undefined;
     if (flight || !accepting || !active()) return;
-    const head = agent.inbox.nextStep[0];
+    const head = host.head();
     if (!eligible.delete(head)) return;
     // A refused head remains in place, blocking all later live delivery.
     const cutoff = Promise.withResolvers();
     const settled = deliver(head, cutoff.promise).catch(error => {
       closed = true;
-      agent.dispatch.emit('agent/error', { turn, step: agent.phase.step, error });
+      host.report(error);
     }).finally(() => {
       flight = undefined;
       schedule();

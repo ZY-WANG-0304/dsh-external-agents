@@ -212,24 +212,48 @@ interface DriverModelEntry {
 - `externalSessionId?: string` — Previous CLI thread/session ID emitted via `session_bound` when resuming the same session.
 - `forkFromSessionId?: string` — Parent CLI thread/session ID to natively fork from when `capabilities.fork === true` (mutually exclusive with `externalSessionId`).
 - `forkAtTurnId?: string` — Inclusive external turn ID to fork through when `capabilities.forkAtTurn === true` (e.g. Codex `thread/fork` `lastTurnId`).
-- `attachments?: Array<{ path: string; mediaType?: string; name?: string }>` — Attached images/files.
+- `attachments?: Array<{ path: string; mediaType?: string; name?: string }>` — Images in encounter order. Mixed prompts mark their positions with `[Image N]` (one-based); files are inline path references. Image-only requests can have empty text. Declare image support in the model or driver catalog. Unresolved references and unsupported images fail before dispatch.
 - `mcpServers?: Record<string, { command: string; args: string[]; env?: Record<string, string> }>` — Ephemeral MCP servers contributed by DSH (including `dsh_host`).
 - `env?: Record<string, string>` — Extra environment variables from TurnContributors.
 - `systemPromptAppend?: string` — Host environment block (e.g. `<dsh-host-environment>`) when `capabilities.systemPromptAppend === true`.
-- `signal: AbortSignal` — Aborted when the user stops the turn or the session disposes.
+- `signal: AbortSignal` — Stop this invocation on abort, including user cancellation, disposal or successful host-tool conclusion. A host conclusion stops the driver, not the parent Agent. Host tool contexts still enter the next-step Inbox.
+
 ### Input, control and approval
 
 DSH owns the Inbox and turn boundaries. One `startTurn` call runs a CLI request.
+The first pre-step selects native execution or one external driver for the DSH
+turn. Switching engines affects the next turn, not injected input, steering or
+`agent/turn-stopping` continuations. A model or effort change within the same
+driver can apply to its next invocation. Contributors receive the effective
+`modelSelection`, which may differ from the user's pending choice.
+
 The same DSH turn can call the driver again for pending next-step input, before
 a separately queued followup. Settle `done` only once output and tool events are
 complete. Reject it on failure. Stop the process on `input.signal` cancellation
 and settle `done` even on cancellation. An optional handle `abort()` must be idempotent.
+
+Invalid attachments are rejected rather than retried on the next send. A policy
+change during preparation allows one fresh preparation before admission. If
+the policy keeps changing, unstarted input stays queued. On driver exit DSH
+cancels pending approvals and host tool batches and waits for settlement before
+closing the step. Prompt-prefix deduplication only records successful delivery.
+Admission fixes the execution policy immediately before publishing `step/start`.
+Settings changed by a synchronous listener apply to subsequent admissions;
+cancellation is checked again after publication, before calling `startTurn`.
+If a pre-step rewrite produces invalid input, only an independently invalid
+original message can be rejected. Valid originals remain queued without spinning.
 
 Declare `capabilities.steer` and return `steer` only for live delivery. A resolved
 `true` or `undefined` acknowledges acceptance. A rejected promise or `false` leaves
 the input in the native Inbox. Only an eligible queue head can be sent, with
 one request in flight. `done` ends the driver turn and stops new offers. Only
 the result returned by `steer()` determines acceptance.
+
+Live delivery is an optimization. A matching `agent/pre-step` listener, a
+changed model, execution policy, workspace, preset or plan mode keeps the
+message queued for normal admission. Do not run the waterfall inside a driver.
+The active CLI is not reconfigured by a settings change. Once `done` settles
+the sink is closed even while an outstanding steer ACK is being drained.
 
 On normal completion DSH waits up to ten seconds for an in-flight ACK.
 On failure or cancellation DSH cuts off the ACK when it observes the turn
@@ -240,13 +264,35 @@ RPC succeeded. DSH ignores late replies and keeps unconfirmed input in the
 Inbox, respecting edits, removals and clears. A lost ACK can cause a remote
 CLI to receive the input twice.
 
-A new wake request during failure cleanup starts another run. Pending input
-alone does not trigger an automatic retry after failure.
+A new wake request during failure cleanup (including preparation rollback)
+starts another run. Cancellation revokes earlier wakes, not later sends.
+Pending input alone does not trigger an automatic retry after failure.
 
 Use `await sink.request({ kind: 'approval', toolName, reason, detail, rawInput })`
 and proceed only on `allow === true`. Translate protocol-specific permissions,
 activities, approval responses and cancellation inside the driver. A tool name
 alone does not establish that a call targets the authenticated host bridge.
+
+### Fork and resume
+
+Only reject a native fork with `error.code = 'EXTERNAL_FORK_UNAVAILABLE'`
+when the driver knows the user request has **not** started. Generic failures,
+including ambiguous CLI exits, never authorize resubmission. Tool dispatch,
+approval, live delivery, a turn ID or output preclude fallback. An eligible
+fallback gets a fresh sink, signal and contributor scope; the current request
+is excluded from its history. Never submit it on the parent thread.
+
+Session/turn binding events identify the thread, not successful delivery.
+The host retains the last confirmed sequence until completion. Unconfirmed
+history may be supplied as context, not a request to rerun work. Returning to
+an engine uses its own checkpoint. An inherited binding is never resumed as
+the child thread, and incomplete checkpoints are not native fork targets.
+Fork must return a distinct child ID. The host never stores the parent ID as
+the fork result. An ordinary failure after `session_bound` retains the child
+as unconfirmed even before output; an explicit safe fallback discards it.
+A turn ID belongs to the currently announced session, or to the first session
+announced if it arrives first. Rebinding clears it unless the driver supplies
+the new session's turn ID explicitly.
 
 ### `sink.emit(event)`
 
@@ -259,8 +305,16 @@ Emit structured events as the CLI streams output:
 | `text_delta` | `{ type: 'text_delta', text: string }` | Stream assistant text. |
 | `reasoning_delta` | `{ type: 'reasoning_delta', text: string }` | Stream reasoning / thought text. |
 | `activity` | `{ type: 'activity', id: string, kind: 'tool' \| 'command' \| 'file' \| 'search' \| 'mcp' \| 'other', toolName?: string, activityStatus: 'running' \| 'completed' \| 'failed' \| 'declined' \| 'interrupted', detail?: string, arguments?: unknown, isError?: boolean }` | Render native DSH tool/activity cards. |
-| `usage` | `{ type: 'usage', inputTokens?: number, outputTokens?: number, cacheReadTokens?: number, cacheWriteTokens?: number }` | Report token usage for the turn. |
+| `usage` | `{ type: 'usage', inputTokens?: number, outputTokens?: number, cacheReadTokens?: number, cacheWriteTokens?: number }` | Report cumulative counters for this invocation, not deltas. Input excludes both cache buckets. The latest value per counter is settled once, including usage-only completions. |
 | `notice` | `{ type: 'notice', text: string }` | Show a progress notice. |
+
+Activity IDs must be unique within an invocation. The first terminal event
+wins. Non-success states imply error even without `isError`; unfinished calls
+are not reported as successes. Built-in `kind: 'plan', activityStatus:
+'reported'` progress and notices are reasoning, not tool requests. For the
+optional text `itemId`/`replace` extension, send the final snapshot before
+the containing stream settles. The canonical block end supersedes its deltas;
+already committed messages cannot be rewritten by a later delta.
 
 ---
 

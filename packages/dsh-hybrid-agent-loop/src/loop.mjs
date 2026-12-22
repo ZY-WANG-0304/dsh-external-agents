@@ -1,5 +1,5 @@
 // Adapted from @deepseek-ai/dsh-agent-loop (MIT, see LICENSE.deepseek).
-import { CliPermissionError, isExternalSelection, executeSelectedTurn } from "./external-driver.mjs";
+import { CliInputError, CliPermissionError, executeSelectedTurn, selectTurnRoute } from "./compatibility.mjs";
 import { ExternalAgentsService } from "./registry.mjs";
 export { ReactLoopAgent as HybridLoopAgent, ReactLoopInbox as HybridLoopInbox, inboxProjectionDefinition, AssistantStreamAttempt };
 import { Service } from "@deepseek-ai/cordis";
@@ -192,17 +192,21 @@ var ReactLoopInbox = class {
 	* Call before `turn/end` settles the claim.
 	* @throws when the Session refuses the return; the claim stays settled by `turn/end`.
 	*/
-	returnClaims() {
-		if (!this.claimDiscarded) this.returnClaim("pending");
+	returnClaims(excludeId) {
+		if (!this.claimDiscarded) this.returnClaim("pending", excludeId);
 	}
 	/** Return the claim an interrupted turn left for an unopened step; a no-op after a completed turn. */
 	restoreInterrupted() {
 		this.returnClaim("interrupted");
 	}
 	/** Restore one claim list in order, skipping any occurrence already queued. */
-	returnClaim(source) {
+	returnClaim(source, excludeId) {
 		const state = this.readState();
-		const claims = state.claim[source];
+		let claims = state.claim[source];
+		if (excludeId !== undefined) {
+			if (!claims.some(message => message.id === excludeId)) return;
+			claims = claims.filter(message => message.id !== excludeId);
+		}
 		if (claims.length === 0) return;
 		const queued = new Set([...state.queues["next-turn"], ...state.queues["next-step"]].map((message) => message.id));
 		// A prepend may have moved an in-flight input before its ACK.
@@ -644,7 +648,7 @@ var ReactLoopAgent = class {
 			if (!options.keepInbox) this.inbox.clear();
 		} finally {
 			if (this.phase.kind !== "idle") {
-				if (!options.keepInbox) this.phase.wakeRequested = false;
+				if (!options.keepInbox || (this.phase.externalFailed && !this.phase.abort.signal.aborted)) this.phase.wakeRequested = false;
 				this.phase.abort.abort(cause);
 			}
 		}
@@ -684,7 +688,8 @@ var ReactLoopAgent = class {
 	wakeDriver(wakeAfterAbort = false) {
 		if (this.lifetimeSignal.aborted) return;
 		if (this.phase.kind !== "idle") {
-			if (abortedCancelCause(this.phase.abort.signal)?.kind !== "disposed" && (this.phase.kind === "maintenance" || wakeAfterAbort || this.phase.externalFailed)) this.phase.wakeRequested = true;
+			const failureWake = this.phase.externalFailed && !this.phase.abort.signal.aborted;
+			if (abortedCancelCause(this.phase.abort.signal)?.kind !== "disposed" && (this.phase.kind === "maintenance" || wakeAfterAbort || failureWake)) this.phase.wakeRequested = true;
 			return;
 		}
 		const driver = Promise.withResolvers();
@@ -730,14 +735,14 @@ var ReactLoopAgent = class {
 			}
 		}
 	}
-	async preStep(target, position) {
+	async preStep(target, position, route) {
 		/* v8 ignore next -- private callers establish the running phase before proposing a step */
 		if (this.phase.kind !== "running") throw new Error(`agent "${this.id}": pre-step outside running phase`);
 		const signal = this.phase.abort.signal;
 		const claimed = this.inbox.claim(target, position.turn);
-		const selection = this.model.current();
-		if (selection === void 0) throw new Error(`agent "${this.id}" has no provider/model: set AgentOptions.provider and AgentOptions.model or record a model selection`);
-		const external = isExternalSelection(this, selection);
+		const current = this.model.current();
+		if (current === void 0) throw new Error(`agent "${this.id}" has no provider/model: set AgentOptions.provider and AgentOptions.model or record a model selection`);
+		const { selection, external } = selectTurnRoute(this, current, route);
 		const toolStep = external ? undefined : ToolStep.capture(this.loopCtx.tools, this);
 		const assembly = external ? undefined : await this.loopCtx.systemPrompt.assemble({
 			...assembleContextFor(this, signal),
@@ -784,8 +789,7 @@ var ReactLoopAgent = class {
 		phase.turn = turn;
 		let turnEnds = null;
 		let target = "next-turn";
-		let externalDispatch = false;
-		let lastStepExternal = false;
+		const route = {};
 		try {
 			while (true) {
 				signal.throwIfAborted();
@@ -793,7 +797,7 @@ var ReactLoopAgent = class {
 				const decision = await this.preStep(target, {
 					turn,
 					step
-				});
+				}, route);
 				if (decision.kind === "reject") {
 					turnEnds = { kind: "blocked" };
 					return false;
@@ -804,11 +808,8 @@ var ReactLoopAgent = class {
 					return false;
 				}
 				signal.throwIfAborted();
-				lastStepExternal = decision.external;
 				if (decision.external) {
-					externalDispatch = true;
-					const stepEnd = await executeSelectedTurn(this, decision.selection, turn, signal, decision.messages, step);
-					externalDispatch = false;
+					const stepEnd = await executeSelectedTurn(this, route, turn, signal, decision.messages, step, AssistantStreamAttempt);
 					if (turnEnds === null || turnEnds.kind !== "max-tokens") turnEnds = stepEnd;
 				} else {
 					this.session.append("step/start", {
@@ -866,7 +867,10 @@ var ReactLoopAgent = class {
 			};
 			try {
 				// Do not replay rejected CLI input after a permission change.
-				if (!externalDispatch || (signal.aborted && !(error instanceof CliPermissionError))) this.inbox.returnClaims();
+				if (route.external && error instanceof CliInputError) {
+					if (error.messageId) this.inbox.returnClaims(error.messageId);
+					if (!signal.aborted && this.inbox.hasPending) phase.wakeRequested = true;
+				} else if (!(route.external && error instanceof CliPermissionError)) this.inbox.returnClaims();
 			} catch (returnError) {
 				this.throwError(returnError);
 			}
@@ -882,7 +886,7 @@ var ReactLoopAgent = class {
 				this.throwError(error);
 			}
 		}
-		if ((lastStepExternal && signal.aborted) || !this.inbox.hasPending) return false;
+		if ((route.external && signal.aborted) || !this.inbox.hasPending) return false;
 		phase.abort = new AbortController();
 		phase.wakeRequested = false;
 		phase.step = 0;

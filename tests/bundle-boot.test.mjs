@@ -887,6 +887,7 @@ test('DSH web-app bridges PTC tools and imports provider history through the bun
       const stored = await ctx.sessionPersistence.open(importedId, 'read');
       try {
         const { events } = await stored.read(0);
+        assert.equal(events.some(event => event.type === 'plugin:dsh-external-agents/cli-binding'), false);
         assert.equal(events.find((event) => event.type === 'assistant/message').data.message.content[0].text, answer);
       } finally {
         await stored.close();
@@ -1048,6 +1049,10 @@ test('DSH web-app bridges PTC tools and imports provider history through the bun
       const storedBound = await ctx.sessionPersistence.open(importedBoundId, 'read');
       try {
         const { events } = await storedBound.read(0);
+        const binding = events.find(event => event.type === 'plugin:dsh-external-agents/cli-binding');
+        assert.equal(binding.data.imported, true);
+        assert.equal(binding.data.dshSessionId, importedBoundId);
+        assert.equal(binding.data.syncedUpToSeq, binding.seq - 1);
         const assistantEvents = events.filter((e) => e.type === 'assistant/message');
         const allBlocks = assistantEvents.flatMap((e) => e.data?.message?.content || []);
         assert.ok(allBlocks.some((b) => b.type === 'reasoning' && b.text === 'Thinking through the request'));

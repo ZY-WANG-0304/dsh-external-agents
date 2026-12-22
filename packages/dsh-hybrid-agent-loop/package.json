@@ -24,6 +24,8 @@
   "main": "./src/index.mjs",
   "exports": {
     ".": "./src/index.mjs",
+    "./history": "./src/history.mjs",
+    "./binding-store": "./src/binding-store.mjs",
     "./locale/*.json": "./locale/*.json",
     "./package.json": "./package.json"
   },

@@ -1348,6 +1348,7 @@ export class ExternalAgentsService extends Service {
     const systemPromptAppends = [];
     /** @type {Array<() => void | Promise<void>>} */
     const cleanups = [];
+    const confirmations = [];
 
     const capabilities = normalizeCapabilities(info.driver?.capabilities);
 
@@ -1360,8 +1361,13 @@ export class ExternalAgentsService extends Service {
       planMode: Boolean(info.planMode),
       driverId: String(info.driver?.id || ''),
       providerId: String(info.driver?.provider?.id || ''),
+      modelSelection: info.selection && Object.freeze({ ...info.selection }),
       capabilities,
       signal: info.signal,
+      onToolBatch: info.onToolBatch,
+      beforeTool: info.beforeTool,
+      track: info.track,
+      onConfirmed(callback) { confirmations.push(callback); },
       addMcpServer(name, serverConfig) {
         if (typeof name !== 'string' || !name) {
           throw new TypeError('addMcpServer: name must be a non-empty string');
@@ -1410,6 +1416,7 @@ export class ExternalAgentsService extends Service {
         }
       }
     } catch (error) {
+      info.onPrepareFailure?.();
       await runCleanups();
       throw error;
     }
@@ -1419,6 +1426,9 @@ export class ExternalAgentsService extends Service {
       env,
       promptPrefixes,
       systemPromptAppends,
+      confirm() {
+        for (const callback of confirmations) callback();
+      },
       cleanup: runCleanups,
     };
   }

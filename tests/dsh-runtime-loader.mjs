@@ -34,6 +34,11 @@ function resolvePackageEntry(pkgDir, subpath = '.') {
 }
 
 export function resolve(specifier, context, nextResolve) {
+  if (specifier === 'dsh-hybrid-agent-loop/history' || specifier === 'dsh-hybrid-agent-loop/binding-store') {
+    const pkg = new URL('../packages/dsh-hybrid-agent-loop/', import.meta.url);
+    const { exports } = JSON.parse(readFileSync(new URL('package.json', pkg), 'utf8'));
+    return { url: new URL(exports[`./${specifier.split('/')[1]}`], pkg).href, shortCircuit: true };
+  }
   if (
     specifier.startsWith('@deepseek-ai/') ||
     specifier === 'zod' ||

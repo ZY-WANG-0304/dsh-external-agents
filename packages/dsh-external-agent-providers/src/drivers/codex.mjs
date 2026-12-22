@@ -16,6 +16,17 @@ import {
   stopProcess,
 } from '../runtime-kit.mjs';
 
+function commandApprovalDetail(params) {
+  const { cwd, reason, ...details } = params;
+  for (const key of ['threadId', 'turnId', 'itemId', 'startedAtMs', 'kind']) delete details[key];
+  if (params.command) {
+    delete details.command;
+    delete details.commandActions;
+  }
+  return [cwd && `Working directory: ${cwd}`, reason && `Reason: ${reason}`,
+    Object.keys(details).length && JSON.stringify(details)].filter(Boolean).join('\n');
+}
+
 const DEFAULT_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
 const HOST_MCP_SERVER_NAME = 'dsh_host';
 const CODEX_PLAN_DIRECTIVE =
@@ -248,6 +259,32 @@ export function createCodexDriver(options = {}) {
       const isReadOnly = input.permission === 'readOnly';
       let activeThreadId = null;
       let activeTurnId = null;
+      const counters = { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 };
+      const baseline = {};
+      const earlyUsage = [];
+      const reportUsage = ({ turnId, tokenUsage }) => {
+        if (turnId && turnId !== activeTurnId) return;
+        const { last, total, modelContextWindow } = tokenUsage ?? {};
+        if (!last) return;
+        for (const key of Object.keys(counters)) {
+          const value = last[key] ?? (key === 'inputTokens' ? (last.totalTokens ?? 0) - (last.outputTokens ?? 0) : 0);
+          if (Number.isSafeInteger(total?.[key])) {
+            baseline[key] ??= total[key] - value - counters[key];
+            counters[key] = Math.max(counters[key], total[key] - baseline[key]);
+          } else if (Number.isSafeInteger(value) && value >= 0) {
+            counters[key] += value;
+          }
+        }
+        sink.emit({
+          type: 'usage',
+          usage: {
+            inputTokens: Math.max(0, counters.inputTokens - counters.cachedInputTokens),
+            cacheReadTokens: counters.cachedInputTokens,
+            outputTokens: counters.outputTokens,
+            ...(typeof modelContextWindow === 'number' ? { contextWindow: modelContextWindow } : {}),
+          },
+        });
+      };
       let bootFinished = false;
       let completedBeforeBoot = false;
 
@@ -299,7 +336,7 @@ export function createCodexDriver(options = {}) {
                     reason: isCommand
                       ? `Codex requests permission to execute command: ${params.command || '(command)'}`
                       : 'Codex requests permission to modify workspace files',
-                    detail: JSON.stringify(params),
+                  detail: isCommand ? commandApprovalDetail(params) : JSON.stringify(params),
                     rawInput: params,
                   });
               result = { decision: decision?.allow ? 'accept' : 'decline' };
@@ -321,19 +358,10 @@ export function createCodexDriver(options = {}) {
           }
 
           if (msg.method === 'thread/tokenUsage/updated') {
-            const last = params.tokenUsage?.last;
-            if (last) {
-              sink.emit({
-                type: 'usage',
-                usage: {
-                  inputTokens: last.inputTokens ?? last.totalTokens ?? 0,
-                  outputTokens: last.outputTokens ?? 0,
-                  ...(typeof params.tokenUsage?.modelContextWindow === 'number'
-                    ? { contextWindow: params.tokenUsage.modelContextWindow }
-                    : {}),
-                },
-              });
-            }
+            if (!activeThreadId || (params.threadId && params.threadId !== activeThreadId)) return;
+            if (!bootFinished) earlyUsage.push(params);
+            else reportUsage(params);
+            return;
           }
 
           if (msg.method === 'item/reasoning/summaryTextDelta' && typeof params.delta === 'string') {
@@ -430,6 +458,8 @@ export function createCodexDriver(options = {}) {
               ...setup,
               threadId: input.forkFromSessionId,
               ...(input.forkAtTurnId ? { lastTurnId: input.forkAtTurnId } : {}),
+            }).catch(cause => {
+              throw Object.assign(new Error('Codex fork unavailable', { cause }), { code: 'EXTERNAL_FORK_UNAVAILABLE' });
             })
           : input.externalSessionId
             ? await proc.rpc('thread/resume', { ...setup, threadId: input.externalSessionId })
@@ -456,7 +486,8 @@ export function createCodexDriver(options = {}) {
                 },
               },
             });
-          } catch {
+          } catch (error) {
+            if (error.rpcCode !== -32602 || !/collaboration.?mode/i.test(error.message)) throw error;
             // Fallback cleanly for Codex versions without experimental `collaborationMode`;
             // `sandbox: 'read-only'` + `developerInstructions` still enforce plan mode.
             started = await proc.rpc('turn/start', baseTurnParams);
@@ -469,6 +500,8 @@ export function createCodexDriver(options = {}) {
           sink.emit({ type: 'turn_bound', turnId: activeTurnId });
         }
         bootFinished = true;
+        for (const sample of earlyUsage) reportUsage(sample);
+        earlyUsage.length = 0;
         if (completedBeforeBoot) {
           proc.complete();
         }

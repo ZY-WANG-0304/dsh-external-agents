@@ -315,8 +315,7 @@ export function createClaudeDriver(options = {}) {
             : []),
       ];
 
-      let currentInputTokens = 0;
-      let currentOutputTokens = 0;
+      const messageUsage = new Map();
       let currentModel = '';
       let receivedText = false;
 
@@ -420,23 +419,22 @@ export function createClaudeDriver(options = {}) {
             }
 
             if (msg.type === 'assistant' && msg.message?.usage) {
-              const usage = msg.message.usage;
-              currentInputTokens =
-                (usage.input_tokens || 0) +
-                (usage.cache_read_input_tokens || 0) +
-                (usage.cache_creation_input_tokens || 0);
-              currentOutputTokens += usage.output_tokens || 0;
+              messageUsage.set(msg.message.id ?? messageUsage.size, msg.message.usage);
               currentModel = msg.message.model || currentModel;
             }
 
             if (msg.type === 'result') {
               const contextWindow = msg.modelUsage?.[currentModel]?.contextWindow;
-              if (currentInputTokens > 0 || currentOutputTokens > 0 || contextWindow) {
+              if (msg.usage || messageUsage.size || contextWindow) {
+                const samples = msg.usage ? [msg.usage] : [...messageUsage.values()];
+                const sum = key => samples.reduce((total, sample) => total + (sample[key] ?? 0), 0);
                 sink.emit({
                   type: 'usage',
                   usage: {
-                    inputTokens: currentInputTokens,
-                    outputTokens: currentOutputTokens,
+                    inputTokens: sum('input_tokens'),
+                    outputTokens: sum('output_tokens'),
+                    cacheReadTokens: sum('cache_read_input_tokens'),
+                    cacheWriteTokens: sum('cache_creation_input_tokens'),
                     ...(typeof contextWindow === 'number' ? { contextWindow } : {}),
                   },
                 });

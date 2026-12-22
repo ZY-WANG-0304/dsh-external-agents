@@ -14,6 +14,7 @@ import { Service } from '@deepseek-ai/cordis';
 import { ToolCallId } from '@deepseek-ai/dsh-llm';
 import { appendPluginRecord, pluginRecordOf } from '@deepseek-ai/dsh-session-store';
 import { ToolStep } from '@deepseek-ai/dsh-tools/pipeline';
+import { ToolBatchExecutionError } from '@deepseek-ai/dsh-tools';
 import z from '@deepseek-ai/schemastery';
 import { openLocalMcpBridge } from './bridge.mjs';
 import { buildDshHostEnvironmentBlock } from './host-context.mjs';
@@ -718,6 +719,9 @@ export class ExternalHostBridgeService extends Service {
           toolStep,
           catalog,
           signal: turnContext.signal,
+          onToolBatch: turnContext.onToolBatch,
+          beforeTool: turnContext.beforeTool,
+          track: turnContext.track,
         });
         turnContext.addMcpServer(HOST_MCP_SERVER_NAME, bridgeHandle.config);
       }
@@ -754,7 +758,7 @@ export class ExternalHostBridgeService extends Service {
           const shouldInject = !turnContext.isResuming || prevHash !== hash;
           if (shouldInject) {
             turnContext.prependPrompt(hostEnvBlock);
-            this.rememberContextHash(cacheKey, hash);
+            turnContext.onConfirmed?.(() => this.rememberContextHash(cacheKey, hash));
           }
         }
       }
@@ -786,11 +790,13 @@ export class ExternalHostBridgeService extends Service {
    * Open an ephemeral authenticated local MCP bridge serving `catalog` via `toolsService.execute`.
    * @param {{ parentAgent: any; toolsService: any; toolStep: any; catalog: { mcpTools: any[]; mcpToDsh: Map<string, string> }; signal: AbortSignal }} params
    */
-  async openForCatalog({ parentAgent, toolsService, toolStep, catalog, signal }) {
+  async openForCatalog({ parentAgent, toolsService, toolStep, catalog, signal, beforeTool, onToolBatch, track }) {
     const bridge = await openLocalMcpBridge({
       serverName: HOST_MCP_SERVER_NAME,
       listTools: () => catalog.mcpTools,
       callTool: async (mcpToolName, args) => {
+        signal.throwIfAborted();
+        beforeTool?.();
         if (mcpToolName === SESSION_HISTORY_TOOL_NAME && !catalog.mcpToDsh.has(mcpToolName)) {
           return executeSessionHistoryTool(parentAgent?.session, args);
         }
@@ -818,10 +824,17 @@ export class ExternalHostBridgeService extends Service {
         };
         const runBatch = () => toolsService.execute(batchInput);
         const agentsService = parentAgent?.ctx?.get?.('agents') ?? this.hostCtx.get?.('agents');
-        const batch =
-          typeof agentsService?.withInitiator === 'function'
-            ? await agentsService.withInitiator(parentAgent, runBatch)
-            : await runBatch();
+        let batch;
+        try {
+          const operation = Promise.resolve(typeof agentsService?.withInitiator === 'function'
+            ? agentsService.withInitiator(parentAgent, runBatch)
+            : runBatch());
+          batch = await (track ? track(operation) : operation);
+        } catch (error) {
+          if (error instanceof ToolBatchExecutionError) onToolBatch?.(error.partial);
+          throw error;
+        }
+        onToolBatch?.(batch);
         const outcome = batch?.results?.[0];
         if (!outcome) {
           return {

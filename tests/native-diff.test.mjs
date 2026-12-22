@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -257,6 +257,9 @@ const scenarios = {
   'queued model switch in step/end microtask': { queue: true, microtask: switchModel, calls: 2 },
   'retry then cancel at turn/end': { retry: true, queue: true, end: agent => cancel(agent, true), calls: 3 },
 };
+
+const baseline = readFileSync(new URL('./native-baseline.txt', import.meta.url), 'utf8').trim().split(/\r?\n/);
+assert.deepEqual(Object.keys(scenarios).sort(), baseline.sort(), 'Review changes to the native scenario inventory');
 
 for (const [name, scenario] of Object.entries(scenarios)) {
   test(`native parity: ${name}`, async () => {

@@ -18,6 +18,9 @@
  *      pointer so the agent can pull omitted turns on demand.
  */
 
+import { collectSessionSurfaceItems, historyTurns, sliceTurns } from './history.mjs';
+export { collectSessionSurfaceItems };
+
 export const DEFAULT_HANDOFF_TOKEN_CAP = 16000;
 export const MIN_HANDOFF_TOKEN_CAP = 1024;
 export const MAX_HANDOFF_TOKEN_CAP = 64000;
@@ -114,30 +117,6 @@ export function computeHandoffCharBudget(options = {}) {
   return Math.floor(effectiveTokens * DEFAULT_CHARS_PER_TOKEN);
 }
 
-function extractMessageText(msg) {
-  if (!msg || !Array.isArray(msg.content)) return '';
-  return msg.content
-    .filter((block) => block?.type === 'text' && typeof block.text === 'string')
-    .map((block) => block.text.trim())
-    .filter(Boolean)
-    .join('\n');
-}
-
-function extractToolCalls(msg) {
-  if (!msg || !Array.isArray(msg.content)) return [];
-  const calls = [];
-  for (const block of msg.content) {
-    if (block?.type === 'tool-call' && typeof block.name === 'string') {
-      calls.push({
-        id: typeof block.id === 'string' ? block.id : '',
-        name: block.name,
-        arguments: typeof block.arguments === 'string' ? block.arguments : '',
-      });
-    }
-  }
-  return calls;
-}
-
 function summarizeToolArgs(argsJson) {
   if (typeof argsJson !== 'string' || !argsJson.trim()) return '';
   try {
@@ -175,180 +154,41 @@ function summarizeToolArgs(argsJson) {
   }
 }
 
-function extractToolResultText(msg) {
-  if (!msg) return '';
-  const parts = [];
-  if (Array.isArray(msg.content)) {
-    for (const block of msg.content) {
-      if (block?.type === 'text' && typeof block.text === 'string' && block.text.trim()) {
-        parts.push(block.text.trim());
-      }
-    }
-  }
-  return parts.join('\n');
-}
-
-/**
- * Extract ordered `(msg, seq)` pairs from a DSH session, honoring `afterSeq`.
- * Works with both full `Session` instances and lightweight test doubles.
- * @param {any} session
- * @param {number | undefined} afterSeq
- */
-export function collectSessionSurfaceItems(session, afterSeq) {
+function summarizeTurn(turn) {
+  const calls = new Map();
   const items = [];
-  const surfaceSeqs = session?.surface?.nodes ?? [];
-  const derived = session?.deriveMessages?.() ?? [];
-
-  if (Array.isArray(derived) && derived.length > 0) {
-    const hasAlignedSeqs = Array.isArray(surfaceSeqs) && surfaceSeqs.length === derived.length;
-    if (typeof afterSeq !== 'number' || hasAlignedSeqs) {
-      for (let idx = 0; idx < derived.length; idx += 1) {
-        const seq = hasAlignedSeqs && typeof surfaceSeqs[idx] === 'number' ? surfaceSeqs[idx] : idx;
-        if (typeof afterSeq === 'number' && seq <= afterSeq) continue;
-        items.push({ seq, message: derived[idx] });
-      }
-      return items;
-    }
+  for (const item of turn.items) {
+    if (item.role === 'call') {
+      const call = { role: 'call', name: item.name, callId: item.callId,
+        argsSummary: summarizeToolArgs(item.arguments), isError: false, output: '' };
+      items.push(call);
+      if (item.callId) calls.set(item.callId, call);
+    } else if (item.role === 'tool') {
+      const call = calls.get(item.callId);
+      if (call) call.isError ||= item.isError;
+      if (call && items.at(-1) === call) call.output = item.text;
+      else items.push({ role: 'result', name: call?.name ?? 'tool', isError: item.isError, output: item.text });
+    } else items.push(item);
   }
-
-  const events = session?.snapshotEvents?.() ?? [];
-  for (let idx = 0; idx < events.length; idx += 1) {
-    const event = events[idx];
-    const seq = typeof event?.seq === 'number' ? event.seq : idx;
-    if (typeof afterSeq === 'number' && seq <= afterSeq) continue;
-    if (event?.type === 'user/message') {
-      items.push({ seq, message: event.data });
-    } else if (event?.type === 'assistant/message') {
-      items.push({ seq, message: event.data?.message });
-    } else if (event?.type === 'tool/result') {
-      items.push({ seq, message: event.data?.message });
-    }
-  }
-  return items;
+  return { ...turn, items };
 }
 
-/**
- * Group surface items into logical conversation turns (`user -> assistant/tools`).
- * @param {Array<{ seq: number; message: any }>} items
- */
 export function groupItemsIntoTurns(items) {
-  /** @type {Array<{ turnIndex: number; firstSeq: number; lastSeq: number; userTexts: string[]; assistantTexts: string[]; activities: Array<{ callId: string; name: string; argsSummary: string; isError: boolean; output: string }> }>} */
-  const turns = [];
-  /** @type {Map<string, { callId: string; name: string; argsSummary: string; isError: boolean; output: string }>} */
-  const callsById = new Map();
-
-  let current = null;
-  const ensureTurn = (seq) => {
-    if (!current) {
-      current = {
-        turnIndex: turns.length + 1,
-        firstSeq: seq,
-        lastSeq: seq,
-        userTexts: [],
-        assistantTexts: [],
-        activities: [],
-      };
-      turns.push(current);
-    } else {
-      current.lastSeq = Math.max(current.lastSeq, seq);
-    }
-    return current;
-  };
-
-  for (const { seq, message } of items) {
-    if (!message || typeof message !== 'object') continue;
-    if (message.source?.kind === 'runtime-context') continue;
-
-    if (message.role === 'user') {
-      const text = extractMessageText(message);
-      if (!text) continue;
-      if (current && (current.assistantTexts.length > 0 || current.activities.length > 0)) {
-        current = null;
-      }
-      const turn = ensureTurn(seq);
-      turn.userTexts.push(text);
-      continue;
-    }
-
-    if (message.role === 'assistant') {
-      const text = extractMessageText(message);
-      const toolCalls = extractToolCalls(message);
-      if (!text && toolCalls.length === 0) continue;
-      const turn = ensureTurn(seq);
-      if (text) turn.assistantTexts.push(text);
-      for (const tc of toolCalls) {
-        const entry = {
-          callId: tc.id,
-          name: tc.name,
-          argsSummary: summarizeToolArgs(tc.arguments),
-          isError: false,
-          output: '',
-        };
-        turn.activities.push(entry);
-        if (tc.id) callsById.set(tc.id, entry);
-      }
-      continue;
-    }
-
-    if (message.role === 'tool') {
-      const output = extractToolResultText(message);
-      const isError = Boolean(message.isError);
-      const callId = typeof message.callId === 'string' ? message.callId : '';
-      const matched = callId ? callsById.get(callId) : undefined;
-      if (matched) {
-        matched.isError = matched.isError || isError;
-        if (output) {
-          matched.output = matched.output ? `${matched.output}\n${output}` : output;
-        }
-        if (current) current.lastSeq = Math.max(current.lastSeq, seq);
-      } else if (output) {
-        const turn = ensureTurn(seq);
-        turn.activities.push({
-          callId,
-          name: 'tool',
-          argsSummary: '',
-          isError,
-          output,
-        });
-      }
-    }
-  }
-
-  return turns.filter(
-    (turn) =>
-      turn.userTexts.length > 0 ||
-      turn.assistantTexts.length > 0 ||
-      turn.activities.length > 0,
-  );
+  return historyTurns(items).map(summarizeTurn);
 }
 
 function formatTurn(turn, { maxMessageChars, maxToolOutputChars }) {
-  const sections = [];
-  if (turn.userTexts.length > 0) {
-    const userJoined = turn.userTexts.join('\n\n');
-    sections.push(`User: ${truncateHeadTail(userJoined, maxMessageChars)}`);
-  }
-  if (turn.activities.length > 0) {
-    const activityLines = turn.activities.map((act) => {
-      const status = act.isError ? 'error' : 'ok';
-      const header = act.argsSummary
-        ? `- [${act.name} (${status})] ${act.argsSummary}`
-        : `- [${act.name} (${status})]`;
-      const rawOutput = act.output.trim();
-      if (!rawOutput || rawOutput === 'Completed') return header;
-      const bounded = truncateHeadTail(rawOutput, maxToolOutputChars);
-      const indented = bounded.includes('\n')
-        ? `\n  ${bounded.replace(/\n/g, '\n  ')}`
-        : ` -> ${bounded}`;
-      return `${header}${indented}`;
-    });
-    sections.push(`Activities:\n${activityLines.join('\n')}`);
-  }
-  if (turn.assistantTexts.length > 0) {
-    const assistantJoined = turn.assistantTexts.join('\n\n');
-    sections.push(`Assistant: ${truncateHeadTail(assistantJoined, maxMessageChars)}`);
-  }
-  return sections.join('\n');
+  return turn.items.map(item => {
+    if (item.role === 'user' || item.role === 'assistant') {
+      return `${item.role === 'user' ? 'User' : 'Assistant'}: ${truncateHeadTail(item.text, maxMessageChars)}`;
+    }
+    const status = item.isError ? 'error' : 'ok';
+    const label = item.role === 'call' ? 'Activity' : 'Result';
+    const header = `${label}: [${item.name} (${status})]${item.argsSummary ? ` ${item.argsSummary}` : ''}`;
+    const output = item.output.trim();
+    if (!output || output === 'Completed') return header;
+    return `${header} -> ${truncateHeadTail(output, maxToolOutputChars)}`;
+  }).join('\n');
 }
 
 /**
@@ -387,14 +227,9 @@ export function buildBudgetedHandoff(session, options = {}) {
   const pinnedRecentTurns = Math.max(1, options.pinnedRecentTurns ?? DEFAULT_PINNED_RECENT_TURNS);
   const charBudget = computeHandoffCharBudget(options);
 
-  // Group the full session first so `turnIndex` always matches the global 1-based
-  // turn numbering used by `dsh_session_history`, then filter by `afterSeq`.
-  const allItems = collectSessionSurfaceItems(session, undefined);
-  const allTurns = groupItemsIntoTurns(allItems);
-  const turns =
-    typeof afterSeq === 'number'
-      ? allTurns.filter((turn) => turn.lastSeq > afterSeq)
-      : allTurns;
+  const allTurns = historyTurns(collectSessionSurfaceItems(session));
+  const turns = sliceTurns(allTurns, typeof afterSeq === 'number' ? afterSeq + 1 : undefined, options.throughSeq)
+    .map(summarizeTurn);
   if (turns.length === 0 || charBudget <= 0) {
     return {
       text: '',

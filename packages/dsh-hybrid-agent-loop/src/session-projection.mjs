@@ -1,0 +1,328 @@
+import {
+  ToolCallId,
+  createAssistantMessage,
+  createSystemMessage,
+  createToolResultMessage,
+} from '@deepseek-ai/dsh-llm';
+import { ToolCallRecovery } from '@deepseek-ai/dsh-session';
+import { canonicalHeader, headerEquals } from '@deepseek-ai/dsh-session-store';
+
+/**
+ * Stringify tool arguments deterministically as valid JSON text.
+ * @param {unknown} value
+ */
+function serializeArguments(value) {
+  if (typeof value === 'string') {
+    try {
+      JSON.parse(value);
+      return value;
+    } catch {
+      return JSON.stringify({ input: value });
+    }
+  }
+  try {
+    return JSON.stringify(value ?? {});
+  } catch {
+    return '{}';
+  }
+}
+
+/**
+ * Ensure `request/header` and `request/context` are logged inside the open turn
+ * for the external CLI provider/model route so V4 relationships and token meters stay intact.
+ * @param {any} session
+ * @param {{ provider: string; model: string; reasoningEffort?: string }} selection
+ * @param {boolean} requestHeaderLogged
+ * @param {number | undefined} contextWindow
+ */
+function externalRequestEnvelope(session, selection, requestHeaderLogged, contextWindow) {
+  const entries = [];
+  const config = {
+    provider: selection.provider,
+    model: selection.model,
+    ...(selection.reasoningEffort ? { reasoningEffort: selection.reasoningEffort } : {}),
+  };
+  const header = canonicalHeader({ config });
+  const baseline = session.requestHeader();
+  if (!requestHeaderLogged) {
+    entries.push(['request/header', {
+      header,
+      reason: baseline === undefined ? 'initial' : 'resume',
+    }]);
+  } else if (baseline === undefined || !headerEquals(baseline, header)) {
+    entries.push(['request/header', {
+      header,
+      reason: 'change',
+      startsSeries: true,
+    }]);
+  }
+
+  const requestContext = {
+    provider: selection.provider,
+    model: selection.model,
+    ...(typeof contextWindow === 'number' ? { contextWindow } : {}),
+  };
+  const previousContext = session.requestContext();
+  if (
+    previousContext?.provider !== requestContext.provider ||
+    previousContext?.model !== requestContext.model ||
+    previousContext?.contextWindow !== requestContext.contextWindow
+  ) {
+    entries.push(['request/context', requestContext]);
+  }
+  return entries;
+}
+
+export function sessionProjection(params, host, resolvedModel) {
+  const { agent, session, selection, turn, onStepChange, claimedMessages } = params;
+  let stepNumber = params.step ?? 1;
+  let stepOpen = false;
+  let requestHeaderLogged = params.requestHeaderLogged;
+  let contextWindow = resolvedModel?.context?.contextWindow;
+  let activeStream = null;
+  const streamBlocks = [];
+  let toolRecovery = null;
+  let stopRecovery = null;
+  const settledText = new Map();
+
+  const openStep = (messages = []) => {
+    if (stepOpen) return;
+    const entries = [
+      ['step/start', { turn, step: stepNumber }],
+      ...externalRequestEnvelope(session, selection, requestHeaderLogged, contextWindow),
+    ];
+    if (session.surface.nodes.length === 0) {
+      entries.push(['system/message', { turn, step: stepNumber, message: createSystemMessage('') }, { surfaceOp: 'append' }]);
+    }
+    for (const message of messages) entries.push(['user/message', message, { surfaceOp: 'append' }]);
+    session.append(entries);
+    requestHeaderLogged = true;
+    onStepChange(stepNumber);
+    stepOpen = true;
+    toolRecovery = new ToolCallRecovery();
+    stopRecovery = agent.ctx.on('session/event', (subject, event) => {
+      if (subject === session) toolRecovery.observe(event);
+    });
+  };
+
+  const ensureStreamStarted = () => {
+    if (!stepOpen) openStep();
+    if (activeStream) return activeStream;
+    activeStream = host.createStream(stepNumber);
+    activeStream.start();
+    return activeStream;
+  };
+
+  const pushStreamText = (blockType, text, itemId, replace = false) => {
+    const previous = itemId ? settledText.get(itemId) ?? '' : '';
+    if (replace && previous && text.startsWith(previous)) text = text.slice(previous.length);
+    let block = itemId ? streamBlocks.find(entry => entry.itemId === itemId) : streamBlocks.at(-1);
+    if (!text && !(replace && block)) return;
+    const stream = ensureStreamStarted();
+    if (!block || block.type !== blockType || block.itemId !== itemId) {
+      block = { index: streamBlocks.length, type: blockType, itemId, text: '' };
+      streamBlocks.push(block);
+      stream.push({ type: 'block-start', index: block.index, blockType });
+    }
+    const delta = replace ? (text.startsWith(block.text) ? text.slice(block.text.length) : '') : text;
+    block.text = replace ? text : block.text + text;
+    if (delta) stream.push({
+      type: blockType === 'reasoning' ? 'reasoning-delta' : 'text-delta',
+      index: block.index,
+      text: delta,
+    });
+  };
+
+  const commitAssistantStep = ({ toolCalls = [], usage, interrupted = false, failed = false } = {}) => {
+    if (!activeStream && !toolCalls.length && !usage) return;
+    const stream = ensureStreamStarted();
+    for (const { index, itemId, type, text } of streamBlocks) {
+      stream.push({ type: 'block-end', index, block: { type, text } });
+      if (itemId) settledText.set(itemId, (settledText.get(itemId) ?? '') + text);
+    }
+    let currentBlockIndex = streamBlocks.length - 1;
+    streamBlocks.length = 0;
+    for (const tc of toolCalls) {
+      currentBlockIndex += 1;
+      const callId = ToolCallId(tc.callId);
+      stream.push({ type: 'block-start', index: currentBlockIndex, blockType: 'tool-call' });
+      stream.push({
+        type: 'tool-call-delta',
+        index: currentBlockIndex,
+        id: callId,
+        name: tc.toolName,
+        argumentsDelta: tc.argsJson,
+      });
+      stream.push({
+        type: 'block-end',
+        index: currentBlockIndex,
+        block: {
+          type: 'tool-call',
+          id: callId,
+          name: tc.toolName,
+          arguments: tc.argsJson,
+        },
+      });
+    }
+    if (usage) {
+      stream.push({
+        type: 'usage',
+        usage: {
+          inputTokens: usage.inputTokens ?? 0,
+          outputTokens: usage.outputTokens ?? 0,
+          ...(usage.cacheReadTokens !== undefined ? { cacheReadTokens: usage.cacheReadTokens } : {}),
+          ...(usage.cacheWriteTokens !== undefined ? { cacheWriteTokens: usage.cacheWriteTokens } : {}),
+        },
+      });
+    }
+    stream.push({
+      type: 'finish',
+      reason: interrupted
+        ? { kind: 'aborted', failure: { message: 'Turn interrupted', code: 'ABORTED' } }
+        : failed ? { kind: 'error', failure: { message: 'External driver failed', code: 'UNKNOWN' } } : { kind: 'stop' },
+    });
+
+    const blocks = interrupted ? stream.interruptedBlocks() : stream.blocks();
+    if (blocks.length > 0) {
+      const message = createAssistantMessage({
+        content: blocks,
+        source: {
+          provider: selection.provider,
+          model: selection.model,
+        },
+      });
+      stream.settle('assistant/message', () =>
+        session.append(
+          'assistant/message',
+          {
+            turn,
+            step: stepNumber,
+            message,
+            ...(interrupted ? { interrupted: true } : {}),
+            ...(stream.usage ? { usage: stream.usage } : {}),
+            stream: stream.stream,
+          },
+          { surfaceOp: 'append' },
+        ).seq,
+      );
+    } else {
+      stream.settle('assistant/attempt', () =>
+        session.append('assistant/attempt', {
+          turn,
+          step: stepNumber,
+          stream: stream.stream,
+        }).seq,
+      );
+    }
+    activeStream = null;
+  };
+
+  const closeStep = (recoverPendingTools = false) => {
+    if (!stepOpen) return;
+    try {
+      if (recoverPendingTools && toolRecovery) {
+        for (const recoveryEvent of toolRecovery.results()) {
+          session.append('tool/result', recoveryEvent.data, {
+            surfaceOp: 'append',
+            ...(recoveryEvent.sourceEventSeqs === undefined
+              ? {}
+              : { sourceEventSeqs: recoveryEvent.sourceEventSeqs }),
+          });
+        }
+      }
+    } finally {
+      if (stopRecovery) {
+        stopRecovery();
+        stopRecovery = null;
+      }
+      toolRecovery = null;
+      session.append('step/end', { turn, step: stepNumber });
+      stepOpen = false;
+      stepNumber += 1;
+    }
+  };
+
+  const describeTool = activity => {
+    const callId = `ext_${turn}_${stepNumber}_${activity.id}`;
+    const toolName = String(activity.toolName || activity.kind || 'external_tool');
+    const argsJson = serializeArguments(activity.arguments ?? { text: activity.text ?? '' });
+    return { callId, toolName, argsJson };
+  };
+
+  const recordToolStart = entry => {
+    const { callId, toolName, argsJson } = entry;
+    if (!stepOpen) openStep();
+    commitAssistantStep({ toolCalls: [entry] });
+    session.append('tool/call', {
+      turn,
+      step: stepNumber,
+      callId: ToolCallId(callId),
+      name: toolName,
+      arguments: argsJson,
+    });
+  };
+
+  const recordToolCompletion = (entry, activity, allSettled) => {
+    commitAssistantStep();
+    const isError = activity.activityStatus !== 'completed' || activity.isError === true;
+    const summaryText =
+      activity.detail ||
+      activity.text ||
+      (isError ? `Tool ${entry.toolName} ${activity.activityStatus === 'completed' ? 'failed' : activity.activityStatus}` : 'Completed');
+    const message = createToolResultMessage({
+      callId: ToolCallId(entry.callId),
+      content: [{ type: 'text', text: String(summaryText) }],
+      isError,
+    });
+    session.append(
+      'tool/result',
+      {
+        turn,
+        step: stepNumber,
+        message,
+        ...(isError
+          ? {
+              error: {
+                name: 'ExternalToolError',
+                code: 'EXTERNAL_TOOL_ERROR',
+                reason: String(summaryText).slice(0, 400),
+              },
+            }
+          : {}),
+      },
+      { surfaceOp: 'append' },
+    );
+    if (allSettled) {
+      closeStep(false);
+    }
+  };
+
+  return {
+    admit() { openStep(claimedMessages); },
+    text: pushStreamText,
+    describeTool,
+    startTool: recordToolStart,
+    completeTool: recordToolCompletion,
+    updateWindow(size) {
+      contextWindow = size;
+      if (session.requestContext()?.contextWindow !== size) {
+        session.append('request/context', { provider: selection.provider, model: selection.model, contextWindow: size });
+      }
+    },
+    finish(usage) {
+      commitAssistantStep({ usage });
+      closeStep(false);
+      return { turnEndReason: { kind: 'completed' }, requestHeaderLogged };
+    },
+    fail(usage, interrupted) {
+      if (activeStream || usage) {
+        try {
+          commitAssistantStep({ usage, interrupted, failed: true });
+        } catch {
+          if (activeStream && !activeStream.ended) activeStream.abandon();
+        }
+      }
+      closeStep(true);
+    },
+  };
+}

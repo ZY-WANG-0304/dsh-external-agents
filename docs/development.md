@@ -33,6 +33,9 @@ npm run test:packed
 
 ### Review an Agent Loop upgrade
 
+Use the [compatibility checklist and unified upgrade gate](dsh-compatibility.md)
+after reviewing the candidate. The commands below also work independently for diagnosis.
+
 Point `DSH_MODULES_DIR` at the target DSH installation, including the official
 `@deepseek-ai/dsh-agent-loop` package. Run `npm run test:native-diff` separately
 from the external driver tests. Each scenario runs in two isolated Cordis contexts
@@ -48,8 +51,8 @@ requires the official `dsh-token-meter` and `dsh-compaction-basic` packages too.
 The official package matches `upstream/dsh-agent-loop/index.js` byte for byte.
 All 64 probes match after the fix. Keep the native step inline: awaiting a
 wrapper changes the order of `step/end` and `agent/turn-stopping` callbacks.
-Only the last executed step's route controls the external post-turn cancel
-policy, even if a listener changes the model. A driver owns a provider route
+The first pre-step fixes the engine for the turn, even if a listener changes
+the pending selection. A driver owns a provider route
 only while it holds the corresponding LLM adapter registration.
 
 Against the pre-fix Hybrid source at `309c9ec`, 51 of 64 probes matched. The table
