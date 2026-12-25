@@ -1,6 +1,6 @@
 {
   "name": "dsh-external-host-bridge",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "type": "module",
   "description": "Unified DSH host bridge for external coding agents: bridges DSH host tools via dsh_host MCP, delivers DSH skills and MCP servers through native provider mechanisms, and injects incremental DSH host/preset context",
   "license": "MIT",

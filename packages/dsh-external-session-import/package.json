@@ -1,6 +1,6 @@
 {
   "name": "dsh-external-session-import",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "type": "module",
   "description": "External session import subplugin for the dsh-external-agents bundle",
   "license": "MIT",

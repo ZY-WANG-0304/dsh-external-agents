@@ -1143,11 +1143,11 @@ test('dsh_host dynamically bridges Preset/custom tools, skips minimal preset, ex
         execute: async ({ query }) => ({ text: `session_search:${query}` }),
       });
       ctx.tools.register({
-        name: 'mcp__open_motion__ping',
+        name: 'mcp__demo_mcp__ping',
         description: 'Bridged MCP tool for open-motion server',
         parameters: { type: 'object', properties: {}, additionalProperties: false },
         output: textOutput,
-        execute: async () => ({ text: 'open_motion:pong' }),
+        execute: async () => ({ text: 'demo_mcp:pong' }),
       });
       ctx.tools.register({
         name: 'list_mcp_resources',
@@ -1204,7 +1204,7 @@ test('dsh_host dynamically bridges Preset/custom tools, skips minimal preset, ex
       });
       ctx.provide('mcpManager', {
         entries: () => ({
-          open_motion: {
+          demo_mcp: {
             transport: 'stdio',
             command: 'node',
             args: ['open-motion-server.mjs'],
@@ -1222,7 +1222,7 @@ test('dsh_host dynamically bridges Preset/custom tools, skips minimal preset, ex
           },
         }),
         list: () => [
-          { name: 'open_motion', configured: true, status: { state: 'connected', toolCount: 1 } },
+          { name: 'demo_mcp', configured: true, status: { state: 'connected', toolCount: 1 } },
           { name: 'credentialed', configured: true, status: { state: 'waiting-credentials' } },
         ],
       });
@@ -1394,7 +1394,7 @@ test('dsh_host dynamically bridges Preset/custom tools, skips minimal preset, ex
         'plugin_manager',
         'session_search',
       ]);
-      assert.deepEqual(driverACalls[0].mcpServerNames, ['dsh_host', 'open_motion']);
+      assert.deepEqual(driverACalls[0].mcpServerNames, ['demo_mcp', 'dsh_host']);
       assert.equal(driverACalls[0].skills.length, 36);
       assert.ok(driverACalls[0].skills.includes('dsh-doc'));
       assert.ok(driverACalls[0].skills.includes('dsh-extra-skill-35'));
@@ -1619,10 +1619,10 @@ test('dsh_host dynamically bridges Preset/custom tools, skips minimal preset, ex
       assert.equal(skillRes.skills.length, 36);
       assert.equal(skillRes.skills.filter((entry) => entry.enabled).length, 35);
       assert.ok(skillRes.skillGroups.some((group) => group.kind === 'provider'));
-      const openMotionServer = skillRes.mcpServers.find((server) => server.name === 'open_motion');
-      assert.ok(openMotionServer);
+      const demoMcpServer = skillRes.mcpServers.find((server) => server.name === 'demo_mcp');
+      assert.ok(demoMcpServer);
       assert.ok(
-        openMotionServer.tools.some((tool) => tool.fullName === 'mcp__open_motion__ping'),
+        demoMcpServer.tools.some((tool) => tool.fullName === 'mcp__demo_mcp__ping'),
         'MCP server expansion data must include its DSH-visible interfaces',
       );
       const credentialedServer = skillRes.mcpServers.find((server) => server.name === 'credentialed');
@@ -1634,7 +1634,7 @@ test('dsh_host dynamically bridges Preset/custom tools, skips minimal preset, ex
       assert.equal(driverACalls[10].skills.length, 35);
       assert.equal(driverACalls[10].skills.includes('dsh-doc'), false);
       assert.equal(driverACalls[10].skills.includes('dsh-extra-skill-35'), true);
-      assert.deepEqual(driverACalls[10].mcpServerNames, ['dsh_host', 'open_motion']);
+      assert.deepEqual(driverACalls[10].mcpServerNames, ['demo_mcp', 'dsh_host']);
 
       // 8d. MCP delivery is server-level: disabling one DSH server removes its
       // native config from the turn while the other server and host tools remain.
@@ -1642,10 +1642,10 @@ test('dsh_host dynamically bridges Preset/custom tools, skips minimal preset, ex
         hostContext: true,
         disabledTools: [],
         disabledSkills: [],
-        disabledMcpServers: ['open_motion'],
+        disabledMcpServers: ['demo_mcp'],
       });
-      assert.deepEqual(mcpRes.disabledMcpServers, ['open_motion']);
-      assert.equal(mcpRes.mcpServers.find((server) => server.name === 'open_motion')?.enabled, false);
+      assert.deepEqual(mcpRes.disabledMcpServers, ['demo_mcp']);
+      assert.equal(mcpRes.mcpServers.find((server) => server.name === 'demo_mcp')?.enabled, false);
       toggleHandle.agent.followup(userTextMessage('Turn with one MCP server disabled'));
       await toggleHandle.agent.whenIdle();
       assert.equal(driverACalls.length, 12);
@@ -2186,8 +2186,8 @@ test('registry validates iconUrl/iconSvg caps, external-driver accepts notice te
         execute: async () => ({ text: 'ok' }),
       });
       ctx.tools.register({
-        name: 'mcp__open_motion__ping',
-        description: 'OpenMotion ping',
+        name: 'mcp__demo_mcp__ping',
+        description: 'DemoMcp ping',
         parameters: { type: 'object', properties: {}, additionalProperties: false },
         output: {
           schema: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'], additionalProperties: false },

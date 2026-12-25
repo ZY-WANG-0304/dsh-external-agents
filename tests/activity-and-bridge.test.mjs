@@ -1366,9 +1366,9 @@ test('external-agent-providers client triggers on-demand refresh-models on menu 
     assert.equal(modelOptionsSlot.meta.order, -1);
 
     const directorySnapshot = {
-      current: { provider: 'utopia', model: 'gpt-5' },
+      current: { provider: 'mock-provider', model: 'gpt-5' },
       groups: [
-        { id: 'utopia', models: [{ id: 'gpt-5', name: 'GPT-5' }] },
+        { id: 'mock-provider', models: [{ id: 'gpt-5', name: 'GPT-5' }] },
         { id: 'local-codex', models: [{ id: 'gpt-5-codex', name: 'GPT-5 Codex' }] },
       ],
       status: 'idle',
@@ -3290,7 +3290,7 @@ test('registry display persistence reloads across restarts and survives driver c
       bridgeSkills: false,
       bridgeTools: false,
       bridgeDisabledSkills: ['dsh-doc', 'dsh-doc'],
-      bridgeDisabledMcpServers: ['openmotion'],
+      bridgeDisabledMcpServers: ['demo-mcp'],
       bridgeDisabledTools: ['plugin_manager'],
     });
     assert.deepEqual(svc1.getBridgeDefaults('local-codex'), {
@@ -3300,7 +3300,7 @@ test('registry display persistence reloads across restarts and survives driver c
       skills: false,
       tools: false,
       disabledSkills: ['dsh-doc'],
-      disabledMcpServers: ['openmotion'],
+      disabledMcpServers: ['demo-mcp'],
       disabledTools: ['plugin_manager'],
     });
     svc1.moveDriver('claude', 'codex', 'before');
@@ -3325,7 +3325,7 @@ test('registry display persistence reloads across restarts and survives driver c
       skills: false,
       tools: false,
       disabledSkills: ['dsh-doc'],
-      disabledMcpServers: ['openmotion'],
+      disabledMcpServers: ['demo-mcp'],
       disabledTools: ['plugin_manager'],
     });
     assert.deepEqual(
@@ -3337,7 +3337,7 @@ test('registry display persistence reloads across restarts and survives driver c
         skills: false,
         tools: false,
         disabledSkills: ['dsh-doc'],
-        disabledMcpServers: ['openmotion'],
+        disabledMcpServers: ['demo-mcp'],
         disabledTools: ['plugin_manager'],
       },
     );
@@ -3571,7 +3571,7 @@ test('settings page renders granular Bridge defaults cards and persists per-item
         skills: [{ name: 'dsh-doc', description: 'Docs', provider: 'filesystem', source: 'custom' }],
       },
     ],
-    mcpServers: [{ name: 'openmotion', transport: 'stdio', enabled: true, status: 'connected', tools: [] }],
+    mcpServers: [{ name: 'demo-mcp', transport: 'stdio', enabled: true, status: 'connected', tools: [] }],
     tools: [{ name: 'plugin_manager', description: 'Manage plugins', tag: 'plugin' }],
   };
   let loadedMod = null;
@@ -3787,7 +3787,7 @@ test('registry bridgeByPreset persists per-preset defaults, falls back to legacy
         },
         research: {
           skills: false,
-          disabledMcpServers: ['openmotion'],
+          disabledMcpServers: ['demo-mcp'],
         },
       },
     });
@@ -3806,7 +3806,7 @@ test('registry bridgeByPreset persists per-preset defaults, falls back to legacy
     assert.equal(researchAfter.mcp, false);
     assert.equal(researchAfter.skills, false);
     assert.equal(researchAfter.historyRecall, true);
-    assert.deepEqual(researchAfter.disabledMcpServers, ['openmotion']);
+    assert.deepEqual(researchAfter.disabledMcpServers, ['demo-mcp']);
 
     // Unconfigured preset still inherits legacy base
     const otherAfter = svc2.getBridgeDefaults('local-codex', 'custom');
@@ -3865,7 +3865,7 @@ test('host-bridge inspectCatalog uses agentPresets.acquireScope(presetId), dispo
         tools: [
           { name: 'plugin_manager', description: 'Manage plugins' },
           { name: 'taskboard_list', description: 'List board tasks' },
-          { name: 'mcp__openmotion__openmotion_assets', description: 'List assets' },
+          { name: 'mcp__demo-mcp__demo_assets', description: 'List assets' },
         ],
         skills: [
           { name: 'dsh-doc', description: 'DSH docs', source: 'bundled', provider: 'dsh' },
@@ -3938,8 +3938,8 @@ test('host-bridge inspectCatalog uses agentPresets.acquireScope(presetId), dispo
         }
         if (name === 'mcpManager') {
           return {
-            entries: () => ({ openmotion: { transport: 'stdio', command: 'openmotion', enabled: true } }),
-            list: () => [{ name: 'openmotion', configured: true, status: { state: 'connected', toolCount: 1 } }],
+            entries: () => ({ 'demo-mcp': { transport: 'stdio', command: 'demo-mcp', enabled: true } }),
+            list: () => [{ name: 'demo-mcp', configured: true, status: { state: 'connected', toolCount: 1 } }],
           };
         }
         if (name === 'externalAgents') {
@@ -4046,7 +4046,7 @@ test('settings page switches Agent presets, renders minimal notice, preserves un
       bridgeSupported: true,
       skills: [{ name: 'dsh-doc', description: 'DSH docs', source: 'bundled' }],
       skillGroups: [{ id: 'bundled', label: 'Bundled', skills: [{ name: 'dsh-doc', description: 'DSH docs', source: 'bundled' }] }],
-      mcpServers: [{ name: 'openmotion', transport: 'stdio', enabled: true, status: 'connected', tools: [{ name: 'assets', description: 'Assets' }] }],
+      mcpServers: [{ name: 'demo-mcp', transport: 'stdio', enabled: true, status: 'connected', tools: [{ name: 'assets', description: 'Assets' }] }],
       tools: [{ name: 'plugin_manager', description: 'Manage plugins', tag: 'Official' }],
     },
     research: {
@@ -4539,7 +4539,7 @@ test('three-tier default bridge policy: hard-excluded vs default-disabled (opt-i
     { name: 'dsh_session_history', description: 'Session history' },
     { name: 'skill', description: 'Load skill' },
     { name: 'skill_office', description: 'Skill helper' },
-    { name: 'mcp__openmotion__assets', description: 'MCP tool' },
+    { name: 'mcp__demo-mcp__assets', description: 'MCP tool' },
     // Tier 2: default-disabled but visible in UI catalog
     { name: 'web_search', description: 'Web search' },
     { name: 'web_fetch', description: 'Web fetch' },
@@ -4573,7 +4573,7 @@ test('three-tier default bridge policy: hard-excluded vs default-disabled (opt-i
   const visibleNames = catalog.mcpTools.map((t) => catalog.mcpToDsh.get(t.name) || t.name);
 
   // Tier 1 completely absent
-  for (const excluded of ['read', 'bash', 'terminal_open', 'todo_write', 'exit_plan_mode', 'run_code', 'dsh_session_history', 'skill', 'skill_office', 'mcp__openmotion__assets']) {
+  for (const excluded of ['read', 'bash', 'terminal_open', 'todo_write', 'exit_plan_mode', 'run_code', 'dsh_session_history', 'skill', 'skill_office', 'mcp__demo-mcp__assets']) {
     assert.equal(visibleNames.includes(excluded), false, `Tier 1 tool ${excluded} must be excluded from catalog`);
   }
   assert.ok(DEFAULT_EXCLUDED_TOOLS.includes('dsh_session_history'));
