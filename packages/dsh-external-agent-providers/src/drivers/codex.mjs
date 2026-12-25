@@ -250,11 +250,112 @@ export function createCodexDriver(options = {}) {
       const isReadOnly = input.permission === 'readOnly';
       let activeThreadId = null;
       let activeTurnId = null;
-      let bootFinished = false;
-      let completedBeforeBoot = false;
+      let turnRequested = false;
+      let announcedTurnId;
+      let earlyNotifications = [];
+      // An approval can precede the start reply. Reject known replay IDs
+      // without waiting for a reply that may itself depend on this approval.
+      const replayedTurns = new Set();
       let skillRoot = null;
       if (Array.isArray(input.skills) && input.skills.length > 0) {
         skillRoot = createSkillRoot(input.skills);
+      }
+      const inactive = (params) => {
+        const turnId = params.turnId ?? params.turn?.id;
+        if (params.threadId && activeThreadId && params.threadId !== activeThreadId) return true;
+        if (!turnRequested) return true;
+        if (!turnId) return false;
+        if (activeTurnId) return turnId !== activeTurnId;
+        return (
+          replayedTurns.has(turnId) ||
+          (announcedTurnId && turnId !== announcedTurnId)
+        );
+      };
+      async function confirmEarlyTurn(turnId, helpers) {
+        // A resumed/forked server may request approval before either start signal.
+        // Check only its latest turn summary. RPC replies bypass onMessage.
+        let timer;
+        try {
+          const latest = await Promise.race([
+            helpers
+              .rpc('thread/turns/list', { threadId: activeThreadId, limit: 1 })
+              .then((page) => page.data?.[0], () => null),
+            bootTurn.then(() => null),
+            new Promise((resolve) => {
+              timer = setTimeout(resolve, 2000);
+            }),
+          ]);
+          if (activeTurnId) return activeTurnId === turnId;
+          return latest?.status === 'inProgress' && latest.id === turnId;
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+      function notify(msg, helpers) {
+        const params = msg.params || {};
+        if (inactive(params)) return;
+        const activity = codexActivity(msg.method, params);
+        if (activity) {
+          sink.emit({ type: 'activity', activity });
+        }
+
+        if (msg.method === 'thread/tokenUsage/updated') {
+          const last = params.tokenUsage?.last;
+          if (last) {
+            sink.emit({
+              type: 'usage',
+              usage: {
+                inputTokens: last.inputTokens ?? last.totalTokens ?? 0,
+                outputTokens: last.outputTokens ?? 0,
+                ...(typeof params.tokenUsage?.modelContextWindow === 'number'
+                  ? { contextWindow: params.tokenUsage.modelContextWindow }
+                  : {}),
+              },
+            });
+          }
+        }
+
+        if (msg.method === 'item/reasoning/summaryTextDelta' && typeof params.delta === 'string') {
+          sink.emit({ type: 'reasoning_delta', text: params.delta, itemId: params.itemId });
+        }
+
+        const item = params.item;
+        if (item?.type === 'agentMessage' && item.id) {
+          const phase =
+            item.phase === 'commentary'
+              ? 'commentary'
+              : item.phase === 'final_answer'
+                ? 'final'
+                : undefined;
+          if (phase) phases.set(item.id, phase);
+          if (msg.method === 'item/completed' && typeof item.text === 'string' && item.text) {
+            sink.emit({
+              type: 'text_delta',
+              text: item.text,
+              itemId: item.id,
+              phase: phases.get(item.id),
+              replace: true,
+            });
+          }
+        }
+
+        if (msg.method === 'item/agentMessage/delta' && typeof params.delta === 'string') {
+          sink.emit({
+            type: 'text_delta',
+            text: params.delta,
+            itemId: params.itemId,
+            phase: phases.get(params.itemId),
+          });
+        }
+
+        if (msg.method === 'turn/completed') {
+          if (params.turn?.status !== 'completed') {
+            throw new Error(
+              params.turn?.error?.message || `Codex turn ended with status ${params.turn?.status}`,
+            );
+          }
+          helpers.complete();
+        }
       }
 
       const proc = spawnJsonLineProcess({
@@ -266,127 +367,93 @@ export function createCodexDriver(options = {}) {
         onMessage: async (msg, helpers) => {
           const params = msg.params || {};
 
-          if (msg.id !== undefined && msg.method) {
-            let result;
-            if (msg.method === 'mcpServer/elicitation/request') {
-              let decision;
-              if (params.mode === 'url') {
-                decision = { allow: false };
-              } else if (isDshHostCodexRequest(params)) {
-                // Avoid double approval: inner DSH `ctx.tools` handles native approvals
-                // (and in Plan mode `dsh_host` only exposes strictly read-only host tools).
-                decision = { allow: true };
-              } else {
-                decision = await sink.request({
+          if (msg.id === undefined || !msg.method) {
+            // The server may need an approval before replying to turn/start.
+            // Never block the serial message queue on that reply.
+            const id = params.turnId ?? params.turn?.id;
+            const threadId = activeThreadId ?? input.externalSessionId;
+            const matchesThread =
+              (!activeThreadId && !turnRequested) ||
+              !params.threadId ||
+              params.threadId === threadId;
+            if (!activeTurnId && (!turnRequested || earlyNotifications) && id && matchesThread) {
+              if (!turnRequested || msg.method === 'turn/completed') {
+                replayedTurns.add(id);
+                if (announcedTurnId === id) announcedTurnId = undefined;
+              } else if (msg.method === 'turn/started' && !replayedTurns.has(id)) {
+                announcedTurnId = id;
+              }
+            }
+            if (!turnRequested) return;
+            if (earlyNotifications) earlyNotifications.push([msg, helpers]);
+            else notify(msg, helpers);
+            return;
+          }
+          const turnId = params.turnId ?? params.turn?.id;
+          const ambiguous =
+            Boolean(input.externalSessionId || input.forkFromSessionId) &&
+            turnId &&
+            !activeTurnId &&
+            !announcedTurnId;
+          if (inactive(params) || (ambiguous && !(await confirmEarlyTurn(turnId, helpers)))) {
+            helpers.writeLine({
+              jsonrpc: '2.0',
+              id: msg.id,
+              error: { code: -32602, message: 'Inactive Codex turn' },
+            });
+            return;
+          }
+          let result;
+          if (msg.method === 'mcpServer/elicitation/request') {
+            let decision;
+            if (params.mode === 'url') {
+              decision = { allow: false };
+            } else if (isDshHostCodexRequest(params)) {
+              // Avoid double approval: inner DSH `ctx.tools` handles native approvals
+              // (and in Plan mode `dsh_host` only exposes strictly read-only host tools).
+              decision = { allow: true };
+            } else {
+              decision = await sink.request({
+                kind: 'approval',
+                toolName: 'mcp_elicitation',
+                reason: String(params.message || 'MCP server requests confirmation'),
+                detail: JSON.stringify(params),
+                rawInput: params,
+              });
+            }
+            const allow = Boolean(decision?.allow);
+            result = {
+              action: allow ? 'accept' : 'decline',
+              content: allow ? {} : null,
+              _meta: null,
+            };
+          } else if (
+            msg.method === 'item/commandExecution/requestApproval' ||
+            msg.method === 'item/fileChange/requestApproval'
+          ) {
+            const isCommand = msg.method === 'item/commandExecution/requestApproval';
+            const toolName = isCommand ? 'codex_command' : 'codex_file_change';
+            const decision = isPlanMode
+              ? { allow: false }
+              : await sink.request({
                   kind: 'approval',
-                  toolName: 'mcp_elicitation',
-                  reason: String(params.message || 'MCP server requests confirmation'),
+                  toolName,
+                  reason: isCommand
+                    ? `Codex requests permission to execute command: ${params.command || '(command)'}`
+                    : 'Codex requests permission to modify workspace files',
                   detail: JSON.stringify(params),
                   rawInput: params,
                 });
-              }
-              const allow = Boolean(decision?.allow);
-              result = {
-                action: allow ? 'accept' : 'decline',
-                content: allow ? {} : null,
-                _meta: null,
-              };
-            } else if (
-              msg.method === 'item/commandExecution/requestApproval' ||
-              msg.method === 'item/fileChange/requestApproval'
-            ) {
-              const isCommand = msg.method === 'item/commandExecution/requestApproval';
-              const toolName = isCommand ? 'codex_command' : 'codex_file_change';
-              const decision = isPlanMode
-                ? { allow: false }
-                : await sink.request({
-                    kind: 'approval',
-                    toolName,
-                    reason: isCommand
-                      ? `Codex requests permission to execute command: ${params.command || '(command)'}`
-                      : 'Codex requests permission to modify workspace files',
-                    detail: JSON.stringify(params),
-                    rawInput: params,
-                  });
-              result = { decision: decision?.allow ? 'accept' : 'decline' };
-            } else {
-              helpers.writeLine({
-                jsonrpc: '2.0',
-                id: msg.id,
-                error: { code: -32601, message: 'Unsupported request' },
-              });
-              return;
-            }
-            helpers.writeLine({ jsonrpc: '2.0', id: msg.id, result });
+            result = { decision: decision?.allow ? 'accept' : 'decline' };
+          } else {
+            helpers.writeLine({
+              jsonrpc: '2.0',
+              id: msg.id,
+              error: { code: -32601, message: 'Unsupported request' },
+            });
             return;
           }
-
-          const activity = codexActivity(msg.method, params);
-          if (activity) {
-            sink.emit({ type: 'activity', activity });
-          }
-
-          if (msg.method === 'thread/tokenUsage/updated') {
-            const last = params.tokenUsage?.last;
-            if (last) {
-              sink.emit({
-                type: 'usage',
-                usage: {
-                  inputTokens: last.inputTokens ?? last.totalTokens ?? 0,
-                  outputTokens: last.outputTokens ?? 0,
-                  ...(typeof params.tokenUsage?.modelContextWindow === 'number'
-                    ? { contextWindow: params.tokenUsage.modelContextWindow }
-                    : {}),
-                },
-              });
-            }
-          }
-
-          if (msg.method === 'item/reasoning/summaryTextDelta' && typeof params.delta === 'string') {
-            sink.emit({ type: 'reasoning_delta', text: params.delta, itemId: params.itemId });
-          }
-
-          const item = params.item;
-          if (item?.type === 'agentMessage' && item.id) {
-            const phase =
-              item.phase === 'commentary'
-                ? 'commentary'
-                : item.phase === 'final_answer'
-                  ? 'final'
-                  : undefined;
-            if (phase) phases.set(item.id, phase);
-            if (msg.method === 'item/completed' && typeof item.text === 'string' && item.text) {
-              sink.emit({
-                type: 'text_delta',
-                text: item.text,
-                itemId: item.id,
-                phase: phases.get(item.id),
-                replace: true,
-              });
-            }
-          }
-
-          if (msg.method === 'item/agentMessage/delta' && typeof params.delta === 'string') {
-            sink.emit({
-              type: 'text_delta',
-              text: params.delta,
-              itemId: params.itemId,
-              phase: phases.get(params.itemId),
-            });
-          }
-
-          if (msg.method === 'turn/completed') {
-            if (params.turn?.status !== 'completed') {
-              throw new Error(
-                params.turn?.error?.message || `Codex turn ended with status ${params.turn?.status}`,
-              );
-            }
-            if (bootFinished) {
-              helpers.complete();
-            } else {
-              completedBeforeBoot = true;
-            }
-          }
+          helpers.writeLine({ jsonrpc: '2.0', id: msg.id, result });
         },
       });
 
@@ -468,6 +535,7 @@ export function createCodexDriver(options = {}) {
             ? await proc.rpc('thread/resume', { ...setup, threadId: input.externalSessionId })
             : await proc.rpc('thread/start', setup);
         activeThreadId = thread.thread.id;
+        for (const turn of thread.thread.turns ?? []) replayedTurns.add(turn.id);
         sink.emit({ type: 'session_bound', sessionId: activeThreadId });
         const baseTurnParams = {
           threadId: activeThreadId,
@@ -476,6 +544,7 @@ export function createCodexDriver(options = {}) {
         };
         const resolvedModel = input.model || thread?.model || thread?.thread?.model;
         let started;
+        turnRequested = true;
         if ((isPlanMode || input.externalSessionId || input.forkFromSessionId) && resolvedModel) {
           try {
             started = await proc.rpc('turn/start', {
@@ -499,12 +568,12 @@ export function createCodexDriver(options = {}) {
         }
         activeTurnId = started?.turn?.id ?? null;
         if (activeTurnId) {
+          replayedTurns.clear();
           sink.emit({ type: 'turn_bound', turnId: activeTurnId });
         }
-        bootFinished = true;
-        if (completedBeforeBoot) {
-          proc.complete();
-        }
+        const queued = earlyNotifications;
+        earlyNotifications = null;
+        for (const [msg, helpers] of queued) notify(msg, helpers);
       })();
 
       const done = Promise.all([bootTurn, proc.done]).finally(() => removeSkillRoot(skillRoot));

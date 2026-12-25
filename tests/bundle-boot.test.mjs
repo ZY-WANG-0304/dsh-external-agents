@@ -1279,3 +1279,174 @@ test('two JSONL stores importing one session into different workspaces publish o
     rmSync(root, { recursive:true, force:true });
   }
 });
+
+test('external session import hardens flush failure, refuses incomplete logs, isolates browsing from strict checks, and serializes same native thread', async () => {
+  const { Context } = await import('@deepseek-ai/cordis');
+  const SessionStore = (await import('@deepseek-ai/dsh-session')).default;
+  const Jsonl = await import('@deepseek-ai/dsh-session-persistence-jsonl');
+  const AgentRegistry = (await import('@deepseek-ai/dsh-agent')).default;
+  const Projections = (await import('@deepseek-ai/dsh-session-projection')).default;
+  const SystemPrompt = (await import('@deepseek-ai/dsh-system-prompt')).default;
+  const Tools = (await import('@deepseek-ai/dsh-tools')).default;
+  const LlmRuntime = (await import('@deepseek-ai/dsh-llm')).default;
+  const Hybrid = (await import('../packages/dsh-hybrid-agent-loop/src/index.mjs')).default;
+  const Importer = await import('../packages/dsh-external-session-import/index.mjs');
+
+  const root = mkdtempSync(join(tmpdir(), 'dsh-import-harden-'));
+  const ctx = new Context();
+  try {
+    await ctx.plugin(Jsonl, { root: join(root, 'sessions') }).await();
+    for (const service of [
+      LlmRuntime,
+      SessionStore,
+      Projections,
+      SystemPrompt,
+      Tools,
+      AgentRegistry,
+      Hybrid,
+    ]) {
+      await ctx.plugin(service, {}).await();
+    }
+    let importRoute;
+    let listRoute;
+    ctx.provide('connection', {
+      fetch: {
+        register(route) {
+          if (route.path.endsWith('/import')) importRoute = route.fetch;
+          if (route.path.endsWith('/sessions')) listRoute = route.fetch;
+          return () => {};
+        },
+      },
+    });
+    await ctx.plugin(Importer, {}).await();
+
+    ctx.externalAgents.registerDriver({
+      contractVersion: 1,
+      id: 'probe-harden',
+      provider: { id: 'probe-harden', displayName: 'Probe Harden' },
+      initialModels: [{ id: 'default', name: 'Default' }],
+      capabilities: { resume: true, permissions: ['default'] },
+      isAvailable: () => true,
+      startTurn(_input, sink) {
+        sink.emit({ type: 'text_delta', text: 'ok' });
+        return { done: Promise.resolve() };
+      },
+    });
+    ctx.externalAgents.registerSessionImporter({
+      contractVersion: 1,
+      providerId: 'probe-harden',
+      sourceId: 'fixture',
+      displayName: 'Fixture',
+      async listProjects() {
+        return [{ id: 'p1', title: 'P1', path: root }];
+      },
+      async listSessions() {
+        return {
+          sessions: [
+            { id: 'src-a', externalSessionId: 'native-shared', cwd: root, title: 'A' },
+            { id: 'src-b', externalSessionId: 'native-shared', cwd: root, title: 'B' },
+            { id: 'src-fail', externalSessionId: 'native-fail', cwd: root, title: 'Fail' },
+          ],
+        };
+      },
+      async readSession({ sessionId }) {
+        const externalSessionId = sessionId === 'src-fail' ? 'native-fail' : 'native-shared';
+        return {
+          id: sessionId,
+          externalSessionId,
+          cwd: root,
+          model: 'default',
+          messages: [{ role: 'user', text: `msg-${sessionId}` }],
+        };
+      },
+    });
+    const sourceId = ctx.externalAgents.listSessionImporters()[0].id;
+
+    const postImport = (sessionId) =>
+      importRoute(
+        new Request('http://localhost/import', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ source: sourceId, sessionId }),
+        }),
+      );
+
+    // 1. Fail persistence when SOURCE_RECORD is written -> cleans up live agent,
+    //    refuses resuming partial session-import-* log, and retry succeeds on -1 ID.
+    let failSourceWrite = true;
+    let patchedProto = false;
+    const originalCreate = ctx.sessionPersistence.create.bind(ctx.sessionPersistence);
+    ctx.sessionPersistence.create = async (...args) => {
+      const handle = await originalCreate(...args);
+      if (!patchedProto) {
+        patchedProto = true;
+        const proto = Object.getPrototypeOf(handle);
+        const originalPersist = proto.persistContiguous;
+        proto.persistContiguous = async function (batch) {
+          if (
+            failSourceWrite &&
+            batch.some((ev) => ev.type === 'plugin:dsh-external-agents/session-import')
+          ) {
+            throw new Error('simulated source disk failure');
+          }
+          return originalPersist.call(this, batch);
+        };
+      }
+      return handle;
+    };
+
+    const failedRes = await postImport('src-fail');
+    assert.equal(failedRes.status, 502);
+    assert.equal(ctx.agents.list().length, 0, 'failed import must dispose its live agent');
+    const storedAfterFail = await ctx.sessionPersistence.list();
+    assert.equal(storedAfterFail.length, 1);
+    const partialId = storedAfterFail[0].header.id;
+    await assert.rejects(
+      () => ctx.agents.resume({ resumeSessionId: partialId }),
+      /Incomplete import/,
+    );
+
+    failSourceWrite = false;
+    const retryRes = await postImport('src-fail');
+    assert.equal(retryRes.status, 200);
+    const retryBody = await retryRes.json();
+    assert.equal(retryBody.existing, false);
+    assert.equal(retryBody.sessionId, `${partialId}-1`);
+
+    // 2. Concurrent imports with different sourceSessionIds sharing one native thread
+    //    serialize via withImportLock and produce only a single DSH session.
+    const [resA, resB] = await Promise.all([postImport('src-a'), postImport('src-b')]);
+    assert.equal(resA.status, 200);
+    assert.equal(resB.status, 200);
+    const bodyA = await resA.json();
+    const bodyB = await resB.json();
+    assert.equal(bodyA.sessionId, bodyB.sessionId);
+    assert.deepEqual([bodyA.existing, bodyB.existing].sort(), [false, true]);
+
+    // 3. Browsing stays best-effort on EIO while lock-protected duplicate check is strict.
+    const originalOpen = ctx.sessionPersistence.open.bind(ctx.sessionPersistence);
+    const originalList = ctx.sessionPersistence.list.bind(ctx.sessionPersistence);
+    let injectEio = true;
+    ctx.sessionPersistence.list = async (...args) => {
+      const items = await originalList(...args);
+      return items.map((item) => ({ ...item, revision: Symbol('changed') }));
+    };
+    ctx.sessionPersistence.open = async (key, access, ...args) => {
+      if (access === 'read' && injectEio) {
+        throw Object.assign(new Error('disk read failure'), { code: 'EIO' });
+      }
+      return originalOpen(key, access, ...args);
+    };
+    const browseUrl = new URL('http://localhost/sessions');
+    browseUrl.searchParams.set('source', sourceId);
+    browseUrl.searchParams.set('projectId', 'p1');
+    const browseRes = await listRoute(new Request(browseUrl));
+    assert.equal(browseRes.status, 200, 'browsing must remain best-effort when a stored read fails');
+    const strictFailRes = await postImport('src-a');
+    assert.equal(strictFailRes.status, 502, 'strict import duplicate check must fail on EIO');
+    injectEio = false;
+  } finally {
+    await ctx.fiber.dispose();
+    rmSync(root, { recursive: true, force: true });
+  }
+});

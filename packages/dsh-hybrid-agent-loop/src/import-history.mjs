@@ -6,11 +6,11 @@ const MAX_EVENTS = 256;
 const TARGET_BYTES = 1024 * 1024;
 
 export function* importBatches(events, historyLength, signal) {
-  // Keep the source record, CLI binding, selection and seed boundary together.
+  // Keep any optional seed suffix together. Import completion happens in Agent setup.
   // An individual event can exceed the byte target and must remain intact.
   let start = 0;
   let bytes = 0;
-  for (let i = 0; i <= historyLength; i++) {
+  for (let i = 0; i < events.length && i <= historyLength; i++) {
     signal.throwIfAborted();
     const end = i === historyLength ? events.length : i + 1;
     let size = 0;
@@ -29,10 +29,11 @@ export function* importBatches(events, historyLength, signal) {
 // Session IDs are global across workspace directories. Serialize the final
 // existence check and publication across DSH processes sharing this root.
 // SQLite releases its write lock on close or process exit, including crashes.
-async function publish(root, signal, action) {
+async function withStorageLock(root, signal, action, name = 'publish.sqlite') {
   const { DatabaseSync } = await import('node:sqlite');
-  const db = new DatabaseSync(join(root, '.import-staging', 'publish.sqlite'));
+  const db = new DatabaseSync(join(resolve(root), '.import-staging', name));
   try {
+    db.exec('PRAGMA busy_timeout = 0');
     const deadline = performance.now() + 10000;
     for (;;) {
       signal.throwIfAborted();
@@ -40,7 +41,7 @@ async function publish(root, signal, action) {
         db.exec('BEGIN IMMEDIATE');
         break;
       } catch (error) {
-        if (error.errcode !== 5 || performance.now() >= deadline) throw error; // SQLITE_BUSY
+        if ((error?.errcode & 0xff) !== 5 || performance.now() >= deadline) throw error; // SQLITE_BUSY
         await delay(20, undefined, { signal });
       }
     }
@@ -64,7 +65,7 @@ export async function stageImportHistory(persistence, session, historyLength, si
   await mkdir(staging, { recursive: true, mode: 0o700 });
   const options = { inheritedEventCount: session.inheritedEventCount, signal };
   if (first.length === events.length) {
-    return publish(root, signal, async () => {
+    return withStorageLock(root, signal, async () => {
       // create() checks every project for this ID before claiming it.
       const handle = await persistence.create(session.header, options);
       try {
@@ -101,7 +102,7 @@ export async function stageImportHistory(persistence, session, historyLength, si
     if (path.split(sep).length !== 3 || path.startsWith('..')) throw new Error('Unexpected JSONL session path');
     const target = join(root, path);
     await mkdir(dirname(target), { recursive: true, mode: 0o700 });
-    await publish(root, signal, async () => {
+    await withStorageLock(root, signal, async () => {
       if (await persistence.stat(session.header.id, { signal })) throw new Error('Session already exists');
       signal.throwIfAborted();
       await link(location.path, target);
