@@ -37,12 +37,12 @@ export function attemptBinding(plan, save) {
   return {
     observe(event, started) {
       if (event.type === 'session_bound') {
-        const next = typeof event.sessionId === 'string' && event.sessionId || event.externalSessionId;
-        if (typeof next !== 'string' || !next) return;
+        const next = typeof event.sessionId === 'string' && event.sessionId.trim() ? event.sessionId : event.externalSessionId;
+        if (typeof next !== 'string' || !next.trim()) return;
         if (sessionId && next !== sessionId) turnId = undefined;
         sessionId = next;
       }
-      if (typeof event.turnId === 'string' && event.turnId) turnId = event.turnId;
+      if (typeof event.turnId === 'string' && event.turnId.trim()) turnId = event.turnId;
       if (!fork || started) publish(false);
     },
     provisional() { publish(false); },

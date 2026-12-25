@@ -240,6 +240,7 @@ function prepareInvocation(params, host) {
   }
   const engine = driver.id;
   const checkOwner = () => {
+    externalAgents.checkHostWork?.(session.id, cwd);
     if (externalAgents.getDriverByProvider(selection.provider) !== driver ||
         (params.expectedDriver && !externalAgents.isExternalProvider(selection.provider))) {
       throw new Error('External driver changed during preparation');
@@ -247,6 +248,7 @@ function prepareInvocation(params, host) {
   };
 
   const { permission, cwd } = resolveCliExecutionPolicy(ctx, session);
+  externalAgents.checkHostWork?.(session.id, cwd);
   const planMode = resolvePlanModeActive(ctx, agent, session);
   const agentPresetId = resolveAgentPresetId(ctx, agent, session);
   const capabilities = normalizeCapabilities(driver.capabilities);
@@ -292,7 +294,7 @@ function prepareInvocation(params, host) {
   const existingBinding = readCliBinding(session, engine);
 
   const modelArg = selection.model === 'default' ? undefined : selection.model;
-  const reasoningArg = selection.reasoningEffort || '';
+  const reasoningArg = driver.capabilities?.reasoningEffort === false ? '' : selection.reasoningEffort || '';
   const plan = planBinding(existingBinding, capabilities, {
     atTip: () => isSafeForTipOnlyNativeFork(ctx, existingBinding),
     watermark: () => resolveBindingWatermarkSeq(session, existingBinding),
@@ -303,7 +305,7 @@ function prepareInvocation(params, host) {
       maxTokens: externalAgents.getHandoffSettings?.()?.maxTokens,
       contextWindow: resolvedModel?.context?.contextWindow,
       reservedText: [userPrompt, combinedSystemPromptAppend, ...contributions.promptPrefixes].filter(Boolean).join('\n\n'),
-      historyToolAvailable: capabilities.mcpServers && Object.hasOwn(contributions.mcpServers, 'dsh_host'),
+      historyToolAvailable: capabilities.mcpServers && contributions.historyToolAvailable,
       historyToolName: HISTORY_TOOL_NAME,
       throughSeq: historyEnd,
     };
@@ -314,7 +316,7 @@ function prepareInvocation(params, host) {
             ...(existingBinding?.inheritedFromFork
               ? {
                   header:
-                    'Conversation history from this rewound/forked DSH session (starting a fresh external CLI thread from the fork point):',
+                    'Conversation history from this forked DSH session (starting a fresh external CLI thread from the fork point):',
                 }
               : {}),
           })
@@ -350,6 +352,7 @@ function prepareInvocation(params, host) {
     live: host.live, liveEligible, livePayload: message => extract([message]), onSteerReady, markFailed: host.markFailed,
     inject: context => agent.inject(context),
     warn: (...args) => ctx.logger?.warn(...args),
+    holdHostWork: operation => externalAgents.holdHostWork?.(session.id, cwd, operation),
     prepareContributions: callbacks => externalAgents.prepareTurnContributions({
       sessionId: session.id, driver, selection, permission, cwd, agentPresetId, planMode, ...callbacks,
     }),

@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { setImmediate as tick } from 'node:timers/promises';
+import { setImmediate as tick, setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
 import { Context } from '@deepseek-ai/cordis';
 import AgentRegistry from '@deepseek-ai/dsh-agent';
@@ -18,19 +18,16 @@ import Tools from '@deepseek-ai/dsh-tools';
 import TokenMeter from '@deepseek-ai/dsh-token-meter';
 import * as NativeRegistry from '@deepseek-ai/dsh-tool-registry-native';
 import Hybrid from '../packages/dsh-hybrid-agent-loop/src/index.mjs';
+import { createCodexDriver } from '../packages/dsh-external-agent-providers/src/drivers/codex.mjs';
+import { executionHost } from '../packages/dsh-hybrid-agent-loop/src/compatibility.mjs';
 import { resolveBindingWatermarkSeq } from '../packages/dsh-hybrid-agent-loop/src/binding-store.mjs';
 import { readCliBinding, buildHandoffSummary } from '../packages/dsh-hybrid-agent-loop/src/external-driver.mjs';
 import { executeSessionHistoryTool } from '../packages/dsh-external-host-bridge/src/session-history-tool.mjs';
 
 const user = text => createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } });
 
-async function harness(t, startTurn, steer = true, capabilities = {}) {
-  const root = mkdtempSync(join(tmpdir(), 'hybrid-rc1-'));
+async function probeContext(root, startTurn, steer, capabilities) {
   const ctx = new Context();
-  t.after(async () => {
-    await ctx.fiber.dispose();
-    rmSync(root, { recursive: true, force: true });
-  });
   await ctx.plugin(Persistence, { root: join(root, 'sessions') });
   for (const service of [LlmRuntime, SessionStore, SessionData, Projections, SystemPrompt,
     Tools, NativeRegistry, AgentRegistry, Hybrid]) await ctx.plugin(service, {});
@@ -44,11 +41,68 @@ async function harness(t, startTurn, steer = true, capabilities = {}) {
     isAvailable: () => true,
     startTurn,
   });
+  return ctx;
+}
+
+async function harness(t, startTurn, steer = true, capabilities = {}) {
+  const root = mkdtempSync(join(tmpdir(), 'hybrid-rc1-'));
+  const ctx = await probeContext(root, startTurn, steer, capabilities);
+  t.after(async () => {
+    await ctx.fiber.dispose();
+    rmSync(root, { recursive: true, force: true });
+  });
   const handle = await ctx.agents.create({
     sessionId: 'probe-session', agentOptions: { provider: 'probe', model: 'default' }, meta: { cwd: root },
   });
   return { ctx, handle, agent: handle.agent };
 }
+
+for (const [label, invalid] of Object.entries({ missing: undefined, empty: {}, scalar: { done: 42 }, async: Promise.resolve({}) })) {
+  test(`driver v1: invalid handle (${label}) never confirms delivery`, async t => {
+    let signal;
+    const { agent } = await harness(t, (input, sink) => {
+      signal = input.signal;
+      sink.emit({ type: 'session_bound', sessionId: 'S' });
+      return invalid;
+    });
+    agent.followup(user('UNCONFIRMED'));
+    await agent.whenIdle();
+    assert.equal(agent.session.snapshotEvents().at(-1).data.reason.kind, 'error');
+    assert.equal(readCliBinding(agent.session).unconfirmed, true);
+    assert.equal(readCliBinding(agent.session).syncedUpToSeq, -1);
+    assert.equal(signal.aborted, true);
+  });
+}
+
+test('driver v1: explicit effort opt-out overrides stale selection in input and binding', async t => {
+  let received;
+  const { agent } = await harness(t, (input, sink) => {
+    received = input;
+    sink.emit({ type: 'session_bound', sessionId: 'S' });
+    return { done: Promise.resolve() };
+  }, false, { reasoningEffort: false });
+  agent.model.select({ provider: 'probe', model: 'default', reasoningEffort: 'high' });
+  assert.equal(agent.model.current().reasoningEffort, 'high');
+  agent.followup(user('CHECK'));
+  await agent.whenIdle();
+  assert.equal(received.reasoningEffort, undefined);
+  assert.equal(readCliBinding(agent.session).reasoning, '');
+});
+
+test('driver v1: registration validates capabilities before publishing a route', async t => {
+  const { ctx } = await harness(t, () => Promise.resolve());
+  const driver = {
+    contractVersion: 1, id: 'contract', provider: { id: 'contract', displayName: 'Contract' },
+    startTurn: () => Promise.resolve(), initialModels: [{ id: 'example', reasoningEfforts: ['high'] }],
+  };
+  for (const capabilities of [{ forkAtTurn: true }, { steer: 'false' }, { permissions: ['root'] },
+    { inputModalities: ['file'] }, { permissions: [] }, { resume: 1 }]) {
+    assert.throws(() => ctx.externalAgents.registerDriver({ ...driver, capabilities }), /capabilities/);
+    assert.equal(ctx.externalAgents.isExternalProvider('contract'), false);
+  }
+  ctx.externalAgents.registerDriver({ ...driver, capabilities: { reasoningEffort: false } });
+  assert.equal(ctx.externalAgents.resolveModel('contract', 'example').reasoning, undefined);
+});
 
 for (const action of ['cancel', 'continue']) {
   test('turn route: pending provider survives ' + action + ' and reload', async t => {
@@ -398,6 +452,196 @@ for (const mode of ['parallel', 'split', 'tail', 'usage-only']) {
   });
 }
 
+test('semantic delivery: repeated switches deliver only the missing suffix for each engine', async t => {
+  const calls = [];
+  const driver = id => (input, sink) => {
+    calls.push({ id, thread: input.externalSessionId, markers: input.prompt.match(/(?:REQ|ANS)\d+/g) });
+    sink.emit({ type: 'session_bound', sessionId: `thread-${id}` });
+    sink.emit({ type: 'text_delta', text: `ANS${calls.length}` });
+    return { done: Promise.resolve() };
+  };
+  const { ctx, agent } = await harness(t, driver('probe'));
+  for (const id of ['second', 'third']) {
+    ctx.externalAgents.registerDriver({ contractVersion: 1, id, provider: { id, displayName: id }, startTurn: driver(id) });
+  }
+  const history = [];
+  const offsets = new Map();
+  for (const id of ['probe', 'second', 'third', 'second', 'probe', 'third', 'third', 'probe', 'second']) {
+    const index = history.length / 2 + 1;
+    agent.model.select({ provider: id, model: 'default' });
+    agent.followup(user(`REQ${index}`));
+    await agent.whenIdle();
+    assert.equal(calls.length, index);
+    assert.deepEqual(calls.at(-1), { id, thread: offsets.has(id) ? `thread-${id}` : undefined,
+      markers: [...history.slice(offsets.get(id) ?? 0), `REQ${index}`] });
+    history.push(`REQ${index}`, `ANS${index}`);
+    offsets.set(id, history.length);
+  }
+});
+
+for (const fault of ['exit', 'invalid-json', 'timeout']) {
+  test(`fault recovery: Codex ${fault} then reopen persisted session`, async t => {
+    const root = mkdtempSync(join(tmpdir(), 'hybrid-recovery-'));
+    const binaryPath = join(root, 'cli.mjs');
+    const record = join(root, 'requests');
+    writeFileSync(binaryPath, `#!${process.execPath}
+import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+const send = msg => console.log(JSON.stringify(msg));
+createInterface({ input: process.stdin }).on('line', line => {
+  const { id, method } = JSON.parse(line);
+  if (id === undefined) return;
+  appendFileSync('requests', line + '\\n');
+  if (method !== 'turn/start') return send({ id, result: { thread: { id: 'original' } } });
+  const index = readFileSync('requests', 'utf8').trim().split('\\n').map(JSON.parse)
+    .filter(request => request.method === 'turn/start').length;
+  if (index === 2 && '${fault}' === 'timeout') return writeFileSync('stalled', '');
+  send({ id, result: { turn: { id: 'turn-' + index } } });
+  if (index === 2) {
+    if ('${fault}' === 'invalid-json') return console.log('bad-json');
+    send({ method: 'item/agentMessage/delta', params: { delta: 'PARTIAL71', itemId: 'reply' } });
+    process.exitCode = 7;
+    return process.stdin.destroy();
+  }
+  send({ method: 'turn/completed', params: { turn: { status: 'completed' } } });
+});`, { mode: 0o755 });
+    const driver = createCodexDriver({ binaryPath });
+    const start = (input, sink) => driver.startTurn(input, sink);
+    let ctx = await probeContext(root, start, false, {});
+    t.after(async () => {
+      await ctx.fiber.dispose();
+      rmSync(root, { recursive: true, force: true });
+    });
+    const requests = method => readFileSync(record, 'utf8').trim().split('\n').map(JSON.parse)
+      .filter(request => request.method === method).map(request => request.params);
+    const sessionId = 'recovery';
+    const handle = await ctx.agents.create({ sessionId, agentOptions: { provider: 'probe', model: 'default' }, meta: { cwd: root } });
+    const { agent } = handle;
+    agent.followup(user('BASE70'));
+    await agent.whenIdle();
+    const watermark = readCliBinding(agent.session).syncedUpToSeq;
+    if (fault === 'timeout') t.mock.timers.enable({ apis: ['setTimeout'] });
+    agent.followup(user('WORK71'));
+    if (fault === 'timeout') {
+      const stalled = join(root, 'stalled');
+      for (let retry = 0; retry < 400 && !existsSync(stalled); retry++) await delay(10);
+      assert.ok(existsSync(stalled));
+      t.mock.timers.tick(30_000);
+    }
+    await agent.whenIdle();
+    if (fault === 'timeout') t.mock.timers.reset();
+    assert.equal(agent.session.snapshotEvents().at(-1).data.reason.kind, 'error');
+    assert.equal(requests('turn/start').length, 2);
+    const failed = readCliBinding(agent.session);
+    assert.equal(failed.unconfirmed, true);
+    assert.equal(failed.syncedUpToSeq, watermark);
+    await handle.dispose();
+    await ctx.fiber.dispose();
+    ctx = await probeContext(root, start, false, {});
+    const restored = await ctx.agents.resume({ resumeSessionId: sessionId });
+    await restored.agent.whenIdle();
+    assert.deepEqual(readCliBinding(restored.agent.session), failed);
+    assert.equal(restored.agent.inbox.hasPending, false);
+    assert.equal(requests('turn/start').length, 2);
+    restored.agent.followup(user('INSPECT72'));
+    await restored.agent.whenIdle();
+    assert.equal(requests('thread/start').length, 1);
+    assert.deepEqual(requests('thread/resume').map(params => params.threadId), ['original', 'original']);
+    const turns = requests('turn/start');
+    assert.equal(turns.length, 3);
+    const prompt = turns[2].input[0].text;
+    assert.deepEqual(prompt.match(/BASE70|WORK71|INSPECT72/g), ['WORK71', 'INSPECT72']);
+    if (fault === 'exit') assert.match(prompt, /PARTIAL71/);
+    assert.match(prompt, /Current user request:\nINSPECT72$/);
+    const confirmed = readCliBinding(restored.agent.session);
+    assert.ok(!confirmed.unconfirmed && confirmed.syncedUpToSeq > watermark);
+    assert.equal(confirmed.externalTurnId, 'turn-3');
+    await restored.dispose();
+  });
+}
+
+test('fault recovery: interrupted host log after dispatch never requeues the started request', async t => {
+  const ready = Promise.withResolvers();
+  const calls = [];
+  const start = (input, sink) => {
+    calls.push(input);
+    sink.emit({ type: 'session_bound', sessionId: 'original' });
+    if (calls.length !== 2) return { done: Promise.resolve() };
+    sink.emit({ type: 'turn_bound', turnId: 'in-flight' });
+    sink.emit({ type: 'activity', id: 'saved', toolName: 'save_file', activityStatus: 'completed', detail: 'SAVED71' });
+    ready.resolve();
+    return { done: new Promise(resolve => input.signal.addEventListener('abort', () => resolve(), { once: true })) };
+  };
+  const { agent } = await harness(t, start);
+  agent.followup(user('BASE70'));
+  await agent.whenIdle();
+  const watermark = readCliBinding(agent.session).syncedUpToSeq;
+  agent.followup(user('WORK71'));
+  await ready.promise;
+  const seed = agent.session.snapshotEvents();
+  agent.cancel({ kind: 'user' });
+  await agent.whenIdle();
+  const root = mkdtempSync(join(tmpdir(), 'hybrid-interrupted-'));
+  const ctx = await probeContext(root, start, false, {});
+  t.after(async () => {
+    await ctx.fiber.dispose();
+    rmSync(root, { recursive: true, force: true });
+  });
+  const data = await ctx.sessionData.create(agent.session.id, { cwd: root }, { seed });
+  await data.flush();
+  await data.close();
+  const restored = await ctx.agents.resume({ resumeSessionId: agent.session.id });
+  const binding = readCliBinding(restored.agent.session);
+  assert.equal(binding.unconfirmed, true);
+  assert.equal(binding.syncedUpToSeq, watermark);
+  assert.equal(restored.agent.inbox.hasPending, false);
+  assert.equal(calls.length, 2);
+  restored.agent.followup(user('INSPECT72'));
+  await restored.agent.whenIdle();
+  assert.equal(calls.length, 3);
+  assert.equal(calls[2].externalSessionId, 'original');
+  assert.deepEqual(calls[2].prompt.match(/BASE70|WORK71|SAVED71|INSPECT72/g), ['WORK71', 'SAVED71', 'INSPECT72']);
+  assert.match(calls[2].prompt, /Current user request:\nINSPECT72$/);
+  await restored.dispose();
+});
+
+for (const outcome of ['cancel', 'failure']) {
+  test(`semantic delivery: ${outcome} after partial work preserves evidence without replay`, async t => {
+    const ready = Promise.withResolvers();
+    const calls = [];
+    const { ctx, agent, handle } = await harness(t, (input, sink) => {
+      calls.push(input);
+      sink.emit({ type: 'session_bound', sessionId: 'original' });
+      if (calls.length !== 2) return { done: Promise.resolve() };
+      sink.emit({ type: 'activity', id: 'saved', toolName: 'save_file', activityStatus: 'completed', detail: 'SAVED71' });
+      sink.emit({ type: 'activity', id: 'pending', toolName: 'verify_file', activityStatus: 'running' });
+      ready.resolve();
+      return { done: outcome === 'failure' ? Promise.reject(new Error('disconnect')) : new Promise(resolve => {
+        input.signal.addEventListener('abort', () => resolve(), { once: true });
+      }) };
+    });
+    agent.followup(user('BASE70'));
+    await agent.whenIdle();
+    const watermark = readCliBinding(agent.session).syncedUpToSeq;
+    agent.followup(user('WORK71'));
+    await ready.promise;
+    if (outcome === 'cancel') agent.cancel({ kind: 'user' });
+    await agent.whenIdle();
+    assert.equal(calls.length, 2);
+    assert.equal(readCliBinding(agent.session).syncedUpToSeq, watermark);
+    await handle.dispose();
+    const restored = await ctx.agents.resume({ resumeSessionId: 'probe-session' });
+    restored.agent.followup(user('INSPECT72'));
+    await restored.agent.whenIdle();
+    assert.equal(calls.length, 3);
+    const { prompt } = calls[2];
+    assert.deepEqual(prompt.match(/BASE70|WORK71|SAVED71|INSPECT72/g), ['WORK71', 'SAVED71', 'INSPECT72']);
+    assert.match(prompt, /verify_file \((?:unknown|error|incomplete)\)/);
+    assert.match(prompt, /Current user request:\nINSPECT72$/);
+    await restored.dispose();
+  });
+}
+
 test('external history: preserve sequences, failed tool identity and unconfirmed input on reload', async t => {
   const inputs = [];
   const { ctx, agent, handle } = await harness(t, (input, sink) => {
@@ -541,6 +785,51 @@ test('external attempt: close sink before draining live ACK', async t => {
   assert.equal(agent.inbox.hasPending, false);
 });
 
+for (const failure of ['missing', 'unknown', 'started', 'wrong-code', 'bound']) {
+  test('semantic continuity: resume failure ' + failure, async t => {
+    const calls = [];
+    const { ctx, agent } = await harness(t, (input, sink) => {
+      calls.push(input);
+      if (calls.length === 2) {
+        if (failure === 'started') sink.emit({ type: 'text_delta', text: 'partial' });
+        if (failure === 'bound') sink.emit({ type: 'session_bound', sessionId: 'old' });
+        const error = new Error('missing thread');
+        if (failure !== 'unknown') error.code = failure === 'wrong-code' ? 'EXTERNAL_FORK_UNAVAILABLE' : 'EXTERNAL_RESUME_UNAVAILABLE';
+        return { done: Promise.reject(error) };
+      }
+      sink.emit({ type: 'session_bound', sessionId: calls.length === 1 ? 'old' : 'replacement' });
+      sink.emit({ type: 'text_delta', text: calls.length === 1 ? 'Artifact Z86' : 'ok' });
+      return { done: Promise.resolve() };
+    });
+    ctx.externalAgents.registerDriver({ contractVersion: 1, id: 'other', provider: { id: 'other', displayName: 'Other' },
+      startTurn(input, sink) {
+        sink.emit({ type: 'text_delta', text: 'Use Rust instead' });
+        return { done: Promise.resolve() };
+      } });
+    for (const [provider, text] of [['probe', 'Alpha71 Python'], ['other', 'Rename to Beta39'], ['probe', 'Implement Q24']]) {
+      agent.model.select({ provider, model: 'default' });
+      agent.followup(user(text));
+      await agent.whenIdle();
+    }
+    assert.equal(calls[1].externalSessionId, 'old');
+    const facts = input => input.prompt.match(/Alpha71|Python|Z86|Beta39|Rust|Q24/g);
+    assert.deepEqual(facts(calls[1]), ['Beta39', 'Rust', 'Q24']);
+    if (failure !== 'missing') {
+      assert.equal(calls.length, 2);
+      assert.equal(agent.session.snapshotEvents().at(-1).data.reason.kind, 'error');
+      return;
+    }
+    assert.equal(calls.length, 3);
+    assert.equal(calls[2].externalSessionId, undefined);
+    assert.deepEqual(facts(calls[2]), ['Alpha71', 'Python', 'Z86', 'Beta39', 'Rust', 'Q24']);
+    assert.equal(agent.session.deriveMessages().filter(message => message.content[0]?.text === 'Implement Q24').length, 1);
+    agent.followup(user('Continue'));
+    await agent.whenIdle();
+    assert.equal(calls[3].externalSessionId, 'replacement');
+    assert.equal(facts(calls[3]), null);
+  });
+}
+
 for (const mode of ['unknown', 'tool', 'approval', 'usage', 'safe']) {
   test('external attempt: fork failure ' + mode, async t => {
     let stale;
@@ -588,6 +877,23 @@ test('external attempt: failed preparation restores unstarted input without a re
   await agent.whenIdle();
   assert.deepEqual(calls, [1, 2, 3, -2, -1]);
   assert.equal(agent.inbox.nextTurn[0].content[0].text, 'A');
+});
+
+test('live admission: standalone execution does not require the Loop route', async () => {
+  const message = user('standalone');
+  const acknowledged = [];
+  const { live } = executionHost({
+    turn: 1,
+    selection: { provider: 'probe', model: 'default' },
+    agent: {
+      phase: { step: 1 },
+      inbox: { nextStep: [message], acknowledgeLive: (...args) => acknowledged.push(args) },
+    },
+    dispatch: { waterfall: (_name, _input, next) => next() },
+  });
+  assert.equal(await live.admit(message, new AbortController().signal, () => true), true);
+  live.acknowledge(message);
+  assert.deepEqual(acknowledged, [[message, 1]]);
 });
 
 for (const mode of ['pass', 'switch', 'reject', 'policy', 'decline', 'edit', 'finish', 'series', 'error']) {
@@ -936,6 +1242,283 @@ for (const queued of [false, true]) {
     assert.equal(agent.inbox.nextStep.length, Number(queued));
     assert.equal(agent.session.snapshotEvents().at(-1).data.reason.kind, 'aborted');
   });
+}
+
+for (const stage of ['startTurn', 'done', 'both']) {
+  test(`driver cancellation: shared 15s grace for ${stage}`, async t => {
+    const ready = Promise.withResolvers(), start = Promise.withResolvers(), done = Promise.withResolvers();
+    let stops = 0, starts = 0, cleanups = 0;
+    const handle = { done: done.promise, abort() { stops++; } };
+    const { ctx, agent } = await harness(t, (input, sink) => {
+      starts++;
+      sink.emit({ type: 'session_bound', sessionId: 'old' });
+      ready.resolve(sink);
+      return stage === 'done' ? handle : start.promise;
+    });
+    ctx.externalAgents.registerTurnContributor({ prepare() { return () => { cleanups++; }; } });
+    agent.followup(user('A'));
+    const sink = await ready.promise;
+    const timers = t.mock.timers;
+    timers.enable({ apis: ['setTimeout'] });
+    let idle = false;
+    const finished = agent.whenIdle().then(() => { idle = true; });
+    try {
+      timers.tick(60_000);
+      await tick();
+      assert.equal(idle, false);
+      agent.cancel({ kind: 'user' });
+      timers.tick(10_000);
+      if (stage === 'both') start.resolve(handle);
+      await tick();
+      timers.tick(4999);
+      await tick();
+      assert.equal(idle, false);
+      assert.equal(stops, stage === 'startTurn' ? 0 : 1);
+      timers.tick(1);
+      await tick();
+      assert.equal(cleanups, 1);
+      timers.reset();
+      await finished;
+      assert.equal(agent.session.snapshotEvents().at(-1).data.reason.kind, 'aborted');
+      assert.equal(readCliBinding(agent.session).unconfirmed, true);
+      ctx.externalAgents.registerDriver({ contractVersion: 1, id: 'next', provider: { id: 'next', displayName: 'Next' },
+        startTurn(input, nextSink) {
+          nextSink.emit({ type: 'session_bound', sessionId: 'new' });
+          nextSink.emit({ type: 'text_delta', text: 'NEW-ANSWER' });
+          return { done: Promise.resolve() };
+        },
+      });
+      agent.model.select({ provider: 'next', model: 'default' });
+      agent.followup(user('B'));
+      await agent.whenIdle();
+      start.resolve(handle);
+      await tick();
+      done.reject(new Error('late rejection'));
+      sink.emit({ type: 'session_bound', sessionId: 'late' });
+      sink.emit({ type: 'text_delta', text: 'OLD-ANSWER' });
+      assert.equal((await sink.request({ kind: 'approval', toolName: 'probe' })).allow, false);
+      await tick();
+      assert.equal(starts, 1);
+      assert.equal(stops, 1);
+      assert.equal(cleanups, 2);
+      assert.equal(readCliBinding(agent.session).externalSessionId, 'new');
+      const history = JSON.stringify(agent.session.deriveMessages());
+      assert.match(history, /NEW-ANSWER/);
+      assert.doesNotMatch(history, /OLD-ANSWER/);
+    } finally {
+      timers.reset();
+      start.resolve(handle);
+      done.resolve();
+      await finished;
+    }
+  });
+}
+
+test('driver cancellation: late ACK cannot consume input while a peer session completes', async t => {
+  const started = Promise.withResolvers(), offered = Promise.withResolvers();
+  const done = Promise.withResolvers(), ack = Promise.withResolvers();
+  const { ctx, agent } = await harness(t, (input, sink) => {
+    if (input.prompt === 'PEER') {
+      sink.emit({ type: 'text_delta', text: 'peer answer' });
+      return { done: Promise.resolve() };
+    }
+    started.resolve();
+    return { done: done.promise, steer() { offered.resolve(); return ack.promise; } };
+  });
+  const peer = await ctx.agents.create({ sessionId: 'peer', agentOptions: { provider: 'probe', model: 'default' } });
+  agent.followup(user('A'));
+  await started.promise;
+  const queued = user('X');
+  agent.steer(queued);
+  await offered.promise;
+  agent.cancel({ kind: 'user' }, { keepInbox: true });
+  try {
+    peer.agent.followup(user('PEER'));
+    await peer.agent.whenIdle();
+    assert.equal(peer.agent.session.snapshotEvents().at(-1).data.reason.kind, 'completed');
+    ack.resolve(true);
+    await tick();
+  } finally {
+    done.resolve();
+    await agent.whenIdle();
+    await peer.dispose();
+  }
+  assert.deepEqual(agent.inbox.nextStep.map(message => message.id), [queued.id]);
+});
+
+test('host grace: cancellation denies a stalled approval and shares the cleanup deadline', async t => {
+  const answer = Promise.withResolvers(), ready = Promise.withResolvers(), cleanup = Promise.withResolvers();
+  let response, decision, released = false;
+  const { ctx, agent } = await harness(t, (input, sink) => {
+    response = sink.request({ kind: 'approval', toolName: 'test' }).then(result => { decision = result; });
+    ready.resolve();
+    return { done: response };
+  });
+  ctx.provide('approval', { request: () => answer.promise });
+  ctx.externalAgents.registerTurnContributor({ prepare() { return () => { released = true; }; } });
+  ctx.externalAgents.registerTurnContributor({ prepare() { return () => cleanup.promise; } });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    agent.followup(user('A'));
+    await ready.promise;
+    agent.cancel({ kind: 'user' });
+    await tick();
+    assert.equal(decision?.allow, false);
+    t.mock.timers.tick(15_000);
+    await tick();
+    assert.equal(released, true);
+  } finally {
+    t.mock.timers.reset();
+    answer.resolve('allowed-once');
+    cleanup.reject(new Error('late cleanup failure'));
+    await agent.whenIdle();
+    await tick();
+  }
+  assert.equal(decision.allow, false);
+  assert.equal(ctx.externalAgents.unfinishedHostWork.size, 0);
+  assert.equal(agent.session.snapshotEvents().at(-1).data.reason.kind, 'aborted');
+});
+
+for (const stage of ['prepare', 'track', 'cleanup']) {
+  test(`host grace: ${stage} is bounded, isolated and released once`, async t => {
+    const ready = Promise.withResolvers(), blocked = Promise.withResolvers();
+    const cleanups = [];
+    const requests = [];
+    let context, starts = 0;
+    const { ctx, agent } = await harness(t, (input, sink) => {
+      starts++;
+      requests.push(input.prompt.split('Current user request:\n').at(-1));
+      sink.emit({ type: 'session_bound', sessionId: 'thread' });
+      sink.emit({ type: 'text_delta', text: 'answer' });
+      return { done: Promise.resolve() };
+    });
+    ctx.externalAgents.registerTurnContributor({ prepare() { return () => cleanups.push('first'); } });
+    const unregister = ctx.externalAgents.registerTurnContributor({ async prepare(current) {
+      context = current;
+      if (stage === 'prepare') {
+        ready.resolve();
+        await blocked.promise;
+      }
+      if (stage === 'track') {
+        current.track(blocked.promise);
+        current.signal.addEventListener('abort', ready.resolve, { once: true });
+      }
+      return async () => {
+        cleanups.push('second');
+        if (stage === 'cleanup') {
+          ready.resolve();
+          await blocked.promise;
+        }
+      };
+    } });
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    try {
+      agent.followup(user('A'));
+      await ready.promise;
+      if (stage === 'prepare') agent.cancel({ kind: 'user' }, { keepInbox: true });
+      await tick();
+      t.mock.timers.tick(14_999);
+      await tick();
+      assert.ok(!cleanups.includes('first'));
+      t.mock.timers.tick(1);
+      await tick();
+      assert.ok(cleanups.includes('first'));
+      t.mock.timers.reset();
+      await agent.whenIdle();
+      assert.equal(agent.session.snapshotEvents().at(-1).data.reason.kind,
+        stage === 'prepare' ? 'aborted' : stage === 'track' ? 'error' : 'completed');
+      assert.equal(starts, stage === 'prepare' ? 0 : 1);
+      assert.equal(context.signal.aborted, true);
+      assert.throws(() => context.beforeTool(), /ended/);
+      context.onToolBatch({ additionalContexts: [user('STALE')] });
+      if (stage === 'track') {
+        assert.equal(readCliBinding(agent.session).unconfirmed, true);
+        agent.followup(user('B'));
+        await agent.whenIdle();
+        assert.equal(starts, 1);
+        assert.match(agent.session.snapshotEvents().at(-1).data.reason.error.message, /host operation/);
+        assert.deepEqual(agent.inbox.nextTurn.map(message => message.content[0].text), ['B']);
+      }
+    } finally {
+      t.mock.timers.reset();
+      blocked.resolve();
+      await agent.whenIdle();
+      await tick();
+      unregister();
+    }
+    assert.deepEqual(cleanups, stage === 'prepare' ? ['first', 'second'] : ['second', 'first']);
+    agent.followup(user('C'));
+    await agent.whenIdle();
+    assert.deepEqual(requests, stage === 'track' ? ['A', 'B', 'C'] : ['A', 'C']);
+    assert.doesNotMatch(JSON.stringify(agent.session.deriveMessages()), /STALE/);
+  });
+}
+
+if (process.env.DSH_PROBE_LIFECYCLE === '1') {
+  for (const stage of ['startTurn', 'done', 'track', 'prepare', 'cleanup']) {
+    test(`lifecycle probe: cancel during ${stage}`, async t => {
+      const observationMs = 16_500;
+      const ready = Promise.withResolvers();
+      const release = Promise.withResolvers();
+      let driverSink, starts = 0, cleanups = 0, stops = 0;
+      const { ctx, agent } = await harness(t, (input, sink) => {
+        starts++;
+        driverSink = sink;
+        sink.emit({ type: 'session_bound', sessionId: 'probe-thread' });
+        if (stage !== 'cleanup') ready.resolve();
+        const handle = {
+          done: stage === 'done' ? release.promise : Promise.resolve(),
+          abort() { stops++; },
+        };
+        return stage === 'startTurn' ? release.promise.then(() => handle) : handle;
+      });
+      ctx.externalAgents.registerTurnContributor({ async prepare(context) {
+        if (stage === 'prepare') {
+          ready.resolve();
+          await release.promise;
+        }
+        if (stage === 'track') context.track(release.promise);
+        return async () => {
+          cleanups++;
+          if (stage === 'cleanup') {
+            ready.resolve();
+            await release.promise;
+          }
+        };
+      } });
+      agent.followup(user('CANCEL-PROBE'));
+      await ready.promise;
+      const before = readCliBinding(agent.session);
+      t.diagnostic(`${stage}: confirmed before cancel=${Boolean(before && !before.unconfirmed)}`);
+      const cancelledAt = performance.now();
+      agent.cancel({ kind: 'user' });
+      const idle = agent.whenIdle();
+      let timer;
+      try {
+        const settled = await Promise.race([idle.then(() => true), new Promise(resolve => {
+          timer = setTimeout(() => resolve(false), observationMs);
+        })]);
+        const elapsed = Math.round(performance.now() - cancelledAt);
+        t.diagnostic(`${stage}: ${settled ? 'idle' : 'BLOCKED'} at ${elapsed}ms, stops=${stops}, cleanups=${cleanups}`);
+        assert.ok(settled && elapsed >= 14_900);
+        driverSink?.emit({ type: 'text_delta', text: 'LATE-PROBE' });
+      } finally {
+        clearTimeout(timer);
+        release.resolve();
+      }
+      await idle;
+      await tick();
+      const reason = agent.session.snapshotEvents().at(-1).data.reason.kind;
+      const binding = readCliBinding(agent.session);
+      t.diagnostic(`${stage}: after release reason=${reason}, confirmed=${Boolean(binding && !binding.unconfirmed)}`);
+      assert.equal(starts, stage === 'prepare' ? 0 : 1);
+      assert.equal(cleanups, 1);
+      assert.doesNotMatch(JSON.stringify(agent.session.deriveMessages()), /LATE-PROBE/);
+      assert.equal(reason, 'aborted');
+      if (stage === 'cleanup') assert.deepEqual(binding, before);
+      else assert.ok(!binding || binding.unconfirmed);
+    });
+  }
 }
 
 test('cancel during preparation returns the claim without starting a driver', async t => {

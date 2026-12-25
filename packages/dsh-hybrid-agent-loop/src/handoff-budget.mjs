@@ -64,22 +64,16 @@ export function estimateTokens(text) {
  * @param {number} maxChars
  */
 export function truncateHeadTail(text, maxChars) {
-  if (typeof text !== 'string') return '';
-  if (maxChars <= 0 || text.length <= maxChars) return text;
-  if (maxChars < 80) return text.slice(0, maxChars);
-  const approxMarkerLen = `\n...[truncated ${text.length} chars]...\n`.length;
-  if (maxChars <= approxMarkerLen + 16) return text.slice(0, maxChars);
-  const initialBudget = maxChars - approxMarkerLen;
-  let omittedCount = text.length - initialBudget;
-  let marker = `\n...[truncated ${omittedCount} chars]...\n`;
-  const budget = Math.max(0, maxChars - marker.length);
-  omittedCount = text.length - budget;
-  marker = `\n...[truncated ${omittedCount} chars]...\n`;
-  if (marker.length >= maxChars) return text.slice(0, maxChars);
-  const finalBudget = maxChars - marker.length;
-  const headLen = Math.ceil(finalBudget * 0.65);
-  const tailLen = Math.max(0, finalBudget - headLen);
-  return `${text.slice(0, headLen)}${marker}${tailLen > 0 ? text.slice(-tailLen) : ''}`;
+  if (typeof text !== 'string' || maxChars <= 0) return '';
+  if (text.length <= maxChars) return text;
+  const head = length => text.slice(0, length).replace(/[\uD800-\uDBFF]$/, '');
+  if (maxChars < 80) return head(maxChars);
+  const marker = count => `\n...[truncated ${count} chars]...\n`;
+  const budget = maxChars - marker(text.length).length;
+  const headLen = Math.ceil(budget * 0.65);
+  const prefix = head(headLen);
+  const suffix = text.slice(text.length - (budget - headLen)).replace(/^[\uDC00-\uDFFF]/, '');
+  return prefix + marker(text.length - prefix.length - suffix.length) + suffix;
 }
 
 /**
@@ -95,8 +89,8 @@ export function truncateHeadTail(text, maxChars) {
  * }} [options]
  */
 export function computeHandoffCharBudget(options = {}) {
-  if (typeof options.maxChars === 'number' && Number.isFinite(options.maxChars) && options.maxChars > 0) {
-    return Math.floor(options.maxChars);
+  if (Number.isFinite(options.maxChars)) {
+    return Math.max(0, Math.floor(options.maxChars));
   }
   const rawCap =
     typeof options.maxTokens === 'number' && Number.isFinite(options.maxTokens)
@@ -160,12 +154,15 @@ function summarizeTurn(turn) {
   for (const item of turn.items) {
     if (item.role === 'call') {
       const call = { role: 'call', name: item.name, callId: item.callId,
-        argsSummary: summarizeToolArgs(item.arguments), isError: false, output: '' };
+        argsSummary: summarizeToolArgs(item.arguments), hasResult: false, isError: false, output: '' };
       items.push(call);
       if (item.callId) calls.set(item.callId, call);
     } else if (item.role === 'tool') {
       const call = calls.get(item.callId);
-      if (call) call.isError ||= item.isError;
+      if (call) {
+        call.hasResult = true;
+        call.isError ||= item.isError;
+      }
       if (call && items.at(-1) === call) call.output = item.text;
       else items.push({ role: 'result', name: call?.name ?? 'tool', isError: item.isError, output: item.text });
     } else items.push(item);
@@ -182,7 +179,7 @@ function formatTurn(turn, { maxMessageChars, maxToolOutputChars }) {
     if (item.role === 'user' || item.role === 'assistant') {
       return `${item.role === 'user' ? 'User' : 'Assistant'}: ${truncateHeadTail(item.text, maxMessageChars)}`;
     }
-    const status = item.isError ? 'error' : 'ok';
+    const status = item.hasResult === false ? 'unknown' : item.isError ? 'error' : 'ok';
     const label = item.role === 'call' ? 'Activity' : 'Result';
     const header = `${label}: [${item.name} (${status})]${item.argsSummary ? ` ${item.argsSummary}` : ''}`;
     const output = item.output.trim();
@@ -230,7 +227,7 @@ export function buildBudgetedHandoff(session, options = {}) {
   const allTurns = historyTurns(collectSessionSurfaceItems(session));
   const turns = sliceTurns(allTurns, typeof afterSeq === 'number' ? afterSeq + 1 : undefined, options.throughSeq)
     .map(summarizeTurn);
-  if (turns.length === 0 || charBudget <= 0) {
+  if (turns.length === 0) {
     return {
       text: '',
       totalTurns: 0,
@@ -240,13 +237,29 @@ export function buildBudgetedHandoff(session, options = {}) {
     };
   }
 
-  const formattedTurns = turns.map((turn) =>
-    formatTurn(turn, { maxMessageChars, maxToolOutputChars }),
-  );
-  const fullJoined = formattedTurns.join('\n\n');
-  if (fullJoined.length <= charBudget) {
+  const hint = turn => options.historyToolAvailable
+    ? `[Truncated; use ${options.historyToolName || HISTORY_TOOL_NAME} fromSeq=${turn.firstSeq} toSeq=${turn.lastSeq}]\n`
+    : '';
+  const render = (turn, limit) => {
+    const clipped = turn.items.some(item => item.text?.length > limit || item.output?.length > maxToolOutputChars);
+    return (clipped ? hint(turn) : '') + formatTurn(turn, { maxMessageChars: limit, maxToolOutputChars });
+  };
+  const formattedTurns = turns.map(turn => render(turn, maxMessageChars));
+  let remainingChars = charBudget - 2 * (turns.length - 1) - formattedTurns.reduce((total, text) => total + text.length, 0);
+  if (options.maxMessageChars === undefined) {
+    for (let index = turns.length - 1; index >= 0 && remainingChars >= 0; index--) {
+      const turn = turns[index];
+      if (!turn.items.some(item => item.text?.length > maxMessageChars) || turn.items.some(item => item.text?.length > charBudget)) continue;
+      const expanded = render(turn, Infinity);
+      const extra = expanded.length - formattedTurns[index].length;
+      if (extra > remainingChars) continue;
+      formattedTurns[index] = expanded;
+      remainingChars -= extra;
+    }
+  }
+  if (remainingChars >= 0) {
     return {
-      text: ['<conversation-handoff>', header, fullJoined, '</conversation-handoff>'].join('\n'),
+      text: ['<conversation-handoff>', header, formattedTurns.join('\n\n'), '</conversation-handoff>'].join('\n'),
       totalTurns: turns.length,
       includedTurns: turns.length,
       omittedRanges: [],
@@ -261,7 +274,13 @@ export function buildBudgetedHandoff(session, options = {}) {
   const sepCost = 2;
   // Reserve a small allowance for omission notice lines.
   const omissionReserve = Math.min(320, Math.floor(charBudget * 0.25));
-  const selectionBudget = Math.max(80, charBudget - omissionReserve);
+  const selectionBudget = charBudget - omissionReserve;
+  const trimTurn = (index, limit) => {
+    const prefix = hint(turns[index]);
+    const text = formattedTurns[index];
+    const body = text.startsWith(prefix) ? text.slice(prefix.length) : text;
+    return prefix + truncateHeadTail(body, limit - prefix.length);
+  };
 
   const trySelect = (idx, forceTruncate = false) => {
     if (selected.has(idx) || idx < 0 || idx >= turns.length) return false;
@@ -273,8 +292,8 @@ export function buildBudgetedHandoff(session, options = {}) {
     }
     if (forceTruncate) {
       const remaining = selectionBudget - usedChars - (selected.size > 0 ? sepCost : 0);
-      if (remaining >= 160) {
-        formattedTurns[idx] = truncateHeadTail(formattedTurns[idx], remaining);
+      if (remaining >= Math.max(160, hint(turns[idx]).length + 80)) {
+        formattedTurns[idx] = trimTurn(idx, remaining);
         selected.add(idx);
         usedChars += formattedTurns[idx].length + (selected.size > 1 ? sepCost : 0);
         return true;
@@ -290,9 +309,9 @@ export function buildBudgetedHandoff(session, options = {}) {
   if (turns.length > 1) {
     const firstIdx = 0;
     const maxAnchorChars = Math.min(formattedTurns[firstIdx].length, Math.floor(selectionBudget * 0.3));
-    if (formattedTurns[firstIdx].length > maxAnchorChars && maxAnchorChars >= 200) {
+    if (formattedTurns[firstIdx].length > maxAnchorChars && maxAnchorChars >= Math.max(200, hint(turns[firstIdx]).length + 80)) {
       const saved = formattedTurns[firstIdx];
-      formattedTurns[firstIdx] = truncateHeadTail(saved, maxAnchorChars);
+      formattedTurns[firstIdx] = trimTurn(firstIdx, maxAnchorChars);
       if (!trySelect(firstIdx, false)) {
         formattedTurns[firstIdx] = saved;
       }

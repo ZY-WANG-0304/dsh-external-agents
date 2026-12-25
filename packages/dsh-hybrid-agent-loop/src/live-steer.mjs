@@ -52,14 +52,18 @@ export function liveSteering(host, handle, signal, admissionSignal, eligibleNow,
     if (!eligible.delete(head)) return;
     // A refused head remains in place, blocking all later live delivery.
     const cutoff = Promise.withResolvers();
+    const stop = () => cutoff.resolve(false);
+    const cancel = () => queueMicrotask(stop);
+    signal.addEventListener('abort', cancel, { once: true });
     const settled = deliver(head, cutoff.promise).catch(error => {
       closed = true;
       host.report(error);
     }).finally(() => {
+      signal.removeEventListener('abort', cancel);
       flight = undefined;
       schedule();
     });
-    flight = { settled, stop: () => cutoff.resolve(false) };
+    flight = { settled, stop };
   }
 
   return {

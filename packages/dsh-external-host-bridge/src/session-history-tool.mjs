@@ -42,6 +42,11 @@ export const SESSION_HISTORY_TOOL_DESCRIPTOR = Object.freeze({
         type: 'boolean',
         description: 'Include tool call arguments and tool results (default: true).',
       },
+      offset: {
+        type: 'integer',
+        minimum: 0,
+        description: 'Continuation offset from a capped response. Repeat the same range and includeToolResults setting.',
+      },
       maxChars: {
         type: 'integer',
         minimum: 500,
@@ -117,9 +122,10 @@ export function executeSessionHistoryTool(session, args = {}) {
   }
 
   const header = `DSH session history (${matched.length}/${turns.length} turns, seq ${matched[0].firstSeq}..${matched[matched.length - 1].lastSeq}):`;
-  const chunks = [header];
-  let used = header.length;
-  let truncated = false;
+  const offset = Number.isSafeInteger(args?.offset) && args.offset >= 0 ? args.offset : 0;
+  const capacity = maxChars - header.length - 2;
+  let skip = offset;
+  let body = '';
 
   for (const turn of matched) {
     const lines = [`--- Turn ${turn.turnIndex} (seq ${turn.firstSeq}..${turn.lastSeq}) ---`];
@@ -135,25 +141,21 @@ export function executeSessionHistoryTool(session, args = {}) {
         lines.push(`ToolResult (${item.callId || 'tool'}, ${status}) [seq ${item.seq}]:\n${item.text}`);
       }
     }
-    const block = lines.join('\n');
-    if (used + block.length + 2 > maxChars) {
-      const remaining = maxChars - used - 64;
-      if (remaining > 120) {
-        chunks.push(`${block.slice(0, remaining)}\n...[truncated; narrow fromTurn/toTurn or fromSeq/toSeq]`);
-      }
-      truncated = true;
-      break;
-    }
-    chunks.push(block);
-    used += block.length + 2;
+    const block = (turn === matched[0] ? '' : '\n\n') + lines.join('\n');
+    body += block.slice(skip, skip + capacity + 1 - body.length);
+    skip = Math.max(0, skip - block.length);
+    if (body.length > capacity) break;
   }
 
-  if (truncated) {
-    chunks.push(`[Output capped at ${maxChars} chars. Request a narrower turn/seq range for remaining history.]`);
+  if (body.length > capacity) {
+    const footer = next => `\n\n[Output capped at ${maxChars} chars. Repeat the same query with offset=${next}]`;
+    let end = capacity - footer(offset + capacity).length;
+    if (/[\uD800-\uDBFF]/.test(body[end - 1])) end--;
+    body = body.slice(0, end) + footer(offset + end);
   }
 
   return {
-    content: [{ type: 'text', text: chunks.join('\n\n') }],
+    content: [{ type: 'text', text: `${header}\n\n${body}` }],
     isError: false,
   };
 }

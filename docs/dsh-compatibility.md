@@ -23,6 +23,29 @@ The native suite checks scenario names against `tests/native-baseline.txt`;
 review additions or renames together with the tests. The gate checks that the
 entire inventory actually ran, not just a filtered subset.
 
+## Phase 5 closeout (2026-12-25)
+
+`npm run verify:upgrade` passed on the working tree based on `60d7aca`, with
+DSH and Agent Loop 0.3.0-rc.4, Node 26.3.0 and independent Yi plugin 0.2.0.
+The official loop and license matched the reviewed base byte-for-byte. The
+three-way merge candidate matched the maintained loop. Both Runtime Kit copies
+were identical.
+
+| Suite | Passed |
+| --- | ---: |
+| Native differential | 64 |
+| Runtime, providers and bridge | 68 |
+| DSH integration, JSONL and independent Yi | 163 |
+| SQLite | 121 |
+| Packed standalone text driver and app boot | 2 |
+| **Total** | **418** |
+
+No failures, skips, cancellations or pending tests. The 75 targeted checks
+from 5F.2 are not additional cases. The [live integration record](external-compatibility.md#phase-5f--integration-acceptance-2026-12-25)
+is separate from this gate. No blocking defect was found in the host suite or
+bundled drivers. The independent Yi plugin's cache-field mapping remains open
+in that package; its successful execution tests do not certify cache accounting.
+
 ## Upstream dependency inventory
 
 Check the named symbols in the target packages under `@deepseek-ai`. These are
@@ -58,7 +81,8 @@ activity IDs and the final usage sample. Each attempt gets a new binding
 candidate and delivery scope. Safe fallback discards the candidate, not the
 admitted user batch. `binding.mjs` decides whether history is inherited; the
 host stamps a confirmed checkpoint only after the final Step has been written.
-The standalone invocation tests exercise this boundary without a runtime loader.
+The standalone invocation tests exercise this boundary without a DSH installation.
+The test loader resolves workspace package exports; packed boot runs without it.
 
 - The compatibility layer owns one route per Turn, created at the first pre-step.
   Native-to-native selection stays dynamic. The engine is not a second persisted
@@ -66,6 +90,11 @@ The standalone invocation tests exercise this boundary without a runtime loader.
 - The Inbox owns messages and recovery. Live delivery owns only eligibility and
   the in-flight ACK. On failure establish the wake boundary and cut off ACKs
   before calling reentrant cleanup. Do not wake just because old input exists.
+- The host caches a live pre-step decision on the current route, never on the
+  driver or Session. A pending engine switch does not invalidate the active
+  selection. Recheck the Inbox head, driver ownership and policy after admission.
+  The standalone `executeExternalCliTurn` entry has no enclosing Loop route;
+  its admission state lasts only for that invocation.
 - The host owns cancellation. Each external attempt owns local conclusion,
   resources and draining; it cannot start another host Turn. Only explicit safe
   fork failure permits a fresh fallback. A binding is not a confirmed watermark.
@@ -115,3 +144,17 @@ The old CUA build cleanup guide does not apply to npm runtime packages.
 - Antigravity 1.6.1 completed ACP initialization. Yi 0.1.20-dev+3d4885ff
   completed initialization and model listing. Neither ran an authenticated
   inference turn. The separate Yi 0.2.0 plugin suite uses a scripted app-server.
+
+## Phase 4 closeout (2026-12-22)
+
+After `60d7aca`, the UAT-01 replay showed two DSH turns and two steps, not
+three steps. The Codex trace contained one turn ID, with the steered user item
+between task start and completion. Claude handled the next DSH turn. For future
+upgrades, retain both the live Inbox splice and the CLI turn ID as evidence:
+the picker, final badge and HTTP request count alone cannot prove live delivery.
+
+Run `tests/rc1.test.mjs` on both JSONL and SQLite. The `live admission:` cases
+cover standalone execution, normal delivery, pending switches, rejection,
+policy drift, driver decline, edits, completion during admission, a new request
+series and hook errors. For the native reference, compare scenario names against
+`tests/native-baseline.txt`, not the total number of tests across backends.

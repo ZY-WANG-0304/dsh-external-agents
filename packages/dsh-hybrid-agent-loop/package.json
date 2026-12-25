@@ -24,6 +24,7 @@
   "main": "./src/index.mjs",
   "exports": {
     ".": "./src/index.mjs",
+    "./driver-v1": "./src/driver-v1.mjs",
     "./history": "./src/history.mjs",
     "./binding-store": "./src/binding-store.mjs",
     "./locale/*.json": "./locale/*.json",

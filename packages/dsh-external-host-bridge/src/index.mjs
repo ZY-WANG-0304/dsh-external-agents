@@ -723,7 +723,7 @@ export class ExternalHostBridgeService extends Service {
           beforeTool: turnContext.beforeTool,
           track: turnContext.track,
         });
-        turnContext.addMcpServer(HOST_MCP_SERVER_NAME, bridgeHandle.config);
+        turnContext.addMcpServer(HOST_MCP_SERVER_NAME, bridgeHandle.config, { historyToolAvailable: includeHistoryTool });
       }
 
       const hostEnvBlock = sessionState.hostContext
@@ -797,7 +797,7 @@ export class ExternalHostBridgeService extends Service {
       callTool: async (mcpToolName, args) => {
         signal.throwIfAborted();
         beforeTool?.();
-        if (mcpToolName === SESSION_HISTORY_TOOL_NAME && !catalog.mcpToDsh.has(mcpToolName)) {
+        if (mcpToolName === SESSION_HISTORY_TOOL_NAME && catalog.mcpTools.includes(SESSION_HISTORY_TOOL_DESCRIPTOR)) {
           return executeSessionHistoryTool(parentAgent?.session, args);
         }
         const dshToolName = catalog.mcpToDsh.get(mcpToolName);
@@ -847,10 +847,13 @@ export class ExternalHostBridgeService extends Service {
     });
 
     const wrappedClose = () => {
-      this.openClosers.delete(wrappedClose);
+      if (!this.openClosers.delete(wrappedClose)) return;
+      signal.removeEventListener('abort', wrappedClose);
       bridge.close();
     };
     this.openClosers.add(wrappedClose);
+    if (signal.aborted) wrappedClose();
+    else signal.addEventListener('abort', wrappedClose, { once: true });
     return {
       ...bridge,
       close: wrappedClose,

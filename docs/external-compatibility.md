@@ -10,6 +10,58 @@ Evidence: **probe** = isolated Cordis/JSONL runtime with a scripted driver;
 **open** = not verified. None establishes real CLI or browser parity. Probes
 F–G also cover replay and storage; G repeats the prefix sweep on SQLite.
 
+For the upgrade gate and current acceptance record, see the [DSH compatibility notes](dsh-compatibility.md).
+
+## Phase 5F — integration acceptance (2026-12-25)
+
+The RC.4 working tree passed the following checks. Evaluate delivery, routing and
+settlement, not model answers or voluntary tool use. An unsupported optional
+capability is not a failed mapping. A failed mapping remains a failure even
+when its owner is outside this repository.
+
+| Real CLI | Verified with the isolated installation | Limits |
+| --- | --- | --- |
+| Codex 0.178.0 | Model discovery, new/resume, tip and historical fork. The fork reply excluded the later parent turn. A missing thread before dispatch led to one fresh handoff; the next turn resumed the replacement. | Missing ID injected for the probe, not a deleted user thread. |
+| Claude Code 2.1.351 | Model discovery, new/resume, distinct tip fork, manual permission flag and persisted usage. | Not a historical fork or a test of every permission mode. |
+| Antigravity 1.6.4 | Model discovery, negotiated ACP new/load/fork. Prompt text chunks, driver deltas and DSH text matched on all three turns, each ending in `end_turn`. | Applies to the capabilities negotiated by this version. |
+| Yi Agent 0.1.20-dev+3d4885ff with independent plugin 0.2.0 | Model discovery, new/resume and `turn/interject` ACK matching the active turn through completion. | No native fork declared. Cache mapping failed separately; see below. |
+
+**Independent plugin defect:** `dsh-external-agent-yi` 0.2.0 emits
+`cachedInputTokens` and `cacheCreationInputTokens` instead of Driver v1
+`cacheReadTokens` and `cacheWriteTokens`. A scripted sample with nonzero
+read/write counts (4/3) exposed the mismatch. Fix and retest the mapping in
+that plugin, including absent and zero counts. This is neither a Driver v1
+compatibility defect nor evidence of a Yi CLI limitation. Do not translate
+these aliases in the host or count successful execution as a cache test.
+
+Cross-engine checks used real Codex and Claude Code with a deterministic Native
+adapter. After reload, Codex received only the intervening changes. Cancelling
+after admission left the confirmed checkpoint unchanged; the cancelled request
+returned as history, not a second instruction. A concurrent session in the same
+workspace completed independently. Late events, transport faults and interrupted
+logs were controlled tests, not physical crash tests.
+
+The shared RC.4 Web check used Chrome, real Codex and Claude Code processes and
+local scripted model responses. Selecting Claude during Codex execution changed
+the picker, not the running icon. The queue's steer action produced a live Inbox
+splice inside one Codex turn; Claude ran next (two turns, two steps). Approval
+rejection reached Codex. Stop, subsequent send and browser reload preserved the
+visible cancellation and message attribution. This did not exercise Yi's UI,
+every model or permission combination, or a host restart.
+
+## Phase 5D — adapter mapping audit
+
+Accept accurate declarations, outbound parameters and inbound event mappings, not feature parity. An absent CLI capability is not an adapter defect. A false declaration, dropped field, wrong owner or false success is. The following reflects bundled driver source and the independent Yi 0.2.0 fixture, not every installed CLI version.
+
+| Driver | Input and control mapping | Output and recovery mapping |
+| --- | --- | --- |
+| Codex | Local images, developer instructions, MCP config, sandbox and approval policy. Plan requests read-only collaboration; live steer targets the bound turn. | Resume and turn-specific fork. Scope terminal notifications to the active thread and turn when IDs are present, including before `turn/start` replies. Convert usage totals to invocation counters. |
+| Claude Code | Inline images or reference notes, appended system prompt, MCP config, permission and Plan flags. Queue rather than live steer. | Session resume and tip fork. Prefer result usage, otherwise aggregate by message ID. Missing cache counts are not measured zeros. A model window alone is not a token sample. |
+| Antigravity | ACP image negotiation, stdio MCP, mode/model selection, Plan directive fallback. Without native append, resend changed guidance on resume. Queue rather than live steer. | Load/fork is negotiated. Suppress replay through the response boundary. Deliver preceding prompt updates before settling. Only `end_turn` is success. Use `usage_update.size` for the window, never `used` for billing. Turn counters come from the prompt response. |
+| Independent Yi 0.2.0 | Declares images, resume and live steer, no per-turn MCP injection or native fork. Source maps Plan to read-only sandbox and guidance. | Integration tests cover registration, prompt delivery, resume and unload. The fixture emits `cachedInputTokens` and `cacheCreationInputTokens`, not v1 `cacheReadTokens` and `cacheWriteTokens`. Cache accounting is not verified or translated by the host. This is a separate driver-package mapping issue, not proof of a CLI limitation. |
+
+Evidence in `tests/`: `activity-and-bridge.test.mjs` (`driver mapping:`, `drivers map permission modes`, `forward native fork parameters`) uses controlled subprocesses. `dsh-integration.test.mjs` exercises scoped MCP catalogs, single host approval, Plan filtering, attachment resolution, denied permissions and the independent Yi package. `rc1.test.mjs` covers live admission, ACK ownership, activity terminals, usage settlement and persistence. These checks do not certify live model tool selection, CLI enforcement, browser rendering or third-party feature parity.
+
 ## Phase 2 changes since the baseline
 
 The matrix and probes below record **pre-fix** observations. For current driver
@@ -255,14 +307,7 @@ and build handoff from the pre-admission boundary.
 
 ## I. Provider and plugin limits
 
-**Source** in `dsh-external-agent-providers/src/drivers/`; simulated transport
-coverage in `activity-and-bridge.test.mjs`. Not real CLI acceptance tests.
-
-| Driver | Input and control | Output and recovery |
-| --- | --- | --- |
-| Codex | Text then local images, live `turn/steer` with expected turn, developer instructions, plan collaboration settings | Thread + turn IDs, exact fork, last token sample, item replacement and plan extensions (`codex.mjs:39,325,428,482`). |
-| Claude Code | Inline images before text or fallback notes, native plan/permission flags, appended system prompt, queued input | Resume/fork session, retry notices, last input including cache plus accumulated output at result, no exact-turn fork (`claude.mjs:72,289,411`). |
-| Antigravity | Negotiated inline images or notes, ACP mode/model selection, fallback plan directive, queued input | Load/fork depends on CLI capabilities. Without native append, prompt fallback is fresh-only; changed guidance on resume is not inserted there. Report input, output and cache counters once from `session/prompt` usage, not from context occupancy (`usage_update`). |
+For current driver behavior and evidence limits see the Phase 5D mapping audit above.
 
 **Source, not E2E:** `dsh-goal-round-driver/lib/index.js:223,249,295` observes
 status, Inbox and pre-step; accepted live input is not a fresh pre-step.

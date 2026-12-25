@@ -418,8 +418,8 @@ export function createClaudeDriver(options = {}) {
               });
             }
 
-            if (msg.type === 'assistant' && msg.message?.usage) {
-              messageUsage.set(msg.message.id ?? messageUsage.size, msg.message.usage);
+            if (msg.type === 'assistant' && msg.message) {
+              if (msg.message.usage) messageUsage.set(msg.message.id ?? messageUsage.size, msg.message.usage);
               currentModel = msg.message.model || currentModel;
             }
 
@@ -427,17 +427,17 @@ export function createClaudeDriver(options = {}) {
               const contextWindow = msg.modelUsage?.[currentModel]?.contextWindow;
               if (msg.usage || messageUsage.size || contextWindow) {
                 const samples = msg.usage ? [msg.usage] : [...messageUsage.values()];
-                const sum = key => samples.reduce((total, sample) => total + (sample[key] ?? 0), 0);
-                sink.emit({
-                  type: 'usage',
-                  usage: {
-                    inputTokens: sum('input_tokens'),
-                    outputTokens: sum('output_tokens'),
-                    cacheReadTokens: sum('cache_read_input_tokens'),
-                    cacheWriteTokens: sum('cache_creation_input_tokens'),
-                    ...(typeof contextWindow === 'number' ? { contextWindow } : {}),
-                  },
-                });
+                const usage = {};
+                for (const [source, target] of Object.entries({
+                  input_tokens: 'inputTokens', output_tokens: 'outputTokens',
+                  cache_read_input_tokens: 'cacheReadTokens', cache_creation_input_tokens: 'cacheWriteTokens',
+                })) {
+                  if (samples.length && samples.every(sample => Number.isSafeInteger(sample[source]) && sample[source] >= 0)) {
+                    usage[target] = samples.reduce((total, sample) => total + sample[source], 0);
+                  }
+                }
+                if (Number.isSafeInteger(contextWindow) && contextWindow > 0) usage.contextWindow = contextWindow;
+                if (Object.keys(usage).length) sink.emit({ type: 'usage', usage });
               }
               if (msg.is_error) {
                 throw new Error(msg.result || msg.errors?.join('\n') || 'Claude execution failed');
@@ -454,12 +454,15 @@ export function createClaudeDriver(options = {}) {
         return { done: Promise.reject(error) };
       }
 
-      proc.writeLine({
+      const sent = proc.writeLine({
         type: 'user',
         message: { role: 'user', content: buildClaudeUserContent(input.prompt, input.attachments) },
         parent_tool_use_id: null,
         session_id: '',
       });
+      if (!sent) proc.fail(Object.assign(new Error('Failed to write Claude user message'), {
+        code: 'EXTERNAL_WRITE_FAILED', phase: 'admission',
+      }));
 
       return {
         done: proc.done.finally(cleanupMcpFile),

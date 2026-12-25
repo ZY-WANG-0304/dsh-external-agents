@@ -1,8 +1,11 @@
-import { executeExternalCliTurn, readCliBinding } from './external-driver.mjs';
+import { executeExternalCliTurn, readCliBinding, resolveCliExecutionPolicy } from './external-driver.mjs';
 export { CliInputError, CliPermissionError } from './external-driver.mjs';
 
 export function selectTurnRoute(agent, current, route) {
   const registry = agent.loopCtx.get('externalAgents');
+  if (registry?.unfinishedHostWork?.size) {
+    registry.checkHostWork(agent.session.id, resolveCliExecutionPolicy(agent.loopCtx, agent.session).cwd);
+  }
   if (!route.selection) {
     route.external = Boolean(registry?.isExternalProvider(current.provider));
     if (!route.external && !agent.loopCtx.llm.listProviders().some(item => item.id === current.provider)
@@ -32,7 +35,7 @@ export function takeLiveAdmission(route, claimed, step) {
 }
 
 export function executionHost(params, StreamAttempt) {
-  const { agent, turn, session, nextAttempt, nextRevision, dispatch, selection, route } = params;
+  const { agent, turn, session, nextAttempt, nextRevision, dispatch, selection, route = {} } = params;
   return {
     pendingClaim: () => agent.inbox.readState().claim.pending,
     markFailed() { agent.phase.externalFailed = true; },

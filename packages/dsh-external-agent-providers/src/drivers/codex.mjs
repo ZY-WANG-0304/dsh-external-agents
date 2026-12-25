@@ -286,9 +286,24 @@ export function createCodexDriver(options = {}) {
         });
       };
       let bootFinished = false;
-      let completedBeforeBoot = false;
+      const earlyTerminals = [];
+      const finishTurn = (turn) => {
+        if (turn?.id && turn.id !== activeTurnId) return false;
+        if (turn?.status !== 'completed') {
+          throw new Error(turn?.error?.message || `Codex turn ended with status ${turn?.status}`);
+        }
+        proc.complete();
+        return true;
+      };
 
       const proc = spawnJsonLineProcess({
+        control: {
+          driver: 'Codex', timeoutMs: 30_000,
+          phases: {
+            initialize: 'initialize', 'thread/start': 'session', 'thread/resume': 'session',
+            'thread/fork': 'session', 'turn/start': 'admission',
+          },
+        },
         binary,
         args: ['app-server'],
         cwd: input.cwd,
@@ -398,16 +413,9 @@ export function createCodexDriver(options = {}) {
           }
 
           if (msg.method === 'turn/completed') {
-            if (params.turn?.status !== 'completed') {
-              throw new Error(
-                params.turn?.error?.message || `Codex turn ended with status ${params.turn?.status}`,
-              );
-            }
-            if (bootFinished) {
-              helpers.complete();
-            } else {
-              completedBeforeBoot = true;
-            }
+            if (!activeThreadId || (params.threadId && params.threadId !== activeThreadId)) return;
+            if (!bootFinished) earlyTerminals.push(params.turn);
+            else finishTurn(params.turn);
           }
         },
       });
@@ -459,10 +467,14 @@ export function createCodexDriver(options = {}) {
               threadId: input.forkFromSessionId,
               ...(input.forkAtTurnId ? { lastTurnId: input.forkAtTurnId } : {}),
             }).catch(cause => {
+              if (cause.rpcCode !== -32601) throw cause;
               throw Object.assign(new Error('Codex fork unavailable', { cause }), { code: 'EXTERNAL_FORK_UNAVAILABLE' });
             })
           : input.externalSessionId
-            ? await proc.rpc('thread/resume', { ...setup, threadId: input.externalSessionId })
+            ? await proc.rpc('thread/resume', { ...setup, threadId: input.externalSessionId }).catch(cause => {
+                if (cause.rpcCode !== -32600 || cause.message !== `no rollout found for thread id ${input.externalSessionId}`) throw cause;
+                throw Object.assign(new Error('Codex thread unavailable', { cause }), { code: 'EXTERNAL_RESUME_UNAVAILABLE' });
+              })
             : await proc.rpc('thread/start', setup);
         activeThreadId = thread.thread.id;
         sink.emit({ type: 'session_bound', sessionId: activeThreadId });
@@ -502,9 +514,8 @@ export function createCodexDriver(options = {}) {
         bootFinished = true;
         for (const sample of earlyUsage) reportUsage(sample);
         earlyUsage.length = 0;
-        if (completedBeforeBoot) {
-          proc.complete();
-        }
+        earlyTerminals.some(finishTurn);
+        earlyTerminals.length = 0;
       })();
 
       const done = Promise.all([bootTurn, proc.done]).then(() => undefined);

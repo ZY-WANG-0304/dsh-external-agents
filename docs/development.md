@@ -22,14 +22,100 @@ node scripts/link-profile.mjs "$HOME/.dsh/profiles/external-agents-test" --enabl
 
 ### Run the tests
 
-Use Node 24 or later and point `DSH_MODULES_DIR` at an isolated RC1 installation.
+Use Node 24 or later and point `DSH_MODULES_DIR` at the isolated target runtime
+(reviewed on 0.3.0-rc.4). For the complete gate, also set `YI_DRIVER_DIR` to an
+independent Yi driver checkout or unpacked release.
 
 ```bash
-npm test
-DSH_HOME=$(mktemp -d) npm run test:dsh
-# Pack all five plugins and boot a temporary profile with the RC1 resolver only
-npm run test:packed
+npm run verify:upgrade
 ```
+
+### Execution lifecycle fault probes (5C.1–5C.6)
+
+With `DSH_MODULES_DIR` set as above, run these separately from the upgrade gate:
+
+```sh
+DSH_HOME=$(mktemp -d) npm run probe:lifecycle
+DSH_HOME=$(mktemp -d) DSH_TEST_SQLITE=1 npm run probe:lifecycle
+```
+
+The five driver and host probes check cancellation with a real clock (16.5 s observation limit per case). Regular JSONL and SQLite tests use a controlled clock for deadline boundaries, late disposal and approval denial. Process probes also run as strict tests in `npm test`. No model credentials or live CLI sessions are needed.
+
+| Owner and boundary | Baseline observation | Required follow-up |
+| --- | --- | --- |
+| Runtime: async `startTurn` and handle `done` | Previously blocked until manual release; now share one 15 s grace after abort. | Preserve first-reaction ordering for `done` and Steer ACKs. A same-stack ACK may win, but a later ACK during grace cannot consume a retained Inbox entry. |
+| Runtime: `attempt.close` | Host abort revokes bridge access and denies outstanding approvals immediately. Tracked operations drain within the remaining host grace. | A drain timeout before confirmation cannot turn into success. A cancelled approval does not grant late access. |
+| Registry: contributor acquisition and LIFO release | `prepare` waits normally until cancellation. Late acquisition only runs its disposer. Cleanup callbacks start in reverse order even if one stalls past the deadline. | Slow cleanup after confirmation must not roll back delivered history. Completion order is not guaranteed after timeout. |
+| Runtime Kit: transport EOF | Previously waited for process exit. EOF now rejects outstanding RPCs and stops new writes before draining callbacks. | If callbacks finish without a terminal, allow up to 100 ms for exit diagnostics before reporting EOF. Exit code zero is not success. |
+| Runtime Kit: `close` vs ordered callbacks | Closing used to discard a queued terminal behind an async callback. Already received messages now drain in order. | Exit or EOF starts one 15 s drain limit, not a normal execution timer. Cancellation and explicit `stop()` interrupt the drain. A late success cannot override failure. |
+| Runtime Kit: process ownership (POSIX) | A descendant holding stdout used to delay close after leader exit. The runner now signals its own detached process group at leader exit. | Tests check both pipe closure and descendant PID disappearance with and without cancellation. This excludes processes that leave the group and does not establish Windows behavior. |
+
+The host grace starts when the attempt's host signal aborts (including driver completion or preparation failure). Preparation rollback, tracked work and cleanup share **one 15 s window**, not a fresh timer per callback. On user cancellation this overlaps the driver grace. It does not cap normal execution or interrupt synchronous code. The plugin closes its own bridge, not DSH's global tools, approvals or sessions.
+
+On abort the plugin guards outstanding tracked tool operations; it also guards overdue contributor work through late disposal. While guarded, new Hybrid Loop steps (including native routes) for the same session ID or matching resolved working directory fail before dispatch. Unstarted input stays in the Inbox. Settlement removes the guard but does not wake the queue; check pending input before sending again. A never-settling operation can keep the guard in place indefinitely. This is an in-memory admission check within one registry, not a filesystem lock: it cannot stop already running work, detect path aliases or overlapping directories, coordinate other DSH processes, or survive restart. Review any side effects separately.
+
+#### Control RPC deadlines and diagnostics
+
+Each listed request gets its own **30 s** response budget. While handling a CLI-to-host RPC (including an approval), the runner pauses the clock and then resumes the remaining budget. Notifications do not renew it. Cancellation remains immediate at the runner; the separate 15 s cleanup and drain limits are unchanged.
+
+| Phase | Codex | Antigravity |
+| --- | --- | --- |
+| `initialize` | `initialize` | `initialize` |
+| `session` | `thread/start`, `thread/resume`, `thread/fork` | `session/new`, `session/load`, `session/fork` |
+| `configuration` | — | `session/set_mode`, `session/set_model` |
+| `admission` | `turn/start` response only | — |
+
+There is no first-output, idle or overall turn deadline. Codex execution after admission, `turn/steer`, ACP `session/prompt` and Claude's stream-json user message are not control requests. Independent drivers do not inherit this policy automatically.
+
+`EXTERNAL_CONTROL_TIMEOUT` carries `driver`, `phase`, `method` and `timeoutMs`, not RPC parameters. The runner stops the owned process and fails the turn. A lost response does not prove that the CLI did nothing: inspect the session and any side effects before resending. A timeout never selects a fresh thread or retries a prompt. Codex only treats a fork RPC rejection as unsupported for method-not-found (`-32601`).
+
+Other runner diagnostics distinguish rejected RPCs (`EXTERNAL_RPC_ERROR`, original `rpcCode`), synchronous write failure (`EXTERNAL_WRITE_FAILED`), malformed JSON (`EXTERNAL_INVALID_JSON`, no raw line), outstanding requests at EOF (`EXTERNAL_TRANSPORT_CLOSED`), missing terminal (`EXTERNAL_MISSING_TERMINAL`, exit code/signal when known) and drain expiry (`EXTERNAL_DRAIN_TIMEOUT`). Native process errors retain their OS codes. CLI-provided stderr and RPC error messages may still contain sensitive content.
+
+The `control deadline:` tests in `tests/activity-and-bridge.test.mjs` use local subprocesses and a controlled clock, not live model latency.
+
+#### Recovery acceptance (5C.6)
+
+The `fault recovery:` cases in `tests/rc1.test.mjs` run under both JSONL and SQLite in `verify:upgrade`. To isolate them with `DSH_MODULES_DIR` set:
+
+```sh
+for store in 0 1; do
+  DSH_HOME=$(mktemp -d) DSH_TEST_SQLITE=$store node --import ./tests/register-dsh-loader.mjs \
+    --test --test-timeout=30000 --test-name-pattern='fault recovery:' tests/rc1.test.mjs || exit 1
+done
+```
+
+The Codex driver talks to a controlled app-server subprocess. After a confirmed baseline turn, the next process exits after partial output, emits malformed JSON, or withholds the `turn/start` reply (controlled clock). The test disposes the DSH service context, opens the same store in a new context and checks the actual RPC inputs. A separate case restores the event prefix captured after dispatch and a completed tool but before terminal events. This models an interrupted host log, not a machine crash, live CLI compatibility or recovery of unflushed writes.
+
+| Boundary | Expected recovery |
+| --- | --- |
+| Claimed before `step/start` | Restore the unstarted Inbox entry once. Removing it must survive reopening. |
+| Dispatched, no confirmed result | Keep the previous confirmed sequence. Do not enqueue or resend the started request. Preserve the provisional thread and recorded work. |
+| Explicit follow-up | Resume the original thread when available. Include the unconfirmed suffix as history, not as the current request. Advance the watermark only on successful completion. |
+| Already confirmed, cleanup interrupted | Keep the confirmed binding. Do not replay the completed step. |
+
+When diagnosing a failed turn, compare the last confirmed sequence, provisional thread/turn IDs, pending Inbox entries and actual CLI dispatches. Check external side effects before asking for another operation. Recovery does not roll back files, reconnect to a running CLI process, or guarantee exactly-once external effects. A host restart also loses in-memory cleanup guards. The separate real-clock lifecycle probes above complement the upgrade gate; their overlapping process tests should not be counted twice.
+
+### Semantic continuity checks
+
+Verify what DSH delivers, not just a successful CLI exit. Check ordered content and exclusions on the visible DSH surface, driver inputs, native requests and captured CLI protocol messages. Model answers and voluntary tool use are observations, not acceptance criteria. These checks cover continuation, switching and Fork, not Rewind.
+
+| Scenario | Required evidence |
+| --- | --- |
+| Switch and reload | The second driver sees Alpha71/Python/LIME82. The native request sees the rename. On return the original thread receives the correction and dependency rule once, without re-injecting LIME82. |
+| Fork | Branch after the native constraint, before the parent rename. Fork at the original CLI turn plus the intervening DSH delta. Child sees Beta39, not Future55; parent never sees Child44. |
+| Missing thread | Fresh history includes the original intent, assistant facts and later corrections in order. The current input occurs once. The next turn resumes the replacement thread without replay. Unknown, mismatched or post-start errors never retry. |
+| Failure or cancellation | Do not advance the confirmed sequence. Reload preserves prior work and unconfirmed input as history, not a new instruction. A call without a visible result has unknown status. |
+| Long handoff | Keep a middle correction when the full message fits. Trimming must preserve Unicode surrogate pairs and complete retrieval ranges. At zero history budget (explicit `maxChars: 0` or exhausted context), retain omission metadata and a range marker, not historical text. Wrappers and notices are separate from the history budget. Only advertise `dsh_session_history` when exposed by the bridge. |
+
+For omitted history, verify the MCP catalog and explicitly query the indicated range. For a capped response, repeat with the returned `offset` (UTF-16 units in the formatted body), keeping the sequence range and `includeToolResults` fixed. Reassemble pages and compare with the source, including oversized single events. Queries read the live surface, not a frozen snapshot. With retrieval disabled, verify the limitation is visible rather than claiming full delivery.
+
+Opt-in real-model check (requires configured Codex and Claude Code CLIs and `DSH_MODULES_DIR`; sends synthetic prompts, uses quota and creates CLI threads):
+
+```sh
+DSH_HOME=$(mktemp -d) DSH_SEMANTIC_LIVE=1 node --import ./tests/register-dsh-loader.mjs --test --test-timeout=240000 --test-name-pattern='semantic continuity: switch' tests/dsh-integration.test.mjs
+```
+
+The external drivers run read-only in a temporary workspace with approvals denied. Native uses a deterministic adapter, not a live model. The test checks thread identity, fork boundary and delivered history, and logs answers for diagnostics only. It substitutes a nonexistent ID for the last resume without deleting an existing thread. It does not inspect hidden model context or establish live parity for Yi or Antigravity.
 
 ### Review an Agent Loop upgrade
 
@@ -105,15 +191,16 @@ baseline untouched until upgrading. Neither installation nor tests regenerate co
    this comparison is saved as `result.diff`).
 4. Check turn selection, pre-step rejection, permission failure versus cancellation,
    stream framing, live input, registry startup and factory ownership even if Git
-   reports no conflict. Review external-driver.mjs and live-steer.mjs against any
-   changed Agent fields. One CLI call may log several tool steps.
+   reports no conflict. Review `compatibility.mjs` against changed Agent fields
+   and `session-projection.mjs` against changed event schemas. One CLI call may
+   log several tool steps; live input need not start another step.
    The native loop owns turn boundaries, the Inbox and session recovery.
    Check replay between the live claim splice and its user message. A live
    claim returns to its next-step position, an ordinary claim to the next-turn head.
 5. Copy the reviewed candidate to `src/loop.mjs` in the hybrid package. Replace
    `upstream/dsh-agent-loop/index.js` with the pristine new `lib/index.js`,
    update the version and hash in its README and refresh `LICENSE.deepseek`.
-   Review the diff again, run both suites against the target runtime and inspect
+   Review the diff again, run the unified gate against the target runtime and inspect
    `npm pack --dry-run` from the hybrid package before committing these together.
 
 ## Add a Session Importer

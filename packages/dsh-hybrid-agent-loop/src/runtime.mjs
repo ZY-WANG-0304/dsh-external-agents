@@ -1,10 +1,70 @@
 import { attemptBinding } from './binding.mjs';
 import { liveSteering } from './live-steer.mjs';
 
+const DRIVER_CANCEL_GRACE_MS = 15_000;
+const HOST_CLEANUP_GRACE_MS = 15_000;
+
+function hostCleanupGrace(signal, holdHostWork, warn) {
+  const deadline = Promise.withResolvers();
+  const expired = Symbol('host cleanup expired');
+  let timer;
+  const arm = () => { timer = setTimeout(() => deadline.resolve(expired), HOST_CLEANUP_GRACE_MS); };
+  if (signal.aborted) arm();
+  else signal.addEventListener('abort', arm, { once: true });
+  return {
+    async wait(operation, phase, disposeLate) {
+      const pending = Promise.resolve(operation);
+      const result = await Promise.race([pending, deadline.promise]);
+      if (result !== expired) return result;
+      warn(`Host ${phase} exceeded ${HOST_CLEANUP_GRACE_MS}ms cleanup grace; operation may still be running`);
+      if (phase !== 'track') {
+        const remaining = pending.then(disposeLate).catch(error => warn(`Late host ${phase} failed`, error));
+        holdHostWork?.(remaining);
+      }
+      if (phase === 'prepare') throw signal.reason;
+      return expired;
+    },
+    expired,
+    dispose() {
+      signal.removeEventListener('abort', arm);
+      clearTimeout(timer);
+    },
+  };
+}
+
+function stopHandle(handle, warn) {
+  const report = error => warn('Driver abort failed', error);
+  try {
+    if (typeof handle?.abort === 'function') Promise.resolve(handle.abort()).catch(report);
+  } catch (error) { report(error); }
+}
+
+function cancellationGrace(signal, driverId, warn) {
+  const deadline = Promise.withResolvers();
+  let timer, phase;
+  const expire = () => {
+    warn(`Driver ${driverId}: ${phase} still pending ${DRIVER_CANCEL_GRACE_MS}ms after cancellation; physical cleanup unconfirmed`);
+    deadline.reject(signal.reason);
+  };
+  const arm = () => { timer = setTimeout(expire, DRIVER_CANCEL_GRACE_MS); };
+  if (signal.aborted) arm();
+  else signal.addEventListener('abort', arm, { once: true });
+  return {
+    wait(operation, name) {
+      phase = name;
+      return Promise.race([operation, deadline.promise]);
+    },
+    dispose() {
+      signal.removeEventListener('abort', arm);
+      clearTimeout(timer);
+    },
+  };
+}
+
 export async function runInvocation(prepare, reprepared = false) {
   const {
     driver, capabilities, signal, plan, output, saveBinding, prepareContributions,
-    policyMatches, checkOwner, buildEffectivePrompt, markFailed, inject, requestApproval,
+    policyMatches, checkOwner, buildEffectivePrompt, markFailed, inject, requestApproval, holdHostWork,
     live, liveEligible, livePayload, onSteerReady, warn, cwd, modelArg, reasoningArg, permission, planMode, imageAttachments,
   } = prepare();
   const activeTools = new Map();
@@ -35,14 +95,24 @@ export async function runInvocation(prepare, reprepared = false) {
     const terminal = new AbortController();
     const scope = new AbortController();
     const pending = new Set();
+    const tools = new Set();
+    const hostSignal = AbortSignal.any([signal, terminal.signal, scope.signal]);
+    const grace = hostCleanupGrace(hostSignal, holdHostWork, warn);
+    hostSignal.addEventListener('abort', () => {
+      if (tools.size) holdHostWork?.(Promise.allSettled(tools));
+    }, { once: true });
     const attempt = {
       binding,
       mode, terminal, signal: AbortSignal.any([signal, terminal.signal]),
-      hostSignal: AbortSignal.any([signal, terminal.signal, scope.signal]),
+      hostSignal,
       closed: false, started: false,
-      track(operation) {
+      track(operation, approval = false) {
         pending.add(operation);
-        const remove = () => pending.delete(operation);
+        if (!approval) {
+          tools.add(operation);
+          if (hostSignal.aborted) holdHostWork?.(operation);
+        }
+        const remove = () => { pending.delete(operation); tools.delete(operation); };
         operation.then(remove, remove);
         return operation;
       },
@@ -50,7 +120,14 @@ export async function runInvocation(prepare, reprepared = false) {
         if (attempt.closed) return;
         attempt.closed = true;
         scope.abort();
-        if (pending.size) await Promise.allSettled(pending);
+        if (pending.size) {
+          const result = await grace.wait(Promise.allSettled(pending), 'track');
+          attempt.unfinished = result === grace.expired;
+        }
+      },
+      async cleanup() {
+        try { await attempt.contributions.cleanup(); }
+        finally { grace.dispose(); }
       },
       markStarted() {
         if (attempt.started) return;
@@ -61,20 +138,22 @@ export async function runInvocation(prepare, reprepared = false) {
     attempt.contributions = await prepareContributions({
       isResuming: mode !== 'fresh',
       signal: attempt.hostSignal,
-      onPrepareFailure: markFailed,
-      track: attempt.track,
+      onPrepareFailure() { markFailed(); scope.abort(); },
+      waitHost: grace.wait,
+      track: operation => attempt.track(operation),
       beforeTool() {
-        if (attempt.closed || attempt.signal.aborted) throw new Error('External attempt ended');
+        if (attempt.closed || hostSignal.aborted) throw new Error('External attempt ended');
         attempt.markStarted();
         if (!policyMatches()) throw new Error('External execution policy changed; start a new request');
       },
       onToolBatch(batch) {
-        if (attempt.closed || signal.aborted) return;
+        if (attempt.closed || hostSignal.aborted) return;
         for (const context of batch.additionalContexts ?? []) inject(context);
         if (batch.concluded) terminal.abort();
       },
     }).catch(async error => {
       await attempt.close();
+      grace.dispose();
       throw error;
     });
     return attempt;
@@ -86,7 +165,7 @@ export async function runInvocation(prepare, reprepared = false) {
     const makeSink = owner => ({
       emit(event) {
         if (owner.closed || owner.signal.aborted || !event || typeof event !== 'object') return;
-        if (event.type !== 'session_bound' || event.turnId) owner.markStarted();
+        if (owner.mode === 'resume' || event.type !== 'session_bound' || event.turnId) owner.markStarted();
         switch (event.type) {
           case 'session_bound':
           case 'turn_bound':
@@ -105,7 +184,7 @@ export async function runInvocation(prepare, reprepared = false) {
           }
           case 'activity': {
             const activity = event.activity ?? event;
-            if (!activity || !activity.id) return;
+            if (typeof activity.id !== 'string' || !activity.id.trim()) return;
             if (activity.activityStatus === 'reported') {
               const detail = activity.detail || activity.text;
               if (detail) output.text('reasoning', `\n${detail}\n`);
@@ -157,7 +236,14 @@ export async function runInvocation(prepare, reprepared = false) {
         if (!policyMatches()) return { kind: 'approval', allow: false, message: 'Execution policy changed' };
         const approval = requestApproval(req, owner.hostSignal);
         if (approval === undefined) return { kind: 'approval', allow: permission === 'full' };
-        const outcome = await owner.track(Promise.resolve(approval));
+        const pending = owner.track(Promise.resolve(approval), true);
+        const cancelled = Promise.withResolvers();
+        const deny = () => cancelled.resolve('cancelled');
+        if (owner.hostSignal.aborted) deny();
+        else owner.hostSignal.addEventListener('abort', deny, { once: true });
+        let outcome;
+        try { outcome = await Promise.race([cancelled.promise, pending]); }
+        finally { owner.hostSignal.removeEventListener('abort', deny); }
         const allow = !owner.closed && !owner.signal.aborted && outcome === 'allowed-once' && policyMatches();
         return {
           kind: 'approval',
@@ -168,11 +254,13 @@ export async function runInvocation(prepare, reprepared = false) {
       },
     });
 
-    const canFallbackFromFork = error => attempt.mode === 'fork' && !attempt.signal.aborted &&
-      !attempt.started && error?.code === 'EXTERNAL_FORK_UNAVAILABLE';
+    const canFallback = error => !attempt.signal.aborted && !attempt.started && !attempt.unfinished && (
+      (attempt.mode === 'fork' && error?.code === 'EXTERNAL_FORK_UNAVAILABLE') ||
+      (attempt.mode === 'resume' && error?.code === 'EXTERNAL_RESUME_UNAVAILABLE')
+    );
 
     const runDriverTurn = async owner => {
-      const { mode, contributions, signal: driverSignal, terminal } = owner;
+      const { mode, contributions, signal: driverSignal } = owner;
       const combinedSystemPromptAppend = contributions.systemPromptAppends.join('\n\n');
       const promptText = buildEffectivePrompt(mode, contributions, combinedSystemPromptAppend);
       signal.throwIfAborted();
@@ -181,7 +269,7 @@ export async function runInvocation(prepare, reprepared = false) {
       output.admit();
       driverSignal.throwIfAborted();
       checkOwner();
-      const turnHandle = driver.startTurn(
+      const returned = driver.startTurn(
         {
           cwd,
           model: modelArg,
@@ -202,8 +290,45 @@ export async function runInvocation(prepare, reprepared = false) {
         makeSink(owner),
       );
 
+      const grace = cancellationGrace(driverSignal, driver.id, warn);
+      try {
+        await awaitDriver(owner, returned, grace);
+      } finally {
+        grace.dispose();
+      }
+    };
+
+    const awaitDriver = async (owner, returned, grace) => {
+      const { signal: driverSignal, terminal } = owner;
+      const asynchronous = typeof returned?.then === 'function';
+      let turnHandle = returned;
+      if (asynchronous) {
+        const pending = Promise.resolve(returned);
+        try {
+          turnHandle = await grace.wait(pending, 'startTurn');
+        } catch (error) {
+          if (driverSignal.aborted) {
+            pending.then(handle => {
+              Promise.resolve(handle?.done).catch(() => {});
+              stopHandle(handle, warn);
+            }, () => {}).catch(error => warn('Late driver handle cleanup failed', error));
+          }
+          if (!terminal.signal.aborted) throw error;
+          turnHandle = undefined;
+        }
+      }
+      const legacy = asynchronous && turnHandle === undefined;
+      const done = turnHandle?.done;
+      const abort = () => stopHandle(turnHandle, warn);
+      const canAbort = typeof turnHandle?.abort === 'function';
+      if (!legacy && typeof done?.then !== 'function') {
+        terminal.abort();
+        if (canAbort) abort();
+        throw new TypeError(`Driver ${driver.id}: startTurn must return a handle with a done promise`);
+      }
+
       let attemptLive;
-      if (capabilities.steer && typeof turnHandle?.steer === 'function') {
+      if (!driverSignal.aborted && capabilities.steer && typeof turnHandle?.steer === 'function') {
         attemptLive = liveSteering(live, turnHandle, driverSignal, owner.hostSignal, liveEligible, message => {
           const payload = livePayload(message);
           if (payload) owner.markStarted();
@@ -215,38 +340,37 @@ export async function runInvocation(prepare, reprepared = false) {
       }
 
       // The signal is authoritative. Some v1 handles also expose a stop callback.
-      const abort = () => {
-        try { turnHandle.abort(); } catch (error) { warn('Driver abort failed', error); }
-      };
-      const canAbort = typeof turnHandle?.abort === 'function';
       if (canAbort) {
         if (driverSignal.aborted) abort();
         else driverSignal.addEventListener('abort', abort, { once: true });
       }
-      let attemptCompleted = false;
-      try {
-        await (turnHandle?.done ?? turnHandle);
-        attemptCompleted = true;
-      } catch (error) {
-        if (!terminal.signal.aborted) {
-          if (mode !== 'fork' || !canFallbackFromFork(error)) markFailed();
-          throw error;
-        }
-        attemptCompleted = true;
-      } finally {
-        const draining = attemptLive?.finish(attemptCompleted);
+      const finish = async (succeeded, error) => {
+        if (owner.closed) return;
+        const completed = succeeded || terminal.signal.aborted;
+        if (!completed && !canFallback(error)) markFailed();
+        grace.dispose();
+        const draining = attemptLive?.finish(completed);
         const closing = owner.close();
         onSteerReady?.(null);
         if (canAbort) driverSignal.removeEventListener('abort', abort);
         if (draining) await draining;
         await closing;
+        if (!completed) throw error;
+      };
+      if (legacy) return finish(true);
+      const settled = Promise.resolve(done).then(() => finish(true), error => finish(false, error));
+      try {
+        await grace.wait(settled, 'done');
+      } catch (error) {
+        if (owner.closed) throw error;
+        await finish(false, error);
       }
     };
 
     if (!policyMatches() && !reprepared) {
       await attempt.close();
       attempt.terminal.abort();
-      await attempt.contributions.cleanup();
+      await attempt.cleanup();
       attempt = null;
       signal.throwIfAborted();
       return runInvocation(prepare, true);
@@ -255,19 +379,21 @@ export async function runInvocation(prepare, reprepared = false) {
     try {
       try {
         await runDriverTurn(attempt);
-      } catch (forkError) {
-        if (!canFallbackFromFork(forkError)) {
+      } catch (error) {
+        if (!canFallback(error)) {
           if (attempt.mode === 'fork') attempt.binding.provisional();
-          throw forkError;
+          throw error;
         }
         await attempt.close();
         attempt.terminal.abort();
-        await attempt.contributions.cleanup();
+        await attempt.cleanup();
         attempt = null;
         signal.throwIfAborted();
+        checkOwner();
         attempt = await prepareAttempt({ mode: 'fresh' });
         await runDriverTurn(attempt);
       }
+      if (attempt.unfinished) throw new Error('External host operation did not settle during cleanup');
       completed = true;
     } finally {
       // Failed turns skip the normal pending-input check. Only a new send
@@ -291,6 +417,6 @@ export async function runInvocation(prepare, reprepared = false) {
   } finally {
     await attempt?.close();
     onSteerReady?.(null);
-    await attempt?.contributions.cleanup();
+    await attempt?.cleanup();
   }
 }

@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import test from 'node:test';
+import { checkDriverTurn } from '../packages/dsh-hybrid-agent-loop/src/driver-v1.mjs';
 import { importBatches } from '../packages/dsh-external-session-import/import-history.mjs';
 import {
   buildBudgetedHandoff,
@@ -283,6 +284,40 @@ for (const outcome of ['success', 'failure', 'fallback']) {
   });
 }
 
+for (const format of ['handle', 'legacy', 'async handle', 'async rejection']) {
+  test(`driver v1: wait for actual completion (${format})`, async () => {
+    const { runInvocation } = await import('../packages/dsh-hybrid-agent-loop/src/runtime.mjs');
+    const completion = Promise.withResolvers();
+    const events = [];
+    const invocation = runInvocation(() => ({
+      capabilities: {}, signal: new AbortController().signal,
+      plan: { mode: 'fresh' }, policyMatches: () => true, checkOwner() {}, buildEffectivePrompt: () => 'probe', markFailed() {},
+      prepareContributions: async () => ({ systemPromptAppends: [], cleanup() { events.push('cleanup'); }, confirm() { events.push('confirm'); } }),
+      driver: { startTurn(input, sink) {
+        sink.emit({ type: 'session_bound', sessionId: '   ' });
+        sink.emit({ type: 'activity', id: {}, activityStatus: 'running' });
+        if (format === 'legacy') return completion.promise;
+        const handle = { done: completion.promise };
+        return format === 'handle' ? handle : Promise.resolve(handle);
+      } },
+      saveBinding: () => events.push('binding'),
+      output: { admit() {}, describeTool() {}, startTool() { events.push('tool'); }, completeTool() {},
+        finish() { events.push('finish'); }, fail() { events.push('fail'); } },
+    }));
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(events, []);
+    if (format === 'async rejection') {
+      completion.reject(new Error('inner failure'));
+      await assert.rejects(invocation, /inner failure/);
+      assert.deepEqual(events, ['fail', 'cleanup']);
+    } else {
+      completion.resolve();
+      await invocation;
+      assert.deepEqual(events, ['finish', 'confirm', 'cleanup']);
+    }
+  });
+}
+
 test('standalone invocation: tool terminal events and usage settle once', async () => {
   const { runInvocation } = await import('../packages/dsh-hybrid-agent-loop/src/runtime.mjs');
   const events = [];
@@ -439,7 +474,7 @@ rl.on('line', (line) => {
     const claudeApprovalsDefault = [];
     let claudeDefaultOut = '';
     let claudeUsage;
-    await claudeDriver.startTurn(
+    await checkDriverTurn(claudeDriver,
       {
         cwd: tempDir,
         permission: 'default',
@@ -458,7 +493,7 @@ rl.on('line', (line) => {
         },
         async request(req) { claudeApprovalsDefault.push(req.toolName); return { kind: 'approval', allow: true }; },
       },
-    ).done;
+    );
     const claudeDefaultParsed = JSON.parse(claudeDefaultOut);
     assert.deepEqual(claudeUsage, { inputTokens: 12, outputTokens: 7, cacheReadTokens: 4, cacheWriteTokens: 3 });
     const claudeDefaultPermIdx = claudeDefaultParsed.argv.indexOf('--permission-mode');
@@ -667,7 +702,7 @@ rl.on('line', (line) => {
     const codexApprovals = [];
     let codexPlanOut = '';
     let codexUsage;
-    await codexDriver.startTurn(
+    await checkDriverTurn(codexDriver,
       {
         cwd: tempDir,
         model: 'gpt-5.4',
@@ -690,7 +725,7 @@ rl.on('line', (line) => {
         },
         async request(req) { codexApprovals.push(req.toolName); return { kind: 'approval', allow: false }; },
       },
-    ).done;
+    );
     const codexPlanCaptured = JSON.parse(codexPlanOut);
     assert.deepEqual(codexUsage, { inputTokens: 32, outputTokens: 12, cacheReadTokens: 6 });
     assert.equal(codexPlanCaptured.threadStart.sandbox, 'read-only');
@@ -822,6 +857,7 @@ rl.on('line', (line) => {
     const caps = legacyMode
       ? { loadSession: true, promptCapabilities: { image: false } }
       : { loadSession: true, promptCapabilities: { image: true }, _meta: { antigravity: { systemPrompt: { append: true } } } };
+    if (process.env.FAKE_AGY_NO_LOAD) caps.loadSession = false;
     console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: caps } }));
   } else if (msg.method === 'session/new') {
     captured.sessionNew = msg.params;
@@ -884,9 +920,11 @@ rl.on('line', (line) => {
     chmodSync(fakeAgy, 0o755);
 
     const agyDriver = createAntigravityDriver({ binaryPath: fakeAgy });
+    await assert.rejects(agyDriver.startTurn({ cwd: tempDir, prompt: 'probe', externalSessionId: 'old',
+      env: { FAKE_AGY_NO_LOAD: '1' } }, { emit() {} }).done, { code: 'EXTERNAL_RESUME_UNAVAILABLE' });
     let agyPlanOut = '';
     const agyUsage = [];
-    await agyDriver.startTurn(
+    await checkDriverTurn(agyDriver,
       {
         cwd: tempDir,
         permission: 'default',
@@ -908,9 +946,9 @@ rl.on('line', (line) => {
         },
         async request() { return { kind: 'approval', allow: true }; },
       },
-    ).done;
+    );
     const agyPlanCaptured = JSON.parse(agyPlanOut);
-    assert.deepEqual(agyUsage, [{ inputTokens: 2265, outputTokens: 2, cacheReadTokens: 11867, cacheWriteTokens: 3 }]);
+    assert.deepEqual(agyUsage, [{ contextWindow: 1000000 }, { inputTokens: 2265, outputTokens: 2, cacheReadTokens: 11867, cacheWriteTokens: 3 }]);
     assert.deepEqual(agyPlanCaptured.modesSet, ['plan']);
     // Native `_meta.antigravity.systemPrompt.append` carried on `session/new`, NOT duplicated in prompt text
     assert.equal(
@@ -1007,6 +1045,20 @@ rl.on('line', (line) => {
     const agyLegacyResumeCaptured = JSON.parse(agyLegacyResumeOut);
     assert.equal(agyLegacyResumeCaptured.sessionLoad.sessionId, 'acp-1');
     assert.equal(agyLegacyResumeCaptured.prompt[0].text, 'follow up');
+
+    let changedGuidance = '';
+    await agyDriver.startTurn({
+      cwd: tempDir, permission: 'default', planMode: false, externalSessionId: 'acp-1',
+      systemPromptAppend: '<dsh-host-environment>changed</dsh-host-environment>',
+      prompt: 'delta only', mcpServers: {}, env: { FAKE_AGY_LEGACY: '1' },
+      signal: new AbortController().signal,
+    }, {
+      emit(event) { if (event.type === 'text_delta') changedGuidance += event.text; },
+      async request() { return { kind: 'approval', allow: false }; },
+    }).done;
+    const changedCapture = JSON.parse(changedGuidance);
+    assert.equal(changedCapture.sessionLoad.sessionId, 'acp-1');
+    assert.equal(changedCapture.prompt[0].text, '<dsh-host-environment>changed</dsh-host-environment>\n\ndelta only');
 
     let agyNormalOut = '';
     const agyApprovals = [];
@@ -1130,6 +1182,378 @@ test('spawnJsonLineProcess handles pre-aborted signal, ordered async onMessage, 
   closedProc.stop();
 });
 
+test('driver v1: standalone validation rejects invalid declarations before dispatch', async () => {
+  let starts = 0;
+  for (const capabilities of [null, { resume: 'true' }, { forkAtTurn: true }, { permissions: [] }, { inputModalities: ['audio'] }]) {
+    await assert.rejects(checkDriverTurn({
+      contractVersion: 1, id: 'probe', provider: { id: 'route', displayName: 'Probe' }, capabilities,
+      startTurn() { starts++; return { done: Promise.resolve() }; },
+    }, {}, {}), /capabilities/);
+  }
+  assert.equal(starts, 0);
+});
+
+test('driver v1: standalone validation identifies nonstandard cache fields', async () => {
+  for (const field of ['cachedInputTokens', 'cacheCreationInputTokens']) {
+    await assert.rejects(checkDriverTurn({
+      contractVersion: 1, id: 'probe', provider: { id: 'route', displayName: 'Probe' },
+      startTurn(input, sink) {
+        sink.emit({ type: 'usage', usage: { [field]: 7 } });
+        return { done: Promise.resolve() };
+      },
+    }, {}, { emit() {} }), new RegExp(field));
+  }
+});
+
+function mappingProbe(t, createDriver, respond) {
+  const root = mkdtempSync(join(tmpdir(), 'driver-mapping-'));
+  const binaryPath = join(root, 'probe.mjs');
+  writeFileSync(binaryPath, `#!${process.execPath}
+import { createInterface } from 'node:readline';
+const respond = ${respond.toString()};
+createInterface({ input: process.stdin }).on('line', line => {
+  const message = JSON.parse(line);
+  const send = event => console.log(JSON.stringify(event));
+  const reply = result => send({ jsonrpc: '2.0', id: message.id, result });
+  if (message.method === 'initialize') return reply({});
+  if (message.method === 'thread/start') return reply({ thread: { id: 'current' } });
+  if (message.method === 'session/new') return reply({ sessionId: 'current' });
+  if (message.method !== 'initialized') respond(message, send, reply);
+});`, { mode: 0o755 });
+  const controller = new AbortController();
+  t.after(() => { controller.abort(); rmSync(root, { recursive: true, force: true }); });
+  const events = [];
+  const handle = createDriver({ binaryPath }).startTurn({
+    cwd: root, permission: 'default', prompt: 'hello', signal: controller.signal,
+  }, { emit: event => events.push(event), request: async () => ({ allow: false }) });
+  return { events, done: handle.done };
+}
+
+test('driver mapping: Codex ignores foreign terminals before and after admission', async t => {
+  const { done, events } = mappingProbe(t, createCodexDriver, (message, send, reply) => {
+    const finish = (threadId, id) => send({ method: 'turn/completed', params: { threadId, turn: { id, status: 'completed' } } });
+    finish('current', 'old');
+    setTimeout(() => {
+      reply({ turn: { id: 'new' } });
+      finish('other', 'new');
+      finish('current', 'old');
+      send({ method: 'item/agentMessage/delta', params: { delta: 'actual' } });
+      finish('current', 'new');
+    }, 20);
+  });
+  await done;
+  assert.deepEqual(events.filter(event => event.type === 'text_delta').map(event => event.text), ['actual']);
+});
+
+test('driver mapping: ACP prompt requires an explicit stop reason', async t => {
+  const { done } = mappingProbe(t, createAntigravityDriver, (message, send, reply) => reply({}));
+  await assert.rejects(done, /stopReason/);
+});
+
+test('driver mapping: Codex keeps a matching early failure until admission', async t => {
+  const { done } = mappingProbe(t, createCodexDriver, (message, send, reply) => {
+    send({ method: 'turn/completed', params: { turn: { id: 'old', status: 'failed', error: { message: 'old failure' } } } });
+    send({ method: 'turn/completed', params: { turn: { id: 'new', status: 'failed', error: { message: 'current failure' } } } });
+    setTimeout(() => reply({ turn: { id: 'new' } }), 20);
+  });
+  await assert.rejects(done, /current failure/);
+});
+
+test('driver mapping: ACP prompt response follows all preceding updates in one write', async t => {
+  const { done, events } = mappingProbe(t, createAntigravityDriver, message => {
+    const update = text => ({ method: 'session/update', params: { sessionId: 'current', update: {
+      sessionUpdate: 'agent_message_chunk', content: { type: 'text', text },
+    } } });
+    console.log([update('first'), update('last'), { id: message.id, result: { stopReason: 'end_turn' } }]
+      .map(event => JSON.stringify(event)).join('\n'));
+  });
+  await done;
+  assert.deepEqual(events.filter(event => event.type === 'text_delta').map(event => event.text), ['first', 'last']);
+});
+
+test('driver mapping: ACP window size is not turn usage', async t => {
+  const { done, events } = mappingProbe(t, createAntigravityDriver, (message, send, reply) => {
+    send({ method: 'session/update', params: { sessionId: 'current', update: { sessionUpdate: 'usage_update', used: 900, size: 80000 } } });
+    reply({ stopReason: 'end_turn' });
+  });
+  await done;
+  assert.deepEqual(events.filter(event => event.type === 'usage').map(event => event.usage), [{ contextWindow: 80000 }]);
+});
+
+test('driver mapping: Claude distinguishes missing cache counters from explicit zero', async t => {
+  const { done, events } = mappingProbe(t, createClaudeDriver, (message, send) => {
+    send({ type: 'result', is_error: false, usage: { input_tokens: 8, output_tokens: 3, cache_read_input_tokens: 0 } });
+  });
+  await done;
+  assert.deepEqual(events.filter(event => event.type === 'usage').map(event => event.usage), [
+    { inputTokens: 8, outputTokens: 3, cacheReadTokens: 0 },
+  ]);
+});
+
+test('driver mapping: Claude window-only result does not fabricate token counts', async t => {
+  const { done, events } = mappingProbe(t, createClaudeDriver, (message, send) => {
+    send({ type: 'assistant', message: { model: 'probe', content: [] } });
+    send({ type: 'result', is_error: false, modelUsage: { probe: { contextWindow: 64000 } } });
+  });
+  await done;
+  assert.deepEqual(events.filter(event => event.type === 'usage').map(event => event.usage), [{ contextWindow: 64000 }]);
+});
+
+for (const [driverName, createDriver, method] of [
+  ['Codex', createCodexDriver, 'initialize'],
+  ['Codex', createCodexDriver, 'thread/fork'],
+  ['Codex', createCodexDriver, 'turn/start'],
+  ['Codex', createCodexDriver, 'turn/completed'],
+  ['Antigravity', createAntigravityDriver, 'session/load'],
+  ['Antigravity', createAntigravityDriver, 'session/set_mode'],
+  ['Antigravity', createAntigravityDriver, 'session/prompt'],
+  ['Claude', createClaudeDriver, 'user'],
+]) {
+  test(`control deadline: ${driverName} ${method}`, { timeout: 5000 }, async t => {
+    const root = mkdtempSync(join(tmpdir(), 'control-deadline-'));
+    const binaryPath = join(root, 'probe.mjs');
+    const record = join(root, 'methods');
+    writeFileSync(binaryPath, `#!${process.execPath}
+import { appendFileSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+createInterface({ input: process.stdin }).on('line', line => {
+  const { id, method, type } = JSON.parse(line);
+  appendFileSync('methods', (method || type) + '\\n');
+  if ((method || type) === '${method}' || id === undefined) return;
+  const result = { agentCapabilities: { loadSession: true }, thread: { id: 'thread' }, turn: { id: 'turn' }, sessionId: 'session',
+    modes: { availableModes: [{ id: 'accept-edits' }] } };
+  console.log(JSON.stringify({ jsonrpc: '2.0', id, result }));
+});`, { mode: 0o755 });
+    const controller = new AbortController();
+    t.after(() => { controller.abort(); rmSync(root, { recursive: true, force: true }); });
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const started = Promise.withResolvers();
+    const handle = createDriver({ binaryPath }).startTurn({
+      cwd: root, signal: controller.signal, permission: 'default', prompt: 'PRIVATE-PROMPT',
+      ...(method === 'thread/fork' ? { forkFromSessionId: 'old' } : {}),
+      ...(method === 'session/load' ? { externalSessionId: 'old' } : {}),
+    }, {
+      emit(event) { if (event.type === 'turn_bound') started.resolve(); },
+      request: async () => ({ kind: 'approval', allow: false }),
+    });
+    let outcome;
+    handle.done.then(() => { outcome = 'success'; }, error => { outcome = error; });
+    const { setTimeout: delay } = await import('node:timers/promises');
+    const lastRequest = method === 'turn/completed' ? 'turn/start' : method;
+    if (method === 'turn/completed') await started.promise;
+    for (let retry = 0; retry < 200 && !outcome; retry++) {
+      if (existsSync(record) && readFileSync(record, 'utf8').split('\n').includes(lastRequest)) break;
+      await delay(10);
+    }
+    assert.equal(outcome, undefined);
+    assert.ok(readFileSync(record, 'utf8').split('\n').includes(lastRequest));
+    t.mock.timers.tick(29_999);
+    await delay(5);
+    assert.equal(outcome, undefined);
+    if (method === 'user' || method === 'session/prompt' || method === 'turn/completed') {
+      t.mock.timers.tick(600_000);
+      await delay(5);
+      assert.equal(outcome, undefined);
+      controller.abort();
+      await assert.rejects(handle.done, { name: 'AbortError' });
+    } else {
+      t.mock.timers.tick(1);
+      await delay(5);
+      assert.equal(outcome?.code, 'EXTERNAL_CONTROL_TIMEOUT');
+      assert.equal(outcome.method, method);
+      assert.equal(outcome.timeoutMs, 30_000);
+      assert.ok(outcome.message.includes(driverName) && outcome.message.includes(method));
+      assert.doesNotMatch(outcome.message, /PRIVATE-PROMPT/);
+    }
+    const requests = readFileSync(record, 'utf8').trim().split('\n');
+    assert.equal(requests.at(-1), lastRequest);
+    assert.equal(requests.filter(name => name === lastRequest).length, 1);
+  });
+}
+
+test('control deadline: approval pauses the remaining admission budget', { timeout: 4000 }, async t => {
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const resumed = Promise.withResolvers();
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  const proc = spawnJsonLineProcess({
+    binary: process.execPath,
+    args: ['-e', `process.stdin.on('data', () => console.log(JSON.stringify({ method: 'approve', id: 1 })))`],
+    control: { driver: 'Probe', timeoutMs: 30_000, phases: { start: 'admission' } },
+    async onMessage() {
+      entered.resolve();
+      await release.promise;
+      setImmediate(resumed.resolve);
+    },
+  });
+  t.after(() => proc.stop());
+  let failure;
+  proc.done.catch(error => { failure = error; });
+  const request = proc.rpc('start').catch(error => error);
+  now += 10_000;
+  t.mock.timers.tick(10_000);
+  await entered.promise;
+  now += 600_000;
+  t.mock.timers.tick(600_000);
+  release.resolve();
+  await resumed.promise;
+  t.mock.timers.tick(19_999);
+  await Promise.resolve();
+  assert.equal(failure, undefined);
+  t.mock.timers.tick(1);
+  await assert.rejects(proc.done, { code: 'EXTERNAL_CONTROL_TIMEOUT', phase: 'admission' });
+  assert.equal(await request, failure);
+});
+
+test('control deadline: cancellation and malformed output preserve the first error', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  for (const cancel of [true, false]) {
+    const proc = spawnJsonLineProcess({
+      binary: process.execPath,
+      args: ['-e', `process.stdin.on('data', () => console.log('PRIVATE-PROMPT'))`],
+      control: { driver: 'Probe', timeoutMs: 30_000, phases: { initialize: 'initialize' } },
+      onMessage: () => assert.fail('unexpected message'),
+    });
+    t.after(() => proc.stop());
+    const request = proc.rpc('initialize').catch(error => error);
+    if (cancel) proc.stop();
+    await assert.rejects(proc.done, cancel ? { name: 'AbortError' } : { code: 'EXTERNAL_INVALID_JSON' });
+    t.mock.timers.tick(60_000);
+    const failure = await request;
+    assert.doesNotMatch(failure.message, /PRIVATE-PROMPT/);
+    assert.equal(cancel ? failure.name : failure.code, cancel ? 'AbortError' : 'EXTERNAL_INVALID_JSON');
+  }
+});
+
+test('CLI exit without a protocol terminal rejects both done and pending RPC', async () => {
+  for (const code of [0, 7]) {
+    const proc = spawnJsonLineProcess({
+      binary: process.execPath,
+      args: ['-e', `process.stdin.once('data', () => process.exit(${code}))`],
+      onMessage: () => assert.fail('unexpected message'),
+    });
+    await Promise.all([
+      assert.rejects(proc.done, new RegExp(`exited with code ${code}`)),
+      assert.rejects(proc.rpc('initialize'), /closed before RPC response/),
+    ]);
+  }
+});
+
+test('lifecycle probe: callback waiting on a dead RPC releases the queued terminal', { timeout: 4000 }, async t => {
+  const messages = [];
+  const proc = spawnJsonLineProcess({
+    binary: process.execPath,
+    signal: t.signal,
+    args: ['-e', `console.log('1'); process.stdin.once('data', () => process.stdout.write('2\\n', () => process.exit(0)))`],
+    async onMessage(message, helpers) {
+      messages.push(message);
+      if (message === 1) await assert.rejects(helpers.rpc('pending'), /closed before RPC response/);
+      else helpers.complete();
+    },
+  });
+  await proc.done;
+  assert.deepEqual(messages, [1, 2]);
+});
+
+test('lifecycle probe: post-exit message drain is bounded and ignores late success', async t => {
+  const release = Promise.withResolvers();
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const proc = spawnJsonLineProcess({
+    binary: process.execPath,
+    args: ['-e', `console.log('1')`],
+    async onMessage(message, helpers) {
+      await release.promise;
+      helpers.complete();
+    },
+  });
+  const rejected = assert.rejects(proc.done, /transport drain timed out/);
+  await new Promise(resolve => proc.child.once('close', resolve));
+  t.mock.timers.tick(15_000);
+  await rejected;
+  release.resolve();
+  await assert.rejects(proc.done, /transport drain timed out/);
+});
+
+test('lifecycle probe: stdout EOF with a pending initialization RPC', { timeout: 4000 }, async t => {
+  const controller = new AbortController();
+  const proc = spawnJsonLineProcess({
+    binary: process.execPath, signal: controller.signal,
+    args: ['-e', `process.stdin.once('data', () => require('node:fs').closeSync(1)); setTimeout(() => process.exit(), 8000)`],
+    onMessage: () => assert.fail('unexpected message'),
+  });
+  const ended = new Promise(resolve => proc.child.stdout.once('end', resolve));
+  const status = { done: 'pending', rpc: 'pending' };
+  const outcomes = Object.entries({ done: proc.done, rpc: proc.rpc('initialize') }).map(([key, promise]) =>
+    promise.then(() => { status[key] = 'resolved'; }, () => { status[key] = 'rejected'; }));
+  try {
+    await ended;
+    await new Promise(resolve => setTimeout(resolve, 500));
+    t.diagnostic(`500ms after stdout EOF: ${JSON.stringify(status)}`);
+    assert.deepEqual(status, { done: 'rejected', rpc: 'rejected' });
+    assert.equal(proc.writeLine({}), false);
+    await assert.rejects(proc.rpc('again'), /closed/);
+  } finally {
+    controller.abort();
+    await Promise.all(outcomes);
+  }
+  assert.deepEqual(status, { done: 'rejected', rpc: 'rejected' });
+});
+
+test('lifecycle probe: terminal queued behind an async message at close', async t => {
+  const release = Promise.withResolvers();
+  const received = [];
+  const proc = spawnJsonLineProcess({
+    binary: process.execPath,
+    args: ['-e', `console.log('1'); console.log('2')`],
+    async onMessage(message, helpers) {
+      received.push(message);
+      if (message === 1) await release.promise;
+      if (message === 2) helpers.complete();
+    },
+  });
+  proc.child.once('close', () => release.resolve());
+  const outcome = await proc.done.then(() => 'completed', error => error.message);
+  t.diagnostic(`close: processed=${JSON.stringify(received)}, outcome=${outcome}`);
+  assert.deepEqual(received, [1, 2]);
+  assert.equal(outcome, 'completed');
+});
+
+if (process.platform !== 'win32') for (const cancel of [false, true]) {
+  test(`lifecycle probe: descendant holding stdout after leader exit, cancel=${cancel}`, async t => {
+    const controller = new AbortController();
+    let descendant;
+    const proc = spawnJsonLineProcess({
+      binary: process.execPath, signal: controller.signal,
+      args: ['-e', `const { spawn } = require('node:child_process');
+        const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 3000)'], { stdio: ['ignore','inherit','ignore'] });
+        console.log(child.pid);
+        child.unref();`],
+      onMessage(pid) { descendant = pid; },
+    });
+    const closed = new Promise(resolve => proc.child.once('close', resolve));
+    const rejected = assert.rejects(proc.done, cancel ? { name: 'AbortError' } : /exited with code 0/);
+    await new Promise(resolve => proc.child.once('exit', resolve));
+    const start = performance.now();
+    if (cancel) controller.abort();
+    await rejected;
+    await closed;
+    const elapsed = performance.now() - start;
+    t.diagnostic(`descendant: stdout closed ${Math.round(elapsed)}ms after leader exit`);
+    assert.ok(elapsed < 1500);
+    assert.ok(Number.isInteger(descendant) && descendant > 0);
+    for (let retry = 0; retry < 20; retry++) {
+      try { process.kill(descendant, 0); } catch (error) {
+        assert.equal(error.code, 'ESRCH');
+        return;
+      }
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    assert.fail('owned descendant still alive');
+  });
+}
+
 test('packages enforce tight public exports allowlists and pack subpath locales', () => {
   const pkg = JSON.parse(
     readFileSync(new URL('../packages/dsh-external-agent-providers/package.json', import.meta.url), 'utf8'),
@@ -1156,7 +1580,7 @@ test('packages enforce tight public exports allowlists and pack subpath locales'
   const hybridPkg = JSON.parse(
     readFileSync(new URL('../packages/dsh-hybrid-agent-loop/package.json', import.meta.url), 'utf8'),
   );
-  assert.deepEqual(Object.keys(hybridPkg.exports).sort(), ['.', './binding-store', './history', './locale/*.json', './package.json']);
+  assert.deepEqual(Object.keys(hybridPkg.exports).sort(), ['.', './binding-store', './driver-v1', './history', './locale/*.json', './package.json']);
 });
 
 test('runtime-kit.mjs copies in hybrid-agent-loop and external-agent-providers stay byte-identical and zero-@deepseek-ai/*', () => {
@@ -2605,13 +3029,8 @@ test('registry display persistence reloads across restarts and survives driver c
         "import { LlmAdapter, LlmError, ReasoningEffortId } from '@deepseek-ai/dsh-llm';",
         'class LlmAdapter {} class LlmError extends Error {} const ReasoningEffortId = {};',
       )
-      .replace(
-        "from './runtime-kit.mjs';",
-        `from ${JSON.stringify(new URL('../packages/dsh-hybrid-agent-loop/src/runtime-kit.mjs', import.meta.url).href)};`,
-      )
-      .replace(
-        "from './handoff-budget.mjs';",
-        `from ${JSON.stringify(new URL('../packages/dsh-hybrid-agent-loop/src/handoff-budget.mjs', import.meta.url).href)};`,
+      .replace(/from '\.\/(driver-v1|runtime-kit|handoff-budget)\.mjs';/g, (match, name) =>
+        `from ${JSON.stringify(new URL(`../packages/dsh-hybrid-agent-loop/src/${name}.mjs`, import.meta.url).href)};`,
       );
     const modPath = join(tempRoot, 'registry-stubbed.mjs');
     writeFileSync(modPath, stubbedSrc, 'utf8');
@@ -2952,6 +3371,81 @@ test('history and incremental handoff share visible blocks, tool identity and ho
   }
 });
 
+test('semantic delivery: tool status depends only on results inside the handoff boundary', () => {
+  const session = { surface: { nodes: [1, 2, 3] }, deriveMessages: () => [
+    { role: 'user', content: [{ type: 'text', text: 'Inspect' }] },
+    { role: 'assistant', content: [{ type: 'tool-call', id: 'inspect', name: 'read_file', arguments: '{}' }] },
+    { role: 'tool', callId: 'inspect', content: [{ type: 'text', text: 'FOUND' }] },
+  ] };
+  const partial = buildBudgetedHandoff(session, { throughSeq: 2 }).text;
+  assert.match(partial, /read_file \(unknown\)/);
+  assert.doesNotMatch(partial, /FOUND/);
+  assert.match(buildBudgetedHandoff(session).text, /read_file \(ok\).*FOUND/);
+});
+
+test('semantic delivery: zero history budget still accounts for the omitted range', () => {
+  const session = { surface: { nodes: [37] }, deriveMessages: () => [{ role: 'user', content: [{ type: 'text', text: 'PRIOR' }] }] };
+  const result = buildBudgetedHandoff(session, { contextWindow: 1024, historyToolAvailable: true });
+  assert.equal(result.charBudget, 0);
+  assert.equal(result.totalTurns, 1);
+  assert.equal(result.includedTurns, 0);
+  assert.deepEqual(result.omittedRanges, [{ fromTurn: 1, toTurn: 1, fromSeq: 37, toSeq: 37 }]);
+  assert.match(result.text, /dsh_session_history/);
+  assert.doesNotMatch(result.text, /PRIOR/);
+  assert.deepEqual(buildBudgetedHandoff(session, { maxChars: 0, historyToolAvailable: true }), result);
+});
+
+test('semantic delivery: clipped handoffs keep Unicode and the full retrieval range', () => {
+  const session = { surface: { nodes: [12345678, 12345679] }, deriveMessages: () => [
+    { role: 'user', content: [{ type: 'text', text: '🧭'.repeat(6000) }] },
+    { role: 'assistant', content: [{ type: 'text', text: 'END' }] },
+  ] };
+  for (const maxChars of [214, 215, 1500, 9000]) {
+    const { text } = buildBudgetedHandoff(session, { maxChars, historyToolAvailable: true });
+    assert.match(text, /dsh_session_history fromSeq=12345678 toSeq=12345679\]/);
+    assert.ok(text.isWellFormed());
+    assert.match(text, /END/);
+  }
+  for (const limit of [0, 1, 79, 80, 81, 120]) {
+    const clipped = truncateHeadTail('🧭'.repeat(100), limit);
+    assert.ok(clipped.length <= limit && clipped.isWellFormed());
+  }
+});
+
+test('semantic delivery: page through one oversized history event without splitting Unicode', () => {
+  const text = '🧭'.repeat(36000) + 'END73';
+  const session = { surface: { nodes: [37, 38] }, deriveMessages: () => [text, 'OUTSIDE'].map(value => ({ role: 'user', content: [{ type: 'text', text: value }] })) };
+  let offset = 0, body = '';
+  for (const maxChars of [501, 64000, 16000]) {
+    const page = executeSessionHistoryTool(session, { fromSeq: 37, toSeq: 37, maxChars, offset }).content[0].text;
+    assert.ok(page.length <= maxChars);
+    assert.ok(page.isWellFormed());
+    assert.doesNotMatch(page, /OUTSIDE/);
+    const next = /\n\n\[Output capped.*offset=(\d+)\]$/.exec(page);
+    body += page.slice(page.indexOf('\n\n') + 2, next?.index);
+    if (!next) break;
+    offset = Number(next[1]);
+    assert.equal(offset, body.length);
+  }
+  assert.equal(body.endsWith(text), true);
+  assert.equal(body.length, body.indexOf('🧭') + text.length);
+});
+
+test('semantic continuity: keep corrections inside long messages or identify the source for recovery', () => {
+  const text = `Use Python. ${'a'.repeat(5500)} Replace Python with Rust. ${'b'.repeat(4000)} End.`;
+  const session = { surface: { nodes: [37] }, deriveMessages: () => [{ role: 'user', content: [{ type: 'text', text }] }] };
+  const full = buildBudgetedHandoff(session, { maxChars: 12000 });
+  assert.match(full.text, /Replace Python with Rust/);
+  const limited = buildBudgetedHandoff(session, { maxChars: 1500, historyToolAvailable: true });
+  assert.doesNotMatch(limited.text, /Replace Python with Rust/);
+  assert.match(limited.text, /dsh_session_history.*37/);
+  const recalled = executeSessionHistoryTool(session, { fromSeq: 37, toSeq: 37, maxChars: 12000 });
+  assert.match(recalled.content[0].text, /Replace Python with Rust/);
+  const offline = buildBudgetedHandoff(session, { maxChars: 1500 });
+  assert.doesNotMatch(offline.text, /dsh_session_history/);
+  assert.match(offline.text, /truncated/);
+});
+
 test('Codex and Claude drivers forward native fork parameters (thread/fork + lastTurnId, --fork-session)', async () => {
   const root = mkdtempSync(join(tmpdir(), 'dsh-ext-fork-drivers-'));
   try {
@@ -2973,6 +3467,9 @@ rl.on('line', (line) => {
     process.stdout.write(JSON.stringify({ id: msg.id, result: {} }) + '\\n');
   } else if (msg.method === 'thread/fork') {
     process.stdout.write(JSON.stringify({ id: msg.id, result: { thread: { id: 'codex-forked-99' } } }) + '\\n');
+  } else if (msg.method === 'thread/resume') {
+    const message = msg.params.threadId === 'missing' ? 'no rollout found for thread id missing' : 'permission denied';
+    process.stdout.write(JSON.stringify({ id: msg.id, error: { code: -32600, message } }) + '\\n');
   } else if (msg.method === 'turn/start') {
     writeFileSync(${JSON.stringify(codexLogPath)}, JSON.stringify(calls));
     process.stdout.write(JSON.stringify({ id: msg.id, result: { turn: { id: 'turn-fork-1' } } }) + '\\n');
@@ -2986,6 +3483,10 @@ rl.on('line', (line) => {
     const codexDriver = createCodexDriver({ binaryPath: fakeCodex });
     assert.equal(codexDriver.capabilities.fork, true);
     assert.equal(codexDriver.capabilities.forkAtTurn, true);
+    for (const externalSessionId of ['missing', 'denied']) {
+      await assert.rejects(codexDriver.startTurn({ cwd: root, externalSessionId, prompt: 'probe' }, { emit() {} }).done,
+        error => externalSessionId === 'missing' ? error.code === 'EXTERNAL_RESUME_UNAVAILABLE' : error.message === 'permission denied');
+    }
     const codexEvents = [];
     await codexDriver.startTurn(
       {
@@ -3068,16 +3569,16 @@ rl.on('line', (line) => {
     }) + '\\n');
   } else if (msg.method === 'session/fork') {
     // Replay historical session/update during fork; driver MUST suppress it via loadingHistory
-    process.stdout.write(JSON.stringify({
+    const replay = {
       jsonrpc: '2.0',
       method: 'session/update',
       params: { sessionId: 'agy-forked-77', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'STALE_REPLAY_SHOULD_NOT_EMIT' } } },
-    }) + '\\n');
-    process.stdout.write(JSON.stringify({
+    };
+    console.log([replay, replay, {
       jsonrpc: '2.0',
       id: msg.id,
       result: { sessionId: 'agy-forked-77', modes: { availableModes: [{ id: 'default' }], currentModeId: 'default' } },
-    }) + '\\n');
+    }].map(event => JSON.stringify(event)).join('\\n'));
   } else if (msg.method === 'session/prompt') {
     writeFileSync(${JSON.stringify(agyLogPath)}, JSON.stringify(calls));
     process.stdout.write(JSON.stringify({
