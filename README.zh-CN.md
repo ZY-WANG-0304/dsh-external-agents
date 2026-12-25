@@ -45,21 +45,27 @@
   <img src="./docs/images/host-bridge-approval.png" alt="Codex 调用 DSH 插件管理器时显示的审批卡片" width="820" />
 </p>
 
-## 0.1.2 之后的新功能
-
-要体验以下功能，请[从当前源码运行](./docs/development.md#local-development--testing)。
+## 0.2.1 新功能
 
 ### 调整智能体顺序，识别回复来源
 
-在**设置 → 外部智能体**中拖动卡片，即可同步调整两个选择器中的显示顺序。回复标记会显示每轮使用的智能体和模型。
+在**设置 → 外部智能体**中拖动卡片即可同步调整两个选择器顺序，并可自定义回复来源标记位置与跨引擎上下文交接预算。
 
 <p align="center">
-  <img src="./docs/images/external-agents-settings.png" alt="设置中的智能体排序和回复标记预览" width="720" />
+  <img src="./docs/images/external-agents-settings.png" alt="设置中的智能体排序、回复标记预览与上下文交接设置" width="720" />
 </p>
 
-### 按会话选择工具
+### 按 Agent Preset 配置默认桥接能力
 
-在输入框中打开 **Harness Bridge**，预览 DSH 提供的上下文，并选择下一轮允许智能体使用的工具。
+在**设置 → 外部智能体**中展开任意 Provider，即可按 DSH Agent 模式（`Standard`、`Research`、`Minimal`）细粒度配置 **Host context**、**Skills**、**MCP** 与 **Tools** 的默认开关（遵循三层默认工具策略并支持一键恢复预设）。
+
+<p align="center">
+  <img src="./docs/images/bridge-defaults-preset.png" alt="设置页中按 Agent Preset 维度配置的默认桥接选项，包含模式切换器及 Host context、Skills、MCP、Tools 细粒度开关" width="720" />
+</p>
+
+### 按会话实时微调 Harness Bridge
+
+在输入框中打开 **Harness Bridge**，可全局搜索上下文、技能、MCP 服务与工具，独立开关**宿主信息注入**与**会话历史召回**，并针对当前会话临时覆盖或一键恢复为 Provider 默认配置。
 
 <p align="center">
   <img src="./docs/images/harness-bridge.png" alt="Codex 输入框与当前会话的 Harness Bridge 设置" width="760" />

@@ -45,21 +45,27 @@ Agents can call DSH skills and plugin tools through `dsh_host`. Here, Codex asks
   <img src="./docs/images/host-bridge-approval.png" alt="Codex calls the DSH plugin manager and DSH presents a native approval card" width="820" />
 </p>
 
-## What's New Since 0.1.2
-
-For the features below, [try the current checkout](./docs/development.md#local-development--testing).
+## What's New in 0.2.1
 
 ### Manage Agents and Identify Replies
 
-Drag cards in **Settings → External Agents** to reorder both pickers. Reply badges show which agent and model answered each turn.
+Drag cards in **Settings → External Agents** to reorder both pickers, tune reply badges, and configure cross-engine context handoff budgets.
 
 <p align="center">
-  <img src="./docs/images/external-agents-settings.png" alt="Agent ordering and reply badge previews in Settings" width="720" />
+  <img src="./docs/images/external-agents-settings.png" alt="Agent ordering, reply badge previews, and context handoff controls in Settings" width="720" />
 </p>
 
-### Choose Tools per Session
+### Per-Preset Bridge Defaults
 
-Open **Harness Bridge** in the composer to preview host context and choose which tools the agent can use on its next turn.
+Expand any provider in **Settings → External Agents** to configure default **Host context**, **Skills**, **MCP**, and **Tools** per DSH Agent Preset (`Standard`, `Research`, `Minimal`), with three-tier tool defaults and one-click reset.
+
+<p align="center">
+  <img src="./docs/images/bridge-defaults-preset.png" alt="Per-preset Bridge defaults in Settings with Agent mode switcher and granular Host context, Skills, MCP, and Tools controls" width="720" />
+</p>
+
+### Per-Session Harness Bridge Controls
+
+Open **Harness Bridge** in the composer to search across context, skills, MCP servers, and tools, toggle **Host info injection** or **Session history recall**, and override or reset bridge settings for the current session.
 
 <p align="center">
   <img src="./docs/images/harness-bridge.png" alt="Codex composer and per-session Harness Bridge controls" width="760" />
