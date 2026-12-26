@@ -4,6 +4,7 @@
  */
 
 import { isDeepStrictEqual } from 'node:util';
+import { requireForkChild } from './fork.mjs';
 import { execFile } from 'node:child_process';
 import { readFileSync, statSync } from 'node:fs';
 import { delimiter } from 'node:path';
@@ -372,7 +373,7 @@ export function createAntigravityDriver(options = {}) {
           } finally {
             loadingHistory = false;
           }
-          sessionId = metadata.sessionId;
+          sessionId = requireForkChild(input.forkFromSessionId, metadata?.sessionId);
         } else if (sessionId) {
           if (!info?.agentCapabilities?.loadSession) {
             throw Object.assign(new Error('Installed Antigravity CLI does not support session/load'), { code: 'EXTERNAL_RESUME_UNAVAILABLE' });

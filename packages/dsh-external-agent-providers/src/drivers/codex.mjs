@@ -4,6 +4,7 @@
  */
 
 import { spawn } from 'node:child_process';
+import { requireForkChild } from './fork.mjs';
 import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, join } from 'node:path';
@@ -261,7 +262,6 @@ export function createCodexDriver(options = {}) {
       let activeTurnId = null;
       const counters = { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 };
       const baseline = {};
-      const earlyUsage = [];
       const reportUsage = ({ turnId, tokenUsage }) => {
         if (turnId && turnId !== activeTurnId) return;
         const { last, total, modelContextWindow } = tokenUsage ?? {};
@@ -285,18 +285,41 @@ export function createCodexDriver(options = {}) {
           },
         });
       };
-      let bootFinished = false;
-      const earlyTerminals = [];
-      const finishTurn = (turn) => {
-        if (turn?.id && turn.id !== activeTurnId) return false;
-        if (turn?.status !== 'completed') {
-          throw new Error(turn?.error?.message || `Codex turn ended with status ${turn?.status}`);
+      let attempt;
+      const matches = params => (!params.threadId || params.threadId === activeThreadId) &&
+        (!params.turnId || params.turnId === activeTurnId) && (!params.turn?.id || params.turn.id === activeTurnId);
+      const deliver = ({ method, params = {} }) => {
+        if (!attempt || input.signal?.aborted || !matches(params)) return;
+        const activity = codexActivity(method, params);
+        if (activity) sink.emit({ type: 'activity', activity });
+        if (method === 'thread/tokenUsage/updated') return reportUsage(params);
+        if (method === 'item/reasoning/summaryTextDelta' && typeof params.delta === 'string') {
+          sink.emit({ type: 'reasoning_delta', text: params.delta, itemId: params.itemId });
         }
-        proc.complete();
-        return true;
+        const item = params.item;
+        if (item?.type === 'agentMessage' && item.id) {
+          if (item.phase === 'commentary') phases.set(item.id, 'commentary');
+          if (item.phase === 'final_answer') phases.set(item.id, 'final');
+          if (method === 'item/completed' && typeof item.text === 'string' && item.text) {
+            sink.emit({ type: 'text_delta', text: item.text, itemId: item.id, phase: phases.get(item.id), replace: true });
+          }
+        }
+        if (method === 'item/agentMessage/delta' && typeof params.delta === 'string') {
+          sink.emit({ type: 'text_delta', text: params.delta, itemId: params.itemId, phase: phases.get(params.itemId) });
+        }
+        if (method === 'turn/completed') {
+          attempt = undefined;
+          const { turn } = params;
+          if (turn?.status !== 'completed') {
+            throw new Error(turn?.error?.message || `Codex turn ended with status ${turn?.status}`);
+          }
+          proc.complete();
+        }
       };
 
       const proc = spawnJsonLineProcess({
+        orderedResponses: ['turn/start'],
+        captureMessageContext: () => attempt,
         control: {
           driver: 'Codex', timeoutMs: 30_000,
           phases: {
@@ -309,14 +332,17 @@ export function createCodexDriver(options = {}) {
         cwd: input.cwd,
         env: input.env,
         signal: input.signal,
-        onMessage: async (msg, helpers) => {
+        onMessage: async (msg, helpers, owner) => {
           const params = msg.params || {};
+          const foreign = !owner || owner !== attempt || (params.threadId && params.threadId !== activeThreadId) ||
+            (!owner.early && !matches(params));
 
           if (msg.id !== undefined && msg.method) {
             let result;
             if (msg.method === 'mcpServer/elicitation/request') {
+              if (!foreign) owner.executing = true;
               let decision;
-              if (params.mode === 'url') {
+              if (foreign || params.mode === 'url') {
                 decision = { allow: false };
               } else if (isDshHostCodexRequest(params)) {
                 // Avoid double approval: inner DSH `ctx.tools` handles native approvals
@@ -341,9 +367,10 @@ export function createCodexDriver(options = {}) {
               msg.method === 'item/commandExecution/requestApproval' ||
               msg.method === 'item/fileChange/requestApproval'
             ) {
+              if (!foreign) owner.executing = true;
               const isCommand = msg.method === 'item/commandExecution/requestApproval';
               const toolName = isCommand ? 'codex_command' : 'codex_file_change';
-              const decision = isPlanMode
+              const decision = foreign || isPlanMode
                 ? { allow: false }
                 : await sink.request({
                     kind: 'approval',
@@ -367,56 +394,16 @@ export function createCodexDriver(options = {}) {
             return;
           }
 
-          const activity = codexActivity(msg.method, params);
-          if (activity) {
-            sink.emit({ type: 'activity', activity });
+          if (foreign) return;
+          if (!owner.early) return deliver(msg);
+          if (msg.method === 'turn/started' || msg.method === 'turn/completed' || codexActivity(msg.method, params)) {
+            owner.executing = true;
           }
-
-          if (msg.method === 'thread/tokenUsage/updated') {
-            if (!activeThreadId || (params.threadId && params.threadId !== activeThreadId)) return;
-            if (!bootFinished) earlyUsage.push(params);
-            else reportUsage(params);
-            return;
+          owner.size += JSON.stringify(msg).length;
+          if (owner.early.length >= 4096 || owner.size > 4 * 1024 * 1024) {
+            throw new Error('Codex admission notification buffer exceeded');
           }
-
-          if (msg.method === 'item/reasoning/summaryTextDelta' && typeof params.delta === 'string') {
-            sink.emit({ type: 'reasoning_delta', text: params.delta, itemId: params.itemId });
-          }
-
-          const item = params.item;
-          if (item?.type === 'agentMessage' && item.id) {
-            const phase =
-              item.phase === 'commentary'
-                ? 'commentary'
-                : item.phase === 'final_answer'
-                  ? 'final'
-                  : undefined;
-            if (phase) phases.set(item.id, phase);
-            if (msg.method === 'item/completed' && typeof item.text === 'string' && item.text) {
-              sink.emit({
-                type: 'text_delta',
-                text: item.text,
-                itemId: item.id,
-                phase: phases.get(item.id),
-                replace: true,
-              });
-            }
-          }
-
-          if (msg.method === 'item/agentMessage/delta' && typeof params.delta === 'string') {
-            sink.emit({
-              type: 'text_delta',
-              text: params.delta,
-              itemId: params.itemId,
-              phase: phases.get(params.itemId),
-            });
-          }
-
-          if (msg.method === 'turn/completed') {
-            if (!activeThreadId || (params.threadId && params.threadId !== activeThreadId)) return;
-            if (!bootFinished) earlyTerminals.push(params.turn);
-            else finishTurn(params.turn);
-          }
+          owner.early.push(msg);
         },
       });
 
@@ -476,7 +463,9 @@ export function createCodexDriver(options = {}) {
                 throw Object.assign(new Error('Codex thread unavailable', { cause }), { code: 'EXTERNAL_RESUME_UNAVAILABLE' });
               })
             : await proc.rpc('thread/start', setup);
-        activeThreadId = thread.thread.id;
+        activeThreadId = input.forkFromSessionId
+          ? requireForkChild(input.forkFromSessionId, thread?.thread?.id)
+          : thread.thread.id;
         sink.emit({ type: 'session_bound', sessionId: activeThreadId });
         const baseTurnParams = {
           threadId: activeThreadId,
@@ -484,10 +473,14 @@ export function createCodexDriver(options = {}) {
           ...(input.reasoningEffort ? { effort: input.reasoningEffort } : {}),
         };
         const resolvedModel = input.model || thread?.model || thread?.thread?.model;
+        const start = params => {
+          attempt = { early: [], size: 0, executing: false };
+          return proc.rpc('turn/start', params);
+        };
         let started;
         if ((isPlanMode || input.externalSessionId || input.forkFromSessionId) && resolvedModel) {
           try {
-            started = await proc.rpc('turn/start', {
+            started = await start({
               ...baseTurnParams,
               collaborationMode: {
                 mode: isPlanMode ? 'plan' : 'default',
@@ -499,23 +492,21 @@ export function createCodexDriver(options = {}) {
               },
             });
           } catch (error) {
-            if (error.rpcCode !== -32602 || !/collaboration.?mode/i.test(error.message)) throw error;
+            if (attempt.executing || input.signal?.aborted || error.rpcCode !== -32602 || !/collaboration.?mode/i.test(error.message)) throw error;
             // Fallback cleanly for Codex versions without experimental `collaborationMode`;
             // `sandbox: 'read-only'` + `developerInstructions` still enforce plan mode.
-            started = await proc.rpc('turn/start', baseTurnParams);
+            started = await start(baseTurnParams);
           }
         } else {
-          started = await proc.rpc('turn/start', baseTurnParams);
+          started = await start(baseTurnParams);
         }
         activeTurnId = started?.turn?.id ?? null;
         if (activeTurnId) {
           sink.emit({ type: 'turn_bound', turnId: activeTurnId });
         }
-        bootFinished = true;
-        for (const sample of earlyUsage) reportUsage(sample);
-        earlyUsage.length = 0;
-        earlyTerminals.some(finishTurn);
-        earlyTerminals.length = 0;
+        const early = attempt.early;
+        attempt.early = undefined;
+        for (const notification of early) deliver(notification);
       })();
 
       const done = Promise.all([bootTurn, proc.done]).then(() => undefined);

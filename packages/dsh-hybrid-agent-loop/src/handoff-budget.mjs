@@ -244,7 +244,15 @@ export function buildBudgetedHandoff(session, options = {}) {
     const clipped = turn.items.some(item => item.text?.length > limit || item.output?.length > maxToolOutputChars);
     return (clipped ? hint(turn) : '') + formatTurn(turn, { maxMessageChars: limit, maxToolOutputChars });
   };
-  const formattedTurns = turns.map(turn => render(turn, maxMessageChars));
+  const formattedTurns = turns.map(turn => {
+    if (options.maxMessageChars !== undefined || !turn.items.some(item => item.text?.length > maxMessageChars)) {
+      return render(turn, maxMessageChars);
+    }
+    const clipped = render(turn, maxMessageChars);
+    if (turn.items.reduce((sum, item) => sum + (item.text?.length ?? 0), 0) > clipped.length) return clipped;
+    const complete = render(turn, Infinity);
+    return complete.length <= clipped.length ? complete : clipped;
+  });
   let remainingChars = charBudget - 2 * (turns.length - 1) - formattedTurns.reduce((total, text) => total + text.length, 0);
   if (options.maxMessageChars === undefined) {
     for (let index = turns.length - 1; index >= 0 && remainingChars >= 0; index--) {

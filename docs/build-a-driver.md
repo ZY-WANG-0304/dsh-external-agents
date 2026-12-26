@@ -292,7 +292,9 @@ The host retains the last confirmed sequence until completion. Unconfirmed
 history may be supplied as context, not a request to rerun work. Returning to
 an engine uses its own checkpoint. An inherited binding is never resumed as
 the child thread, and incomplete checkpoints are not native fork targets.
-Fork must return a distinct child ID. The host never stores the parent ID as
+Fork must return a distinct child ID. Validate it before configuring the child
+or sending input. Codex and Antigravity reject malformed or parent IDs with
+`EXTERNAL_INVALID_FORK_RESULT`, not a retry signal. The host never stores the parent ID as
 the fork result. An ordinary failure after `session_bound` retains the child
 as unconfirmed even before output; an explicit safe fallback discards it.
 A turn ID belongs to the currently announced session, or to the first session
@@ -348,7 +350,11 @@ const events = await checkDriverTurn(driver, {
 assert.equal(events.filter(event => event.type === 'text_delta').map(event => event.text).join(''), 'OK');
 ```
 
-`assertValidDriver` uses the registration checks without dispatch or registry collision checks. `checkDriverTurn` repeats that validation, executes one successful turn, checks the synchronous handle, live control declaration and basic event payloads, then returns the events. Nonstandard `cachedInputTokens` and `cacheCreationInputTokens` are flagged, not translated. No usage event is required. This check does not certify cancellation, legacy return shapes, replay or optional protocol semantics. In the workspace, `npm test` covers the bundled drivers; `YI_DRIVER_DIR=/path/to/yi DSH_MODULES_DIR=/path/to/node_modules npm run test:dsh` includes the independent Yi package. `npm run test:packed` with `DSH_MODULES_DIR` set checks standalone validation and a separate text-only bundle's registration, execution and disposal.
+`assertValidDriver` uses the registration checks without dispatch or registry collision checks. `checkDriverTurn` repeats that validation, executes one turn, checks the synchronous handle, live control declaration and basic event payloads before forwarding them, then returns the events. Nonstandard `cachedInputTokens` and `cacheCreationInputTokens` are flagged, not translated. No usage event is required.
+
+The checker combines its own cancellation signal with the caller's. Failure stops forwarding events, denies outstanding and late approvals, and requests cleanup without waiting for a broken driver to settle. A late handle is stopped and its completion observed. This does not certify physical cleanup, legacy return shapes, replay or optional protocol semantics.
+
+In the workspace, `npm test` covers the bundled drivers; `YI_DRIVER_DIR=/path/to/yi DSH_MODULES_DIR=/path/to/node_modules npm run test:dsh` includes the independent Yi package. `npm run test:packed` with `DSH_MODULES_DIR` set checks standalone validation and a separate text-only bundle's registration, execution and disposal.
 
 1. Install `dsh-external-agents` and your package in a DSH profile (or symlink it into `<profile>/node_modules/<pkg>` and add `<pkg>` to `package.json` `dsh.profile.bundles`).
 2. Open **Settings → External Agents** in DSH to verify your provider appears with its icon, resolved binary path, capabilities, discovered models, and live toggle.

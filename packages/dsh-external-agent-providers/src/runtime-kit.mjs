@@ -142,7 +142,7 @@ export function spawnJsonLineProcess(options) {
 
   let handlingRequest = false;
   const armDeadline = (entry) => {
-    if (!entry.phase || handlingRequest) return;
+    if (!entry.phase || entry.received || handlingRequest) return;
     entry.started = performance.now();
     entry.timer = setTimeout(() => {
       const { driver, timeoutMs } = control;
@@ -155,13 +155,14 @@ export function spawnJsonLineProcess(options) {
 
   const closeTransport = (cause) => {
     transportClosed = true;
-    for (const entry of pending.values()) {
+    for (const [id, entry] of pending) {
+      if (!settled && entry.received) continue;
+      pending.delete(id);
       clearTimeout(entry.timer);
       entry.reject(cause ?? Object.assign(new Error(`External CLI process closed before RPC response: ${entry.method}`), {
         code: 'EXTERNAL_TRANSPORT_CLOSED', method: entry.method, phase: entry.phase,
       }));
     }
-    pending.clear();
   };
 
   const cleanup = (cause) => {
@@ -260,8 +261,7 @@ export function spawnJsonLineProcess(options) {
     boundDrain();
     messageChain.then(() => {
       if (settled) return;
-      if (child.exitCode !== null || child.signalCode) missingTerminal();
-      else exitTimer = setTimeout(missingTerminal, 100);
+      exitTimer = setTimeout(missingTerminal, child.exitCode !== null || child.signalCode ? 0 : 100);
     });
   };
   child.once('exit', () => {
@@ -287,10 +287,12 @@ export function spawnJsonLineProcess(options) {
     }
     if (!msg?.method && msg?.id !== undefined && pending.has(msg.id)) {
       const entry = pending.get(msg.id);
-      pending.delete(msg.id);
+      if (entry.received) return;
+      entry.received = true;
       clearTimeout(entry.timer);
+      entry.timer = undefined;
       const deliver = () => {
-        if (settled) return entry.reject(new Error(`External CLI closed before delivery: ${entry.method}`));
+        if (!pending.delete(msg.id)) return;
         if (msg.error) entry.reject(Object.assign(new Error(msg.error.message || 'RPC error'), {
           code: 'EXTERNAL_RPC_ERROR', rpcCode: msg.error.code, method: entry.method, phase: entry.phase,
         }));
@@ -300,10 +302,11 @@ export function spawnJsonLineProcess(options) {
       else deliver();
       return;
     }
+    const context = options.captureMessageContext?.();
     messageChain = messageChain
       .then(async () => {
         if (settled) return;
-        if (!control || !msg?.method || msg.id === undefined) return onMessage(msg, helpers);
+        if (!control || !msg?.method || msg.id === undefined) return onMessage(msg, helpers, context);
         handlingRequest = true;
         for (const entry of pending.values()) {
           if (!entry.timer) continue;
@@ -311,7 +314,7 @@ export function spawnJsonLineProcess(options) {
           entry.remaining -= performance.now() - entry.started;
         }
         try {
-          await onMessage(msg, helpers);
+          await onMessage(msg, helpers, context);
         } finally {
           handlingRequest = false;
           for (const entry of pending.values()) armDeadline(entry);

@@ -20,6 +20,7 @@ import { fileURLToPath } from 'node:url';
 import { acpActivity, createAntigravityDriver } from '../packages/dsh-external-agent-providers/src/drivers/antigravity.mjs';
 import { claudeActivity, createClaudeDriver } from '../packages/dsh-external-agent-providers/src/drivers/claude.mjs';
 import { codexActivity, createCodexDriver } from '../packages/dsh-external-agent-providers/src/drivers/codex.mjs';
+import { requireForkChild } from '../packages/dsh-external-agent-providers/src/drivers/fork.mjs';
 import { createAntigravitySessionImporter } from '../packages/dsh-external-agent-providers/src/importers/antigravity.mjs';
 import { createClaudeSessionImporter } from '../packages/dsh-external-agent-providers/src/importers/claude.mjs';
 import { createCodexSessionImporter } from '../packages/dsh-external-agent-providers/src/importers/codex.mjs';
@@ -667,7 +668,7 @@ rl.on('line', (line) => {
     console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} }));
   } else if (msg.method === 'thread/start') {
     captured.threadStart = msg.params;
-    console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { thread: { id: 'th-1', model: 'gpt-5.4' } } }));
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { thread: { id: 'thread-id', model: 'gpt-5.4' } } }));
   } else if (msg.method === 'turn/start') {
     captured.turnStart = msg.params;
     for (const [turnId, inputTokens, total] of [['old', 50, 100], ['tu-1', 22, 122]]) {
@@ -1205,7 +1206,7 @@ test('driver v1: standalone validation identifies nonstandard cache fields', asy
   }
 });
 
-function mappingProbe(t, createDriver, respond) {
+function mappingProbe(t, createDriver, respond, input = {}) {
   const root = mkdtempSync(join(tmpdir(), 'driver-mapping-'));
   const binaryPath = join(root, 'probe.mjs');
   writeFileSync(binaryPath, `#!${process.execPath}
@@ -1215,7 +1216,7 @@ createInterface({ input: process.stdin }).on('line', line => {
   const message = JSON.parse(line);
   const send = event => console.log(JSON.stringify(event));
   const reply = result => send({ jsonrpc: '2.0', id: message.id, result });
-  if (message.method === 'initialize') return reply({});
+  if (message.method === 'initialize') return reply({ agentCapabilities: { sessionCapabilities: { fork: {} } } });
   if (message.method === 'thread/start') return reply({ thread: { id: 'current' } });
   if (message.method === 'session/new') return reply({ sessionId: 'current' });
   if (message.method !== 'initialized') respond(message, send, reply);
@@ -1224,10 +1225,209 @@ createInterface({ input: process.stdin }).on('line', line => {
   t.after(() => { controller.abort(); rmSync(root, { recursive: true, force: true }); });
   const events = [];
   const handle = createDriver({ binaryPath }).startTurn({
-    cwd: root, permission: 'default', prompt: 'hello', signal: controller.signal,
+    cwd: root, permission: 'default', prompt: 'hello', signal: controller.signal, ...input,
   }, { emit: event => events.push(event), request: async () => ({ allow: false }) });
   return { events, done: handle.done };
 }
+
+test('review: fork child must be a distinct nonblank string', () => {
+  for (const child of [undefined, null, 3, '', ' ', 'parent', ' parent ']) {
+    assert.throws(() => requireForkChild('parent', child), { code: 'EXTERNAL_INVALID_FORK_RESULT' });
+  }
+  assert.equal(requireForkChild('parent', 'child'), 'child');
+});
+
+for (const createDriver of [createCodexDriver, createAntigravityDriver]) {
+  test(`review: ${createDriver.name} refuses a fork on its parent before dispatch`, async t => {
+    const { done, events } = mappingProbe(t, createDriver, (message, send, reply) => {
+      if (message.method === 'thread/fork') return reply({ thread: { id: 'parent' } });
+      if (message.method === 'session/fork') return reply({ sessionId: 'parent' });
+      send({ id: message.id, error: { code: -1, message: 'unexpected dispatch' } });
+    }, { forkFromSessionId: 'parent' });
+    await assert.rejects(done, { code: 'EXTERNAL_INVALID_FORK_RESULT' });
+    assert.deepEqual(events, []);
+  });
+}
+
+test('review: Codex isolates replay, failed admission and foreign items', async t => {
+  const { done, events } = mappingProbe(t, createCodexDriver, (message, send, reply) => {
+    const text = (delta, turnId, threadId = 'current') => send({ method: 'item/agentMessage/delta', params: { delta, turnId, threadId, itemId: 'shared' } });
+    if (message.method === 'thread/resume') {
+      text('replay');
+      return reply({ thread: { id: 'current' } });
+    }
+    if (message.params.collaborationMode) {
+      send({ method: 'item/started', params: { item: { type: 'agentMessage', id: 'shared', phase: 'commentary' } } });
+      text('discard');
+      send({ method: 'thread/tokenUsage/updated', params: { tokenUsage: { last: { inputTokens: 7 } } } });
+      console.log([{ id: message.id, error: { code: -32602, message: 'invalid collaborationMode' } },
+        { method: 'turn/completed', params: { turn: { status: 'failed' } } }].map(row => JSON.stringify(row)).join('\n'));
+      return;
+    }
+    text('early', 'new');
+    text('old', 'old');
+    reply({ turn: { id: 'new' } });
+    text('foreign', 'new', 'other');
+    send({ method: 'item/started', params: { turnId: 'old', item: { id: 'cmd', type: 'commandExecution' } } });
+    send({ method: 'item/reasoning/summaryTextDelta', params: { turnId: 'old', delta: 'old' } });
+    send({ method: 'item/completed', params: { turnId: 'old', item: { type: 'agentMessage', id: 'shared', text: 'old final' } } });
+    text('legacy');
+    send({ method: 'turn/completed', params: { turn: { id: 'new', status: 'completed' } } });
+    text('late', 'new');
+  }, { externalSessionId: 'current', model: 'probe' });
+  await done;
+  assert.deepEqual(events.slice(2).map(event => [event.type, event.text, event.phase]), [
+    ['text_delta', 'early', undefined], ['text_delta', 'legacy', undefined],
+  ]);
+});
+
+test('review: Codex distinguishes unsupported setup requests from foreign approvals', async t => {
+  const { done } = mappingProbe(t, createCodexDriver, (message, send, reply) => {
+    if (message.method === 'thread/resume') {
+      globalThis.resume = reply;
+      return send({ id: 'setup', method: 'unknown/setup', params: {} });
+    }
+    if (message.id === 'setup') {
+      if (message.error?.code !== -32601) throw Error('expected unsupported request');
+      return globalThis.resume({ thread: { id: 'current' } });
+    }
+    if (message.method === 'turn/start') {
+      reply({ turn: { id: 'active' } });
+      return send({ id: 'foreign', method: 'mcpServer/elicitation/request', params: { threadId: 'other', serverName: 'dsh_host' } });
+    }
+    if (message.result?.action !== 'decline') throw Error('expected decline');
+    send({ method: 'turn/completed', params: { turn: { id: 'active', status: 'completed' } } });
+  }, { externalSessionId: 'current' });
+  await done;
+});
+
+test('review: Codex never retries after evidence of execution', async t => {
+  const { done } = mappingProbe(t, createCodexDriver, (message, send) => {
+    send({ method: 'item/started', params: { item: { type: 'commandExecution', id: 'cmd' } } });
+    send({ id: message.id, error: { code: -32602, message: message.params.collaborationMode ? 'invalid collaborationMode' : 'unsafe retry' } });
+  }, { planMode: true, model: 'probe' });
+  await assert.rejects(done, /invalid collaborationMode/);
+});
+
+test('review: cancellation settles ordered responses before a blocked callback returns', async t => {
+  const gate = Promise.withResolvers();
+  const proc = spawnJsonLineProcess({ binary: process.execPath, args: ['-e', `process.stdin.once('data', () => {
+    for (const msg of [{method:'blocked'}, {id:1,result:1}, {id:2,result:2}]) console.log(JSON.stringify(msg));
+  })`], orderedResponses: ['ordered'], onMessage: () => gate.promise });
+  t.after(() => { gate.resolve(); proc.stop(); });
+  const pending = proc.rpc('ordered').catch(error => error.name);
+  await proc.rpc('barrier');
+  proc.stop();
+  await assert.rejects(proc.done, { name: 'AbortError' });
+  assert.equal(await Promise.race([pending, new Promise(resolve => setImmediate(resolve))]), 'AbortError');
+});
+
+test('review: ordered RPC survives EOF and ignores duplicate replies', async t => {
+  const gate = Promise.withResolvers();
+  const proc = spawnJsonLineProcess({ binary: process.execPath, args: ['-e', `process.stdin.once('data', () => {
+    for (const msg of [{method:'blocked'}, {id:1,result:1}, {id:1,result:2}]) console.log(JSON.stringify(msg));
+    process.stdin.destroy();
+  })`], orderedResponses: ['ordered'], onMessage: () => gate.promise });
+  t.after(() => { gate.resolve(); proc.stop(); });
+  const closed = new Promise(resolve => proc.child.once('close', resolve));
+  let delivered = false;
+  const pending = proc.rpc('ordered').then(value => { delivered = true; return value; });
+  await closed;
+  assert.equal(delivered, false);
+  gate.resolve();
+  assert.equal(await pending, 1);
+  proc.complete();
+  await proc.done;
+});
+
+test('review: retrieval hint never crowds out a complete handoff', () => {
+  const text = 'a'.repeat(5180) + 'FIX428' + 'b'.repeat(2820);
+  const session = { deriveMessages: () => [{ role: 'user', content: [{ type: 'text', text }] }] };
+  for (const maxChars of [8012, 8018]) {
+    const result = buildBudgetedHandoff(session, { maxChars, historyToolAvailable: true });
+    assert.ok(result.text.includes(text));
+    assert.doesNotMatch(result.text, /dsh_session_history/);
+  }
+  const capped = buildBudgetedHandoff(session, { maxChars: 8012, historyToolAvailable: true, maxMessageChars: 8000 });
+  assert.match(capped.text, /dsh_session_history/);
+  assert.ok(!capped.text.includes(text));
+});
+
+test('review: checker denies outstanding approval on validation failure and preserves the caller signal', async () => {
+  const caller = new AbortController();
+  const decision = Promise.withResolvers();
+  let response, childSignal;
+  const check = checkDriverTurn({ contractVersion: 1, id: 'test', provider: { id: 'test', displayName: 'Test' },
+    startTurn(input, sink) {
+      childSignal = input.signal;
+      response = sink.request({ kind: 'approval' });
+      sink.emit({ type: 'session_bound', sessionId: 'valid', turnId: ' ' });
+      return { done: new Promise(() => {}) };
+    },
+  }, { signal: caller.signal }, { request: () => decision.promise });
+  await assert.rejects(check, /turnId/);
+  assert.equal(childSignal.aborted, true);
+  assert.equal(caller.signal.aborted, false);
+  assert.equal((await response).allow, false);
+  decision.reject(new Error('late decision'));
+});
+
+test('review: checker observes caller cancellation and stops only once', async () => {
+  const caller = new AbortController();
+  const pending = Promise.withResolvers();
+  let stops = 0;
+  const check = checkDriverTurn({ contractVersion: 1, id: 'test', provider: { id: 'test', displayName: 'Test' },
+    startTurn() { return { done: pending.promise, abort() { stops++; } }; },
+  }, { signal: caller.signal }, {});
+  caller.abort();
+  await assert.rejects(check, { name: 'AbortError' });
+  pending.reject(new Error('late done'));
+  assert.equal(stops, 1);
+});
+
+test('review: invalid controls and event fields fail without reaching the caller', async () => {
+  const check = (controls, event) => checkDriverTurn({ contractVersion: 1, id: 'test', provider: { id: 'test', displayName: 'Test' },
+    startTurn(input, sink) {
+      if (event) sink.emit(event);
+      return { done: Promise.resolve(), ...controls };
+    },
+  }, {}, { emit() { assert.fail('invalid event reached caller'); } });
+  await assert.rejects(check({ abort: false }), /abort/);
+  await assert.rejects(check({ steer() {} }), /capabilities.steer/);
+  await assert.rejects(check({}, { type: 'activity', activity: { id: 'a', kind: 'typo', activityStatus: 'running' } }), /activity.kind/);
+  await assert.rejects(check({}, { type: 'text_delta', text: 'test', replace: 'no' }), /replace/);
+  await assert.rejects(check({}, { type: 'notice', text: 5 }), /notice/);
+});
+
+test('review: standalone checker owns invalid handles and callbacks', () => {
+  const moduleUrl = new URL('../packages/dsh-hybrid-agent-loop/src/driver-v1.mjs', import.meta.url);
+  execFileSync(process.execPath, ['--unhandled-rejections=strict', '--input-type=module', '-e', `
+    import assert from 'node:assert/strict';
+    import { checkDriverTurn } from '${moduleUrl}';
+    const parent = new AbortController();
+    let stops = 0, outputs = 0, late;
+    const check = startTurn => checkDriverTurn({ contractVersion: 1, id: 'p', provider: { id: 'p', displayName: 'P' }, startTurn },
+      { signal: parent.signal }, { emit() { outputs++; }, request: async () => { throw Error('request'); } });
+    await assert.rejects(check(async () => { throw Error('start'); }), /synchronous handle/);
+    let outerStops = 0;
+    await assert.rejects(check(() => Object.assign(Promise.reject(Error('start')), {
+      done: Promise.reject(Error('outer done')), abort() { outerStops++; },
+    })), /synchronous handle/);
+    assert.equal(outerStops, 1);
+    await assert.rejects(check(async () => ({ done: Promise.reject(Error('late')), abort() { stops++; throw Error('stop'); } })), /synchronous handle/);
+    await assert.rejects(check(() => ({ steer: 42, done: Promise.reject(Error('done')), async abort() { stops++; throw Error('abort'); } })), /steer/);
+    await assert.rejects(check((input, sink) => {
+      late = sink;
+      sink.request({kind:'approval'});
+      queueMicrotask(() => sink.emit({type:'activity', id:'a', activityStatus:'typo'}));
+      return { done: new Promise(() => {}), abort() { stops++; assert.ok(input.signal.aborted); } };
+    }), /activityStatus/);
+    late.emit({ type:'text_delta', text:'late' });
+    assert.equal((await late.request({kind:'approval'})).allow,false);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(stops,3); assert.equal(outputs,0); assert.equal(parent.signal.aborted,false);
+  `], { timeout: 5000 });
+});
 
 test('driver mapping: Codex ignores foreign terminals before and after admission', async t => {
   const { done, events } = mappingProbe(t, createCodexDriver, (message, send, reply) => {
