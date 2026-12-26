@@ -1,0 +1,64 @@
+single prompt
+second native session
+queued followup
+wake behind maintenance
+replace queued followup
+remove queued followup
+prepend queued followup
+simultaneous steer, inject and followup
+switch native model between turns
+switch native model between steps
+unavailable unrelated driver
+unavailable driver sharing native provider
+disabled driver sharing native provider
+idle inject before followup
+in-flight inject
+in-flight steer
+steer at turn-stopping
+inject at turn-stopping
+followup at turn-stopping
+steer in step/end microtask
+cancel in step/end microtask
+followup in step/end microtask
+inject in step/end microtask
+steer before stopping listener injects
+cancel after failed step
+steer after tool step
+switch model after tool step
+cancel after tool step
+pre-step exception
+cancel before step and retain claim
+cancel before step and discard claim
+pre-step reject
+pre-step rewrite
+tool call and continuation
+throwing tool
+malformed tool arguments
+tool policy denial
+tool approval without approver
+tool additional context
+tool concludes turn
+tool concludes with additional context
+request route change refused
+cancel during tool
+tool and concurrent steer
+max tokens
+unhandled request failure
+manual compaction and next prompt
+resume completed session
+resume after tool call
+recover native log prefixes
+recover tool log prefixes
+recover interleaved input
+request error retry
+cancel mid-stream and clear
+cancel mid-stream and retain
+wake after cancel
+cancel at turn-stopping and clear
+cancel at turn-stopping and retain
+cancel at turn/end and retain
+cancel at turn/end without pending input
+cancel in turn/end microtask
+steer in turn/end microtask
+queued model switch in step/end microtask
+retry then cancel at turn/end

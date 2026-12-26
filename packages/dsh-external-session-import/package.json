@@ -41,6 +41,7 @@
     "access": "public"
   },
   "peerDependencies": {
+    "dsh-hybrid-agent-loop": "0.3.0-alpha.1",
     "@deepseek-ai/cordis": "~4.2.0",
     "@deepseek-ai/dsh-session-persistence-jsonl": ">=0.3.0-rc.1 <0.4.0",
     "@deepseek-ai/dsh-agent": ">=0.3.0-rc.1 <0.4.0",

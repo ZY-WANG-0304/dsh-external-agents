@@ -11,7 +11,7 @@
  *   non-basic plugin prompt sections, and available DSH skills (including `dsh-doc`).
  */
 
-import { PERSONA_PREFIX_SECTION, PERSONA_SUFFIX_SECTION, renderPrompt } from '@deepseek-ai/dsh-system-prompt';
+import { PERSONA_PREFIX_SECTION, PERSONA_SUFFIX_SECTION, renderContextSnapshot, renderPrompt } from '@deepseek-ai/dsh-system-prompt';
 
 /**
  * DSH system prompt sections that duplicate external CLI built-ins or generic harness
@@ -133,14 +133,15 @@ function truncateText(text, maxChars) {
  * @param {any} toolStep
  * @param {Set<string>} bridgedDshNames
  * @param {AbortSignal} signal
+ * @param {any} selection
  */
-async function collectPresetAndPluginGuidance(hostCtx, parentAgent, toolStep, bridgedDshNames, signal) {
+async function collectPresetAndPluginGuidance(hostCtx, parentAgent, toolStep, bridgedDshNames, signal, selection) {
   const systemPrompt = hostCtx.get?.('systemPrompt');
   if (!systemPrompt || typeof systemPrompt.assemble !== 'function') {
     return { personaParts: [], extraSections: [] };
   }
   try {
-    const modelSelection = parentAgent.model?.current?.();
+    const modelSelection = selection ?? parentAgent.model?.current?.();
     const assembly = await systemPrompt.assemble({
       scope: parentAgent,
       agent: parentAgent,
@@ -175,9 +176,10 @@ async function collectPresetAndPluginGuidance(hostCtx, parentAgent, toolStep, br
         });
       }
     }
-    return { personaParts, extraSections };
-  } catch {
-    return { personaParts: [], extraSections: [] };
+    return { personaParts, extraSections, runtime: renderContextSnapshot({ ...assembly, contexts: assembly.contexts ?? [] }) };
+  } catch (error) {
+    if (!toolStep && error.code === 'TOOL_REGISTRY_UNAVAILABLE') return { personaParts: [], extraSections: [] };
+    throw new Error('Cannot assemble external host guidance', { cause: error });
   }
 }
 
@@ -251,8 +253,8 @@ export async function buildDshHostEnvironmentBlock(params) {
   } catch {}
 
   const bridgedDshNames = mcpBridged ? new Set(dshToMcp.keys()) : new Set();
-  const [{ personaParts, extraSections }, skills] = await Promise.all([
-    collectPresetAndPluginGuidance(hostCtx, parentAgent, toolStep, bridgedDshNames, turnContext.signal),
+  const [{ personaParts, extraSections, runtime }, skills] = await Promise.all([
+    collectPresetAndPluginGuidance(hostCtx, parentAgent, toolStep, bridgedDshNames, turnContext.signal, turnContext.modelSelection),
     bridgedDshNames.has('skill') || (!mcpBridged && dshToMcp.has('skill'))
       ? collectVisibleSkills(hostCtx, parentAgent, turnContext.cwd, turnContext.signal)
       : Promise.resolve([]),
@@ -302,6 +304,8 @@ export async function buildDshHostEnvironmentBlock(params) {
       lines.push(`[${sec.name}]`, sec.text);
     }
   }
+
+  if (runtime) lines.push('', runtime);
 
   if (skills.length > 0) {
     const skillMcpName = dshToMcp.get('skill') || 'skill';

@@ -2,29 +2,13 @@
 
 This guide is a self-contained specification for integrating any local coding CLI or agent into **DeepSeek Harness (DSH)** via `dsh-external-agents`.
 
-You can paste this entire document (or its URL) directly into a coding agent (Codex, Claude Code, Cursor, Yi Agent, etc.) to scaffold and test a standalone driver plugin.
+## Minimum integration boundary
 
----
+An independent Cordis plugin declares `export const inject = ['externalAgents']` and calls `ctx.externalAgents.registerDriver(driver)` in `apply`. This is the only service call required. Driver and provider IDs must each be unique in their own registry. No built-in provider name, ordering entry, Runtime import or core patch is required. The service owns registration cleanup on plugin disposal; the returned function also allows explicit removal.
 
-## Copy-Ready Prompt for Your Coding Agent
+A text-only driver needs only the required fields in section 3. Emit `text_delta` through the sink and return `{ done: Promise<void> }`. Without a catalog the route exposes `default`; without an availability hook it is available. Host guidance and history can be included in `input.prompt`: forward the complete prompt. Stateless drivers should set `resume: false` if they expose a session ID. Map permissions and Plan constraints to actual behavior, not unsupported claims.
 
-```text
-Build a standalone DeepSeek Harness external coding agent driver plugin for <YOUR_CLI_NAME>
-following the ExternalAgentDriver v1 contract in this document.
-
-Requirements:
-1. Zero `@deepseek-ai/*` runtime dependencies and zero external npm dependencies.
-2. Declare `export const inject = ['externalAgents']` and register the driver via
-   `ctx.externalAgents.registerDriver(driver, { discoverOnStart, exposeUnavailable, binaryPath })`.
-3. Reuse `ctx.externalAgents.runtimeKit` (`findBinaryExecutable`, `spawnJsonLineProcess`, `stopProcess`, `searchPaths`).
-4. Implement `isAvailable()`, `getBinaryPath()`, `setBinaryPath(nextPath)` (so users can configure
-   the CLI path live in DSH Settings -> External Agents), `discoverModels({ onUpdate, onDone })`,
-   and `startTurn(input, sink)`.
-5. Map DSH `permission` (`readOnly` | `default` | `full`) and `planMode` faithfully, and avoid
-   double-prompting for `dsh_host` MCP tool approvals.
-6. Ship `package.json` (`dsh.bundle.patch`), `cordis.patch.yml`, `locale/en.json`, `locale/zh.json`,
-   and unit tests covering contract fields, model discovery, and turn execution.
-```
+The package and registration examples below include optional features. UI metadata, locale files, discovery, binary configuration, `runtimeKit`, session import, MCP and live controls are not prerequisites for text execution. An independently enabled DSH bundle needs a manifest and a patch that inserts its plugin.
 
 ---
 
@@ -63,9 +47,6 @@ dsh-external-agent-my-cli/
     "bundle": {
       "patch": "./cordis.patch.yml"
     }
-  },
-  "peerDependencies": {
-    "dsh-hybrid-agent-loop": ">=0.1.0"
   },
   "engines": {
     "node": ">=22",
@@ -133,6 +114,10 @@ Avoid shipping extra npm dependencies by using the helpers already exposed on `c
 ---
 
 ## 3. `ExternalAgentDriver` v1 Contract
+
+- Required: `contractVersion: 1`, nonblank `id`, `provider.id`, `provider.displayName`, and `startTurn`. Return a handle synchronously with a `done` promise. Resolve it only after the invocation finishes; reject it on failure. Returning nothing, an empty handle or a non-promise `done` is a contract error, not a successful turn.
+- Optional: UI, model discovery, configuration and capability fields. Boolean capabilities default to false except `resume`. `forkAtTurn` requires `fork`. Use only the permission and modality values below. An explicit `reasoningEffort: false` disables effort selection and forwarding, even for models advertising efforts. Omission preserves legacy model metadata.
+- Compatibility only: a bare `Promise<void>` signals completion without live controls. For an async factory resolving to a handle, the runtime waits for its `done` too; controls become available only after the handle arrives. Prefer the synchronous handle for new drivers. No completion is inferred from a binding or output event.
 
 ```ts
 interface ExternalAgentDriver {
@@ -212,24 +197,60 @@ interface DriverModelEntry {
 - `externalSessionId?: string` — Previous CLI thread/session ID emitted via `session_bound` when resuming the same session.
 - `forkFromSessionId?: string` — Parent CLI thread/session ID to natively fork from when `capabilities.fork === true` (mutually exclusive with `externalSessionId`).
 - `forkAtTurnId?: string` — Inclusive external turn ID to fork through when `capabilities.forkAtTurn === true` (e.g. Codex `thread/fork` `lastTurnId`).
-- `attachments?: Array<{ path: string; mediaType?: string; name?: string }>` — Attached images/files.
+- `attachments?: Array<{ path: string; mediaType?: string; name?: string }>` — Images in encounter order. Mixed prompts mark their positions with `[Image N]` (one-based); files are inline path references. Image-only requests can have empty text. Declare image support in the model or driver catalog. Unresolved references and unsupported images fail before dispatch.
 - `mcpServers?: Record<string, { command: string; args: string[]; env?: Record<string, string> }>` — Ephemeral MCP servers contributed by DSH (including `dsh_host`).
 - `env?: Record<string, string>` — Extra environment variables from TurnContributors.
 - `systemPromptAppend?: string` — Host environment block (e.g. `<dsh-host-environment>`) when `capabilities.systemPromptAppend === true`.
-- `signal: AbortSignal` — Aborted when the user stops the turn or the session disposes.
+- `signal: AbortSignal` — Stop this invocation on abort, including user cancellation, disposal or successful host-tool conclusion. A host conclusion stops the driver, not the parent Agent. Host tool contexts still enter the next-step Inbox.
+
 ### Input, control and approval
 
 DSH owns the Inbox and turn boundaries. One `startTurn` call runs a CLI request.
+The first pre-step selects native execution or one external driver for the DSH
+turn. Switching engines affects the next turn, not injected input, steering or
+`agent/turn-stopping` continuations. A model or effort change within the same
+driver can apply to its next invocation. Contributors receive the effective
+`modelSelection`, which may differ from the user's pending choice.
+
 The same DSH turn can call the driver again for pending next-step input, before
 a separately queued followup. Settle `done` only once output and tool events are
 complete. Reject it on failure. Stop the process on `input.signal` cancellation
 and settle `done` even on cancellation. An optional handle `abort()` must be idempotent.
+
+The Runtime gives an aborted driver **15 seconds total** across asynchronous
+`startTurn` and `done`, not 15 seconds per phase. Normal execution has no such
+deadline. A handle returned after expiry is stopped, not admitted for steering;
+late settlement cannot publish output or confirm a cancelled user request.
+Expiry logs a warning and ends the driver wait. It does not prove that processes
+or writes have stopped, and does not bound separate host-tool or contributor
+cleanup. Drivers remain responsible for releasing their own resources.
+
+Invalid attachments are rejected rather than retried on the next send. A policy
+change during preparation allows one fresh preparation before admission. If
+the policy keeps changing, unstarted input stays queued. On driver exit DSH
+cancels pending approvals and host tool batches and waits for settlement before
+closing the step. Prompt-prefix deduplication only records successful delivery.
+Admission fixes the execution policy immediately before publishing `step/start`.
+Settings changed by a synchronous listener apply to subsequent admissions;
+cancellation is checked again after publication, before calling `startTurn`.
+If a pre-step rewrite produces invalid input, only an independently invalid
+original message can be rejected. Valid originals remain queued without spinning.
 
 Declare `capabilities.steer` and return `steer` only for live delivery. A resolved
 `true` or `undefined` acknowledges acceptance. A rejected promise or `false` leaves
 the input in the native Inbox. Only an eligible queue head can be sent, with
 one request in flight. `done` ends the driver turn and stops new offers. Only
 the result returned by `steer()` determines acceptance.
+
+Live delivery is an optimization. The host runs scoped `agent/pre-step` hooks
+with the active selection, not a pending engine switch. Only an unchanged
+single message without a new request series can go live. Rewrites and added
+context stay queued; rejection blocks delivery. The same single occurrence
+at the same proposed step can reuse its decision on fallback. A changed
+batch, same-driver model or effort, execution policy, workspace, preset or
+plan mode requires fresh admission. Never run the waterfall inside a driver.
+The active CLI is not reconfigured by a settings change. Once `done` settles
+the sink is closed even while an outstanding steer ACK is being drained.
 
 On normal completion DSH waits up to ten seconds for an in-flight ACK.
 On failure or cancellation DSH cuts off the ACK when it observes the turn
@@ -240,13 +261,45 @@ RPC succeeded. DSH ignores late replies and keeps unconfirmed input in the
 Inbox, respecting edits, removals and clears. A lost ACK can cause a remote
 CLI to receive the input twice.
 
-A new wake request during failure cleanup starts another run. Pending input
-alone does not trigger an automatic retry after failure.
+A new wake request during failure cleanup (including preparation rollback)
+starts another run. Cancellation revokes earlier wakes, not later sends.
+Pending input alone does not trigger an automatic retry after failure.
 
 Use `await sink.request({ kind: 'approval', toolName, reason, detail, rawInput })`
 and proceed only on `allow === true`. Translate protocol-specific permissions,
 activities, approval responses and cancellation inside the driver. A tool name
 alone does not establish that a call targets the authenticated host bridge.
+
+### Fork and resume
+
+If the CLI explicitly cannot restore a thread **before** submitting the user
+request, reject with `error.code = 'EXTERNAL_RESUME_UNAVAILABLE'`. This is a
+promise that no work began. Emit no events (including `session_bound`) first.
+The runtime may try once on a fresh thread with the visible DSH history, not
+just the incremental update. Never silently create an empty thread with only
+the incremental prompt. Timeout, permission denial, ambiguous disconnect and
+post-submission errors must not use this code. The fork code is not interchangeable.
+
+Only reject a native fork with `error.code = 'EXTERNAL_FORK_UNAVAILABLE'`
+when the driver knows the user request has **not** started. Generic failures,
+including ambiguous CLI exits, never authorize resubmission. Tool dispatch,
+approval, live delivery, a turn ID or output preclude fallback. An eligible
+fallback gets a fresh sink, signal and contributor scope; the current request
+is excluded from its history. Never submit it on the parent thread.
+
+Session/turn binding events identify the thread, not successful delivery.
+The host retains the last confirmed sequence until completion. Unconfirmed
+history may be supplied as context, not a request to rerun work. Returning to
+an engine uses its own checkpoint. An inherited binding is never resumed as
+the child thread, and incomplete checkpoints are not native fork targets.
+Fork must return a distinct child ID. Validate it before configuring the child
+or sending input. Codex and Antigravity reject malformed or parent IDs with
+`EXTERNAL_INVALID_FORK_RESULT`, not a retry signal. The host never stores the parent ID as
+the fork result. An ordinary failure after `session_bound` retains the child
+as unconfirmed even before output; an explicit safe fallback discards it.
+A turn ID belongs to the currently announced session, or to the first session
+announced if it arrives first. Rebinding clears it unless the driver supplies
+the new session's turn ID explicitly.
 
 ### `sink.emit(event)`
 
@@ -255,12 +308,21 @@ Emit structured events as the CLI streams output:
 | Event `type` | Payload | Purpose |
 | --- | --- | --- |
 | `session_bound` | `{ type: 'session_bound', sessionId: string, turnId?: string }` | Persist the CLI's native thread ID (and optional turn ID) for subsequent resume/fork turns (`externalSessionId` alias also accepted). |
-| `turn_bound` | `{ type: 'turn_bound', turnId: string }` | Record the external turn ID produced for this turn so mid-session rewind/fork can truncate at `forkAtTurnId`. |
+| `turn_bound` | `{ type: 'turn_bound', turnId: string }` | Record the external turn ID for a subsequent native fork through `forkAtTurnId`. |
 | `text_delta` | `{ type: 'text_delta', text: string }` | Stream assistant text. |
 | `reasoning_delta` | `{ type: 'reasoning_delta', text: string }` | Stream reasoning / thought text. |
 | `activity` | `{ type: 'activity', id: string, kind: 'tool' \| 'command' \| 'file' \| 'search' \| 'mcp' \| 'other', toolName?: string, activityStatus: 'running' \| 'completed' \| 'failed' \| 'declined' \| 'interrupted', detail?: string, arguments?: unknown, isError?: boolean }` | Render native DSH tool/activity cards. |
-| `usage` | `{ type: 'usage', inputTokens?: number, outputTokens?: number, cacheReadTokens?: number, cacheWriteTokens?: number }` | Report token usage for the turn. |
+| `usage` | `{ type: 'usage', inputTokens?: number, outputTokens?: number, cacheReadTokens?: number, cacheWriteTokens?: number, contextWindow?: number }` | Report cumulative counters for this invocation, not deltas. Input excludes both cache buckets. Omit unknown counters. The latest value per counter is settled once. A positive window size alone updates request context without reporting token consumption. |
 | `notice` | `{ type: 'notice', text: string }` | Show a progress notice. |
+
+Session, turn and activity IDs must be nonblank strings. Invalid IDs are ignored.
+Activity IDs must be unique within an invocation. The first terminal event
+wins. Non-success states imply error even without `isError`; unfinished calls
+are not reported as successes. Built-in `kind: 'plan', activityStatus:
+'reported'` progress and notices are reasoning, not tool requests. For the
+optional text `itemId`/`replace` extension, send the final snapshot before
+the containing stream settles. The canonical block end supersedes its deltas;
+already committed messages cannot be rewritten by a later delta.
 
 ---
 
@@ -273,6 +335,26 @@ Emit structured events as the CLI streams output:
   - [`packages/dsh-external-agent-providers/src/drivers/antigravity.mjs`](../packages/dsh-external-agent-providers/src/drivers/antigravity.mjs) (ACP JSON-RPC)
 
 ## 6. Testing Locally in DeepSeek Harness
+
+Use the public `dsh-hybrid-agent-loop/driver-v1` export from the package under test. It loads only Node built-ins and does not start DSH. This is a test import, not a runtime dependency of the plugin. For a standalone check without installing the package, copy the single [v1 module](../packages/dsh-hybrid-agent-loop/src/driver-v1.mjs) and import `./driver-v1.mjs` instead. Point the driver at a controlled fixture, not a live account.
+
+```js
+import assert from 'node:assert/strict';
+import { assertValidDriver, checkDriverTurn } from 'dsh-hybrid-agent-loop/driver-v1';
+
+assertValidDriver(driver);
+const events = await checkDriverTurn(driver, {
+  cwd: process.cwd(), permission: 'default', planMode: false, prompt: 'reply OK',
+  attachments: [], env: {}, mcpServers: {}, signal: AbortSignal.timeout(5000),
+}, { emit() {}, request: async () => ({ kind: 'approval', allow: false }) });
+assert.equal(events.filter(event => event.type === 'text_delta').map(event => event.text).join(''), 'OK');
+```
+
+`assertValidDriver` uses the registration checks without dispatch or registry collision checks. `checkDriverTurn` repeats that validation, executes one turn, checks the synchronous handle, live control declaration and basic event payloads before forwarding them, then returns the events. Nonstandard `cachedInputTokens` and `cacheCreationInputTokens` are flagged, not translated. No usage event is required.
+
+The checker combines its own cancellation signal with the caller's. Failure stops forwarding events, denies outstanding and late approvals, and requests cleanup without waiting for a broken driver to settle. A late handle is stopped and its completion observed. This does not certify physical cleanup, legacy return shapes, replay or optional protocol semantics.
+
+In the workspace, `npm test` covers the bundled drivers; `YI_DRIVER_DIR=/path/to/yi DSH_MODULES_DIR=/path/to/node_modules npm run test:dsh` includes the independent Yi package. `npm run test:packed` with `DSH_MODULES_DIR` set checks standalone validation and a separate text-only bundle's registration, execution and disposal.
 
 1. Install `dsh-external-agents` and your package in a DSH profile (or symlink it into `<profile>/node_modules/<pkg>` and add `<pkg>` to `package.json` `dsh.profile.bundles`).
 2. Open **Settings → External Agents** in DSH to verify your provider appears with its icon, resolved binary path, capabilities, discovered models, and live toggle.

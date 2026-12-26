@@ -14,6 +14,7 @@ import { Service } from '@deepseek-ai/cordis';
 import { ToolCallId } from '@deepseek-ai/dsh-llm';
 import { appendPluginRecord, pluginRecordOf } from '@deepseek-ai/dsh-session-store';
 import { ToolStep } from '@deepseek-ai/dsh-tools/pipeline';
+import { ToolBatchExecutionError } from '@deepseek-ai/dsh-tools';
 import z from '@deepseek-ai/schemastery';
 import { openLocalMcpBridge } from './bridge.mjs';
 import { buildDshHostEnvironmentBlock } from './host-context.mjs';
@@ -718,8 +719,11 @@ export class ExternalHostBridgeService extends Service {
           toolStep,
           catalog,
           signal: turnContext.signal,
+          onToolBatch: turnContext.onToolBatch,
+          beforeTool: turnContext.beforeTool,
+          track: turnContext.track,
         });
-        turnContext.addMcpServer(HOST_MCP_SERVER_NAME, bridgeHandle.config);
+        turnContext.addMcpServer(HOST_MCP_SERVER_NAME, bridgeHandle.config, { historyToolAvailable: includeHistoryTool });
       }
 
       const hostEnvBlock = sessionState.hostContext
@@ -754,7 +758,7 @@ export class ExternalHostBridgeService extends Service {
           const shouldInject = !turnContext.isResuming || prevHash !== hash;
           if (shouldInject) {
             turnContext.prependPrompt(hostEnvBlock);
-            this.rememberContextHash(cacheKey, hash);
+            turnContext.onConfirmed?.(() => this.rememberContextHash(cacheKey, hash));
           }
         }
       }
@@ -786,12 +790,14 @@ export class ExternalHostBridgeService extends Service {
    * Open an ephemeral authenticated local MCP bridge serving `catalog` via `toolsService.execute`.
    * @param {{ parentAgent: any; toolsService: any; toolStep: any; catalog: { mcpTools: any[]; mcpToDsh: Map<string, string> }; signal: AbortSignal }} params
    */
-  async openForCatalog({ parentAgent, toolsService, toolStep, catalog, signal }) {
+  async openForCatalog({ parentAgent, toolsService, toolStep, catalog, signal, beforeTool, onToolBatch, track }) {
     const bridge = await openLocalMcpBridge({
       serverName: HOST_MCP_SERVER_NAME,
       listTools: () => catalog.mcpTools,
       callTool: async (mcpToolName, args) => {
-        if (mcpToolName === SESSION_HISTORY_TOOL_NAME && !catalog.mcpToDsh.has(mcpToolName)) {
+        signal.throwIfAborted();
+        beforeTool?.();
+        if (mcpToolName === SESSION_HISTORY_TOOL_NAME && catalog.mcpTools.includes(SESSION_HISTORY_TOOL_DESCRIPTOR)) {
           return executeSessionHistoryTool(parentAgent?.session, args);
         }
         const dshToolName = catalog.mcpToDsh.get(mcpToolName);
@@ -818,10 +824,17 @@ export class ExternalHostBridgeService extends Service {
         };
         const runBatch = () => toolsService.execute(batchInput);
         const agentsService = parentAgent?.ctx?.get?.('agents') ?? this.hostCtx.get?.('agents');
-        const batch =
-          typeof agentsService?.withInitiator === 'function'
-            ? await agentsService.withInitiator(parentAgent, runBatch)
-            : await runBatch();
+        let batch;
+        try {
+          const operation = Promise.resolve(typeof agentsService?.withInitiator === 'function'
+            ? agentsService.withInitiator(parentAgent, runBatch)
+            : runBatch());
+          batch = await (track ? track(operation) : operation);
+        } catch (error) {
+          if (error instanceof ToolBatchExecutionError) onToolBatch?.(error.partial);
+          throw error;
+        }
+        onToolBatch?.(batch);
         const outcome = batch?.results?.[0];
         if (!outcome) {
           return {
@@ -834,10 +847,13 @@ export class ExternalHostBridgeService extends Service {
     });
 
     const wrappedClose = () => {
-      this.openClosers.delete(wrappedClose);
+      if (!this.openClosers.delete(wrappedClose)) return;
+      signal.removeEventListener('abort', wrappedClose);
       bridge.close();
     };
     this.openClosers.add(wrappedClose);
+    if (signal.aborted) wrappedClose();
+    else signal.addEventListener('abort', wrappedClose, { once: true });
     return {
       ...bridge,
       close: wrappedClose,

@@ -4,6 +4,7 @@
  */
 
 import { isDeepStrictEqual } from 'node:util';
+import { requireForkChild } from './fork.mjs';
 import { execFile } from 'node:child_process';
 import { readFileSync, statSync } from 'node:fs';
 import { delimiter } from 'node:path';
@@ -197,6 +198,7 @@ function probeAntigravityModels(resolveBinary, onUpdate, onDone) {
 export function createAntigravityDriver(options = {}) {
   let configuredBinaryPath = typeof options.binaryPath === 'string' ? options.binaryPath.trim() : '';
   const resolveBinary = () => findBinaryExecutable('agy', configuredBinaryPath || undefined);
+  const legacyGuidance = new Map();
 
   return {
     contractVersion: 1,
@@ -247,6 +249,14 @@ export function createAntigravityDriver(options = {}) {
       const isPlanMode = Boolean(input.planMode);
 
       const proc = spawnJsonLineProcess({
+        orderedResponses: ['session/load', 'session/fork', 'session/prompt'],
+        control: {
+          driver: 'Antigravity', timeoutMs: 30_000,
+          phases: {
+            initialize: 'initialize', 'session/new': 'session', 'session/load': 'session',
+            'session/fork': 'session', 'session/set_mode': 'configuration', 'session/set_model': 'configuration',
+          },
+        },
         binary,
         args: ['acp'],
         cwd: input.cwd,
@@ -301,6 +311,9 @@ export function createAntigravityDriver(options = {}) {
 
           if (loadingHistory && msg.method === 'session/update') return;
           const update = params.update;
+          if (update?.sessionUpdate === 'usage_update' && Number.isSafeInteger(update.size) && update.size > 0) {
+            sink.emit({ type: 'usage', usage: { contextWindow: update.size } });
+          }
           if (update?.sessionUpdate === 'agent_message_chunk' && update.content?.type === 'text') {
             sink.emit({ type: 'text_delta', text: update.content.text });
           }
@@ -352,7 +365,7 @@ export function createAntigravityDriver(options = {}) {
               info?.agentCapabilities?.session_capabilities?.fork,
           );
           if (!supportsFork) {
-            throw new Error('Installed Antigravity CLI does not support session/fork');
+            throw Object.assign(new Error('Installed Antigravity CLI does not support session/fork'), { code: 'EXTERNAL_FORK_UNAVAILABLE' });
           }
           loadingHistory = true;
           try {
@@ -360,10 +373,10 @@ export function createAntigravityDriver(options = {}) {
           } finally {
             loadingHistory = false;
           }
-          sessionId = metadata.sessionId;
+          sessionId = requireForkChild(input.forkFromSessionId, metadata?.sessionId);
         } else if (sessionId) {
           if (!info?.agentCapabilities?.loadSession) {
-            throw new Error('Installed Antigravity CLI does not support session/load');
+            throw Object.assign(new Error('Installed Antigravity CLI does not support session/load'), { code: 'EXTERNAL_RESUME_UNAVAILABLE' });
           }
           loadingHistory = true;
           try {
@@ -385,7 +398,8 @@ export function createAntigravityDriver(options = {}) {
           try {
             await proc.rpc('session/set_mode', { sessionId, modeId: 'plan' });
             usedNativePlanMode = true;
-          } catch {
+          } catch (error) {
+            if (error.code !== 'EXTERNAL_RPC_ERROR') throw error;
             usedNativePlanMode = false;
           }
         } else if (!isPlanMode) {
@@ -404,11 +418,15 @@ export function createAntigravityDriver(options = {}) {
           if (targetModeId && availableModes.includes(targetModeId)) {
             try {
               await proc.rpc('session/set_mode', { sessionId, modeId: targetModeId });
-            } catch {}
+            } catch (error) {
+              if (error.code !== 'EXTERNAL_RPC_ERROR') throw error;
+            }
           } else if (currentModeId === 'plan' && availableModes.includes('default')) {
             try {
               await proc.rpc('session/set_mode', { sessionId, modeId: 'default' });
-            } catch {}
+            } catch (error) {
+              if (error.code !== 'EXTERNAL_RPC_ERROR') throw error;
+            }
           }
         }
         if (input.model || input.reasoningEffort) {
@@ -430,12 +448,9 @@ export function createAntigravityDriver(options = {}) {
           }
         }
         const promptPrefixes = [];
-        if (
-          systemPromptAppend &&
-          !supportsNativeSystemPromptAppend &&
-          !input.externalSessionId &&
-          !input.forkFromSessionId
-        ) {
+        const legacyKey = JSON.stringify([input.cwd, sessionId]);
+        if (systemPromptAppend && !supportsNativeSystemPromptAppend &&
+            (!input.externalSessionId || legacyGuidance.get(legacyKey) !== systemPromptAppend)) {
           promptPrefixes.push(systemPromptAppend);
         }
         if (isPlanMode && !usedNativePlanMode) {
@@ -450,12 +465,24 @@ export function createAntigravityDriver(options = {}) {
           sessionId,
           prompt: buildAcpPromptBlocks(promptText, input.attachments, supportsImage),
         });
+        if (result?.usage) {
+          const { inputTokens, outputTokens, cachedReadTokens, cachedWriteTokens } = result.usage;
+          sink.emit({
+            type: 'usage',
+            usage: { inputTokens, outputTokens, cacheReadTokens: cachedReadTokens, cacheWriteTokens: cachedWriteTokens },
+          });
+        }
         if (result?.stopReason === 'cancelled') {
           throw new DOMException('Antigravity cancelled turn', 'AbortError');
         }
-        if (result?.stopReason && result.stopReason !== 'end_turn') {
+        if (!result?.stopReason) throw new Error('Antigravity session/prompt response missing stopReason');
+        if (result.stopReason !== 'end_turn') {
           throw new Error(`Antigravity stopped early: ${result.stopReason}`);
         }
+        if (!supportsNativeSystemPromptAppend && systemPromptAppend) {
+          legacyGuidance.set(legacyKey, systemPromptAppend);
+          if (legacyGuidance.size > 64) legacyGuidance.delete(legacyGuidance.keys().next().value);
+        } else legacyGuidance.delete(legacyKey);
         proc.complete();
       })();
 

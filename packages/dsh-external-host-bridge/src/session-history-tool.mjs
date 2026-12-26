@@ -5,6 +5,8 @@
  * `<conversation-handoff>` omitted turns to stay within context budget.
  */
 
+import { collectSessionSurfaceItems, historyTurns, sliceTurns } from 'dsh-hybrid-agent-loop/history';
+
 export const SESSION_HISTORY_TOOL_NAME = 'dsh_session_history';
 const DEFAULT_MAX_CHARS = 16000;
 const HARD_MAX_CHARS = 64000;
@@ -40,6 +42,11 @@ export const SESSION_HISTORY_TOOL_DESCRIPTOR = Object.freeze({
         type: 'boolean',
         description: 'Include tool call arguments and tool results (default: true).',
       },
+      offset: {
+        type: 'integer',
+        minimum: 0,
+        description: 'Continuation offset from a capped response. Repeat the same range and includeToolResults setting.',
+      },
       maxChars: {
         type: 'integer',
         minimum: 500,
@@ -50,104 +57,6 @@ export const SESSION_HISTORY_TOOL_DESCRIPTOR = Object.freeze({
     additionalProperties: false,
   },
 });
-
-function extractTextBlocks(content) {
-  if (!Array.isArray(content)) return '';
-  return content
-    .filter((block) => block?.type === 'text' && typeof block.text === 'string')
-    .map((block) => block.text.trim())
-    .filter(Boolean)
-    .join('\n');
-}
-
-function extractToolCalls(content) {
-  if (!Array.isArray(content)) return [];
-  return content
-    .filter((block) => block?.type === 'tool-call' && typeof block.name === 'string')
-    .map((block) => ({
-      id: typeof block.id === 'string' ? block.id : '',
-      name: block.name,
-      arguments: typeof block.arguments === 'string' ? block.arguments : '',
-    }));
-}
-
-function collectSurfaceEntries(session) {
-  const entries = [];
-  const surfaceSeqs = session?.surface?.nodes ?? [];
-  const derived = session?.deriveMessages?.() ?? [];
-  if (Array.isArray(derived) && derived.length > 0) {
-    const aligned = Array.isArray(surfaceSeqs) && surfaceSeqs.length === derived.length;
-    for (let idx = 0; idx < derived.length; idx += 1) {
-      const seq = aligned && typeof surfaceSeqs[idx] === 'number' ? surfaceSeqs[idx] : idx;
-      entries.push({ seq, message: derived[idx] });
-    }
-    return entries;
-  }
-  const events = session?.snapshotEvents?.() ?? [];
-  for (let idx = 0; idx < events.length; idx += 1) {
-    const event = events[idx];
-    const seq = typeof event?.seq === 'number' ? event.seq : idx;
-    if (event?.type === 'user/message') {
-      entries.push({ seq, message: event.data });
-    } else if (event?.type === 'assistant/message') {
-      entries.push({ seq, message: event.data?.message });
-    } else if (event?.type === 'tool/result') {
-      entries.push({ seq, message: event.data?.message });
-    }
-  }
-  return entries;
-}
-
-function buildTurns(entries) {
-  const turns = [];
-  let current = null;
-  const ensureTurn = (seq) => {
-    if (!current) {
-      current = {
-        turnIndex: turns.length + 1,
-        firstSeq: seq,
-        lastSeq: seq,
-        items: [],
-      };
-      turns.push(current);
-    } else {
-      current.lastSeq = Math.max(current.lastSeq, seq);
-    }
-    return current;
-  };
-
-  for (const { seq, message } of entries) {
-    if (!message || typeof message !== 'object') continue;
-    if (message.source?.kind === 'runtime-context') continue;
-    if (message.role === 'user') {
-      const text = extractTextBlocks(message.content);
-      if (!text) continue;
-      if (current && current.items.some((item) => item.role !== 'user')) {
-        current = null;
-      }
-      ensureTurn(seq).items.push({ role: 'user', seq, text });
-      continue;
-    }
-    if (message.role === 'assistant') {
-      const text = extractTextBlocks(message.content);
-      const toolCalls = extractToolCalls(message.content);
-      if (!text && toolCalls.length === 0) continue;
-      ensureTurn(seq).items.push({ role: 'assistant', seq, text, toolCalls });
-      continue;
-    }
-    if (message.role === 'tool') {
-      const text = extractTextBlocks(message.content);
-      ensureTurn(seq).items.push({
-        role: 'tool',
-        seq,
-        callId: typeof message.callId === 'string' ? message.callId : '',
-        isError: Boolean(message.isError),
-        text,
-      });
-    }
-  }
-  return turns;
-}
 
 /**
  * Execute `dsh_session_history` against a live DSH `Session` object.
@@ -188,7 +97,7 @@ export function executeSessionHistoryTool(session, args = {}) {
       ? Math.floor(args.toSeq)
       : undefined;
 
-  const turns = buildTurns(collectSurfaceEntries(session));
+  const turns = historyTurns(collectSessionSurfaceItems(session));
   if (turns.length === 0) {
     return {
       content: [{ type: 'text', text: 'No conversation history recorded in this session yet.' }],
@@ -196,13 +105,9 @@ export function executeSessionHistoryTool(session, args = {}) {
     };
   }
 
-  const matched = turns.filter((turn) => {
-    if (fromTurn !== undefined && turn.turnIndex < fromTurn) return false;
-    if (toTurn !== undefined && turn.turnIndex > toTurn) return false;
-    if (fromSeq !== undefined && turn.lastSeq < fromSeq) return false;
-    if (toSeq !== undefined && turn.firstSeq > toSeq) return false;
-    return true;
-  });
+  const matched = sliceTurns(turns.filter(turn =>
+    (fromTurn === undefined || turn.turnIndex >= fromTurn) &&
+    (toTurn === undefined || turn.turnIndex <= toTurn)), fromSeq, toSeq);
 
   if (matched.length === 0) {
     return {
@@ -217,9 +122,10 @@ export function executeSessionHistoryTool(session, args = {}) {
   }
 
   const header = `DSH session history (${matched.length}/${turns.length} turns, seq ${matched[0].firstSeq}..${matched[matched.length - 1].lastSeq}):`;
-  const chunks = [header];
-  let used = header.length;
-  let truncated = false;
+  const offset = Number.isSafeInteger(args?.offset) && args.offset >= 0 ? args.offset : 0;
+  const capacity = maxChars - header.length - 2;
+  let skip = offset;
+  let body = '';
 
   for (const turn of matched) {
     const lines = [`--- Turn ${turn.turnIndex} (seq ${turn.firstSeq}..${turn.lastSeq}) ---`];
@@ -228,35 +134,28 @@ export function executeSessionHistoryTool(session, args = {}) {
         lines.push(`User [seq ${item.seq}]:\n${item.text}`);
       } else if (item.role === 'assistant') {
         if (item.text) lines.push(`Assistant [seq ${item.seq}]:\n${item.text}`);
-        if (includeToolResults && item.toolCalls?.length) {
-          for (const tc of item.toolCalls) {
-            lines.push(`ToolCall ${tc.name} (${tc.id}): ${tc.arguments}`);
-          }
-        }
+      } else if (item.role === 'call' && includeToolResults) {
+        lines.push(`ToolCall ${item.name} (${item.callId}): ${item.arguments}`);
       } else if (item.role === 'tool' && includeToolResults) {
         const status = item.isError ? 'error' : 'ok';
         lines.push(`ToolResult (${item.callId || 'tool'}, ${status}) [seq ${item.seq}]:\n${item.text}`);
       }
     }
-    const block = lines.join('\n');
-    if (used + block.length + 2 > maxChars) {
-      const remaining = maxChars - used - 64;
-      if (remaining > 120) {
-        chunks.push(`${block.slice(0, remaining)}\n...[truncated; narrow fromTurn/toTurn or fromSeq/toSeq]`);
-      }
-      truncated = true;
-      break;
-    }
-    chunks.push(block);
-    used += block.length + 2;
+    const block = (turn === matched[0] ? '' : '\n\n') + lines.join('\n');
+    body += block.slice(skip, skip + capacity + 1 - body.length);
+    skip = Math.max(0, skip - block.length);
+    if (body.length > capacity) break;
   }
 
-  if (truncated) {
-    chunks.push(`[Output capped at ${maxChars} chars. Request a narrower turn/seq range for remaining history.]`);
+  if (body.length > capacity) {
+    const footer = next => `\n\n[Output capped at ${maxChars} chars. Repeat the same query with offset=${next}]`;
+    let end = capacity - footer(offset + capacity).length;
+    if (/[\uD800-\uDBFF]/.test(body[end - 1])) end--;
+    body = body.slice(0, end) + footer(offset + end);
   }
 
   return {
-    content: [{ type: 'text', text: chunks.join('\n\n') }],
+    content: [{ type: 'text', text: `${header}\n\n${body}` }],
     isError: false,
   };
 }

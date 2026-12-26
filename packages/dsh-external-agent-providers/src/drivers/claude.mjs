@@ -315,8 +315,7 @@ export function createClaudeDriver(options = {}) {
             : []),
       ];
 
-      let currentInputTokens = 0;
-      let currentOutputTokens = 0;
+      const messageUsage = new Map();
       let currentModel = '';
       let receivedText = false;
 
@@ -419,27 +418,26 @@ export function createClaudeDriver(options = {}) {
               });
             }
 
-            if (msg.type === 'assistant' && msg.message?.usage) {
-              const usage = msg.message.usage;
-              currentInputTokens =
-                (usage.input_tokens || 0) +
-                (usage.cache_read_input_tokens || 0) +
-                (usage.cache_creation_input_tokens || 0);
-              currentOutputTokens += usage.output_tokens || 0;
+            if (msg.type === 'assistant' && msg.message) {
+              if (msg.message.usage) messageUsage.set(msg.message.id ?? messageUsage.size, msg.message.usage);
               currentModel = msg.message.model || currentModel;
             }
 
             if (msg.type === 'result') {
               const contextWindow = msg.modelUsage?.[currentModel]?.contextWindow;
-              if (currentInputTokens > 0 || currentOutputTokens > 0 || contextWindow) {
-                sink.emit({
-                  type: 'usage',
-                  usage: {
-                    inputTokens: currentInputTokens,
-                    outputTokens: currentOutputTokens,
-                    ...(typeof contextWindow === 'number' ? { contextWindow } : {}),
-                  },
-                });
+              if (msg.usage || messageUsage.size || contextWindow) {
+                const samples = msg.usage ? [msg.usage] : [...messageUsage.values()];
+                const usage = {};
+                for (const [source, target] of Object.entries({
+                  input_tokens: 'inputTokens', output_tokens: 'outputTokens',
+                  cache_read_input_tokens: 'cacheReadTokens', cache_creation_input_tokens: 'cacheWriteTokens',
+                })) {
+                  if (samples.length && samples.every(sample => Number.isSafeInteger(sample[source]) && sample[source] >= 0)) {
+                    usage[target] = samples.reduce((total, sample) => total + sample[source], 0);
+                  }
+                }
+                if (Number.isSafeInteger(contextWindow) && contextWindow > 0) usage.contextWindow = contextWindow;
+                if (Object.keys(usage).length) sink.emit({ type: 'usage', usage });
               }
               if (msg.is_error) {
                 throw new Error(msg.result || msg.errors?.join('\n') || 'Claude execution failed');
@@ -456,12 +454,15 @@ export function createClaudeDriver(options = {}) {
         return { done: Promise.reject(error) };
       }
 
-      proc.writeLine({
+      const sent = proc.writeLine({
         type: 'user',
         message: { role: 'user', content: buildClaudeUserContent(input.prompt, input.attachments) },
         parent_tool_use_id: null,
         session_id: '',
       });
+      if (!sent) proc.fail(Object.assign(new Error('Failed to write Claude user message'), {
+        code: 'EXTERNAL_WRITE_FAILED', phase: 'admission',
+      }));
 
       return {
         done: proc.done.finally(cleanupMcpFile),

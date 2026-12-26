@@ -96,7 +96,7 @@ export function stopProcess(child) {
  * @param {(message: any, helpers: { writeLine: (v: unknown) => void; rpc: (method: string, params?: any) => Promise<any>; complete: () => void; fail: (err: unknown) => void }) => Promise<void> | void} options.onMessage
  */
 export function spawnJsonLineProcess(options) {
-  const { binary, args, cwd, env, signal, onMessage } = options;
+  const { binary, args, cwd, env, signal, onMessage, control } = options;
   if (signal?.aborted) {
     const err = new DOMException('External CLI turn aborted', 'AbortError');
     const done = Promise.reject(err);
@@ -127,6 +127,8 @@ export function spawnJsonLineProcess(options) {
   let diagnostic = '';
   let sequence = 0;
   let settled = false;
+  let transportClosed = false;
+  let drainTimer, exitTimer;
   const pending = new Map();
   let resolveDone;
   let rejectDone;
@@ -138,13 +140,37 @@ export function spawnJsonLineProcess(options) {
 
   const lines = createInterface({ input: child.stdout });
 
-  const cleanup = () => {
+  let handlingRequest = false;
+  const armDeadline = (entry) => {
+    if (!entry.phase || entry.received || handlingRequest) return;
+    entry.started = performance.now();
+    entry.timer = setTimeout(() => {
+      const { driver, timeoutMs } = control;
+      const { method, phase } = entry;
+      fail(Object.assign(new Error(`${driver} ${phase} RPC ${method} timed out after ${timeoutMs}ms`), {
+        code: 'EXTERNAL_CONTROL_TIMEOUT', driver, phase, method, timeoutMs,
+      }));
+    }, entry.remaining);
+  };
+
+  const closeTransport = (cause) => {
+    transportClosed = true;
+    for (const [id, entry] of pending) {
+      if (!settled && entry.received) continue;
+      pending.delete(id);
+      clearTimeout(entry.timer);
+      entry.reject(cause ?? Object.assign(new Error(`External CLI process closed before RPC response: ${entry.method}`), {
+        code: 'EXTERNAL_TRANSPORT_CLOSED', method: entry.method, phase: entry.phase,
+      }));
+    }
+  };
+
+  const cleanup = (cause) => {
+    clearTimeout(drainTimer);
+    clearTimeout(exitTimer);
     if (signal) signal.removeEventListener('abort', onAbort);
     lines.close();
-    for (const entry of pending.values()) {
-      entry.reject(new Error('External CLI process closed before RPC response'));
-    }
-    pending.clear();
+    closeTransport(cause);
     stopProcess(child);
   };
 
@@ -158,12 +184,12 @@ export function spawnJsonLineProcess(options) {
   const fail = (error) => {
     if (settled) return;
     settled = true;
-    cleanup();
+    cleanup(error);
     rejectDone(error);
   };
 
   const writeLine = (value) => {
-    if (!settled && child.stdin.writable) {
+    if (!transportClosed && child.stdin.writable) {
       try {
         child.stdin.write(JSON.stringify(value) + '\n');
         return true;
@@ -176,16 +202,22 @@ export function spawnJsonLineProcess(options) {
 
   const rpc = (method, params) =>
     new Promise((resolve, reject) => {
-      if (settled) {
+      if (transportClosed) {
         reject(new Error('External CLI process is already closed'));
         return;
       }
       const id = ++sequence;
-      pending.set(id, { resolve, reject });
+      const phase = control && Object.hasOwn(control.phases, method) ? control.phases[method] : undefined;
+      const entry = { resolve, reject, method, phase, remaining: control?.timeoutMs };
+      pending.set(id, entry);
       if (!writeLine({ jsonrpc: '2.0', id, method, params })) {
         pending.delete(id);
-        reject(new Error(`Failed to write RPC "${method}" to external CLI stdin`));
+        reject(Object.assign(new Error(`Failed to write RPC "${method}" to external CLI stdin`), {
+          code: 'EXTERNAL_WRITE_FAILED', method, phase,
+        }));
+        return;
       }
+      armDeadline(entry);
     });
 
   const onAbort = () => {
@@ -204,14 +236,45 @@ export function spawnJsonLineProcess(options) {
   });
   child.on('error', fail);
   child.stdin.on('error', fail);
-  child.on('close', (code) => {
-    if (!settled) {
-      fail(new Error(diagnostic.trim() || `External CLI process exited with code ${code}`));
-    }
-  });
+  lines.on('error', fail);
 
   const helpers = { writeLine, rpc, complete, fail };
   let messageChain = Promise.resolve();
+
+  const boundDrain = () => {
+    drainTimer ??= setTimeout(() => {
+      fail(Object.assign(new Error('External CLI transport drain timed out after 15000ms'), {
+        code: 'EXTERNAL_DRAIN_TIMEOUT', phase: 'drain', timeoutMs: 15_000,
+      }));
+    }, 15_000);
+  };
+  const missingTerminal = () => {
+    const reason = child.signalCode ? `exited on signal ${child.signalCode}`
+      : child.exitCode !== null ? `exited with code ${child.exitCode}` : 'closed stdout before completion';
+    fail(Object.assign(new Error(diagnostic.trim() || `External CLI process ${reason}`), {
+      code: 'EXTERNAL_MISSING_TERMINAL', exitCode: child.exitCode, signal: child.signalCode,
+    }));
+  };
+  const drain = () => {
+    if (transportClosed) return;
+    closeTransport();
+    boundDrain();
+    messageChain.then(() => {
+      if (settled) return;
+      exitTimer = setTimeout(missingTerminal, child.exitCode !== null || child.signalCode ? 0 : 100);
+    });
+  };
+  child.once('exit', () => {
+    if (settled) return;
+    if (process.platform !== 'win32' && child.pid) {
+      try { process.kill(-child.pid, 'SIGKILL'); } catch (error) {
+        if (error.code !== 'ESRCH') return fail(error);
+      }
+    }
+    boundDrain();
+  });
+  child.stdout.once('end', drain);
+  child.once('close', drain);
 
   lines.on('line', (line) => {
     if (settled || !line.trim()) return;
@@ -219,20 +282,43 @@ export function spawnJsonLineProcess(options) {
     try {
       msg = JSON.parse(line);
     } catch {
-      fail(new Error(`External CLI emitted invalid JSON: ${line.slice(0, 200)}`));
+      fail(Object.assign(new Error('External CLI emitted invalid JSON'), { code: 'EXTERNAL_INVALID_JSON' }));
       return;
     }
-    if (!msg.method && msg.id !== undefined && pending.has(msg.id)) {
+    if (!msg?.method && msg?.id !== undefined && pending.has(msg.id)) {
       const entry = pending.get(msg.id);
-      pending.delete(msg.id);
-      if (msg.error) entry.reject(new Error(msg.error.message || 'RPC error'));
-      else entry.resolve(msg.result);
+      if (entry.received) return;
+      entry.received = true;
+      clearTimeout(entry.timer);
+      entry.timer = undefined;
+      const deliver = () => {
+        if (!pending.delete(msg.id)) return;
+        if (msg.error) entry.reject(Object.assign(new Error(msg.error.message || 'RPC error'), {
+          code: 'EXTERNAL_RPC_ERROR', rpcCode: msg.error.code, method: entry.method, phase: entry.phase,
+        }));
+        else entry.resolve(msg.result);
+      };
+      if (options.orderedResponses?.includes(entry.method)) messageChain = messageChain.then(deliver);
+      else deliver();
       return;
     }
+    const context = options.captureMessageContext?.();
     messageChain = messageChain
-      .then(() => {
+      .then(async () => {
         if (settled) return;
-        return onMessage(msg, helpers);
+        if (!control || !msg?.method || msg.id === undefined) return onMessage(msg, helpers, context);
+        handlingRequest = true;
+        for (const entry of pending.values()) {
+          if (!entry.timer) continue;
+          clearTimeout(entry.timer);
+          entry.remaining -= performance.now() - entry.started;
+        }
+        try {
+          await onMessage(msg, helpers, context);
+        } finally {
+          handlingRequest = false;
+          for (const entry of pending.values()) armDeadline(entry);
+        }
       })
       .catch(fail);
   });
@@ -244,6 +330,6 @@ export function spawnJsonLineProcess(options) {
     rpc,
     complete,
     fail,
-    stop: cleanup,
+    stop: onAbort,
   };
 }

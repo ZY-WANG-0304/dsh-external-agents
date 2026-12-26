@@ -21,10 +21,12 @@
  */
 
 import assert from 'node:assert/strict';
+import { checkDriverTurn } from '../packages/dsh-hybrid-agent-loop/src/driver-v1.mjs';
 import { execFileSync, spawn } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { createInterface } from 'node:readline';
 import test from 'node:test';
 import { Context } from '@deepseek-ai/cordis';
@@ -254,6 +256,213 @@ async function bootTestHarness(workspaceDir, sessionsDir, { withRegistry = true,
 
   return { ctx, mockNative };
 }
+
+const routeSelection = provider => ({ provider, model: provider === 'mock-native' ? 'mock-native-1' : 'default' });
+
+for (const live of process.env.DSH_SEMANTIC_LIVE === '1' ? [false, true] : [false]) {
+  test(`semantic continuity: switch, reload, fork and isolation (${live ? 'real Codex and Claude' : 'recorded prompts'})`, async t => {
+    const root = mkdtempSync(join(tmpdir(), 'semantic-'));
+    const { ctx, mockNative } = await bootTestHarness(root, join(root, 'sessions'));
+    t.after(async () => { await ctx.fiber.dispose(); rmSync(root, { recursive: true, force: true }); });
+    const calls = [];
+    const codex = live && (await import('../packages/dsh-external-agent-providers/src/drivers/codex.mjs')).createCodexDriver();
+    const claude = live && (await import('../packages/dsh-external-agent-providers/src/drivers/claude.mjs')).createClaudeDriver();
+    const runLive = (driver, input, sink) => driver.startTurn({ ...input, cwd: root, permission: 'readOnly',
+      signal: AbortSignal.any([input.signal, AbortSignal.timeout(90000)]) },
+    { emit: sink.emit, request: async () => ({ kind: 'approval', allow: false }) });
+    let secondPrompt;
+    ctx.externalAgents.registerDriver({
+      contractVersion: 1, id: 'second', provider: { id: 'second', displayName: 'Second' },
+      startTurn(input, sink) {
+        secondPrompt = input.prompt;
+        if (live) return runLive(claude, input, sink);
+        sink.emit({ type: 'text_delta', text: 'Python' });
+        return { done: Promise.resolve() };
+      },
+    });
+    let simulateMissing = false;
+    ctx.externalAgents.registerDriver({
+      contractVersion: 1, id: 'semantic', provider: { id: 'semantic', displayName: 'Semantic' },
+      capabilities: { fork: true, forkAtTurn: true, permissions: ['default', 'readOnly'] },
+      startTurn(input, sink) {
+        calls.push(input);
+        if (live) return runLive(codex, { ...input,
+          externalSessionId: simulateMissing && input.externalSessionId ? crypto.randomUUID() : input.externalSessionId,
+        }, sink);
+        sink.emit({ type: 'session_bound', sessionId: input.externalSessionId ?? (input.forkFromSessionId ? 'child' : 'parent'), turnId: `T${calls.length}` });
+        sink.emit({ type: 'text_delta', text: 'OK' });
+        return { done: Promise.resolve() };
+      },
+    }, { discoverOnStart: false });
+    const ask = async (agent, provider, text) => {
+      agent.model.select(routeSelection(provider));
+      agent.followup(userTextMessage(text));
+      await agent.whenIdle();
+      const reason = agent.session.snapshotEvents().at(-1).data.reason;
+      assert.equal(reason.kind, 'completed', JSON.stringify(reason));
+      return agent.session.deriveMessages().filter(message => message.role === 'assistant').at(-1).content
+        .filter(block => block.type === 'text').map(block => block.text).join('').trim();
+    };
+    const parent = await ctx.agents.create({ sessionId: 'semantic-parent', meta: { cwd: root }, agentOptions: routeSelection('semantic') });
+    await ask(parent.agent, 'semantic', 'No tools. Project Alpha71 uses Python. Keep code LIME82. Reply OK only.');
+    const original = readCliBinding(parent.agent.session);
+    const recalled = await ask(parent.agent, 'second', 'No tools. Rename project to Beta39. Replace language with Rust. Output only the original programming language.');
+    assert.match(secondPrompt, /Alpha71.*Python.*LIME82.*Beta39.*Rust/s);
+    if (!live) assert.equal(recalled, 'Python');
+    await ask(parent.agent, 'mock-native', 'No dependencies.');
+    const boundary = parent.agent.session.snapshotEvents().at(-1).seq;
+    await parent.dispose();
+    const restored = await ctx.agents.resume({ resumeSessionId: 'semantic-parent' });
+    const query = 'No tools. Output only current project|language|code|dependencies (none if forbidden), no spaces.';
+    const resumed = await ask(restored.agent, 'semantic', query);
+    await ask(restored.agent, 'semantic', 'No tools. Rename project to Future55. Reply OK only.');
+    const data = await restored.agent.session.readonlyView().fork('semantic-child', { at: boundary });
+    const child = await ctx.agents.createFromData(data, { mode: 'create', agentOptions: routeSelection('semantic') });
+    const branch = await ask(child.agent, 'semantic', query);
+    await ask(child.agent, 'semantic', 'No tools. Rename project to Child44. Reply OK only.');
+    const final = await ask(restored.agent, 'semantic', query);
+    assert.match(JSON.stringify(mockNative.requests[0].messages), /Alpha71.*LIME82.*Beta39/s);
+    assert.doesNotMatch(JSON.stringify(child.agent.session.deriveMessages()), /Future55/);
+    assert.doesNotMatch(JSON.stringify(restored.agent.session.deriveMessages()), /Child44/);
+    assert.equal(calls[1].externalSessionId, original.externalSessionId);
+    assert.equal(calls[3].forkFromSessionId, original.externalSessionId);
+    assert.equal(calls[3].forkAtTurnId, original.externalTurnId);
+    assert.notEqual(calls[4].externalSessionId, original.externalSessionId);
+    assert.equal(calls[5].externalSessionId, original.externalSessionId);
+    for (const { prompt } of [calls[1], calls[3]]) {
+      if (live) {
+        assert.match(prompt, /Beta39.*Rust.*No dependencies.*current project/s);
+        if (recalled) assert.ok(prompt.includes(`Assistant: ${recalled}`));
+      } else {
+        assert.deepEqual(prompt.match(/Alpha71|LIME82|Beta39|Rust|Python|No dependencies|Future55|current project/g), ['Beta39', 'Rust', 'Python', 'No dependencies', 'current project']);
+      }
+    }
+    assert.doesNotMatch(calls[5].prompt, /Child44|Beta39|Alpha71|Future55/);
+    if (live) {
+      simulateMissing = true;
+      const rebuilt = await ask(restored.agent, 'semantic', query);
+      assert.equal(calls.length, 8);
+      assert.equal(calls[7].externalSessionId, undefined);
+      assert.match(calls[7].prompt, /Alpha71.*LIME82.*Beta39.*Rust.*Future55/s);
+      assert.doesNotMatch(calls[7].prompt, /Child44/);
+      assert.notEqual(readCliBinding(restored.agent.session).externalSessionId, original.externalSessionId);
+      t.diagnostic(JSON.stringify({ recalled, resumed, branch, final, rebuilt }));
+    }
+    await child.dispose();
+    await restored.dispose();
+  });
+}
+
+for (const [first, next] of [['alpha', 'beta'], ['alpha', 'mock-native'], ['mock-native', 'alpha']]) {
+  for (const method of ['inject', 'steer']) {
+    test(`turn route: ${first} to ${next} with ${method}`, async t => {
+      const root = mkdtempSync(join(tmpdir(), 'turn-route-'));
+      const { ctx, mockNative } = await bootTestHarness(root, join(root, 'sessions'));
+      t.after(async () => { await ctx.fiber.dispose(); rmSync(root, { recursive: true, force: true }); });
+      const calls = [], contexts = [], selections = [];
+      ctx.on('agent/pre-step', ({ modelSelection }, nextStep) => {
+        selections.push(modelSelection.provider);
+        return nextStep();
+      });
+      for (const id of ['alpha', 'beta']) {
+        ctx.externalAgents.registerDriver(createMockDriver({ id, providerId: id, displayName: id,
+          onTurn({ output }) { calls.push(id); output('assistant', 'OK'); },
+        }));
+      }
+      ctx.externalAgents.registerTurnContributor({ id: 'route-observer', prepare(info) {
+        contexts.push(info.modelSelection?.provider);
+      } });
+      const { agent } = await ctx.agents.create({ sessionId: 'route', meta: { cwd: root }, agentOptions: routeSelection(first) });
+      let switched = false;
+      ctx.on('agent/turn-stopping', () => {
+        if (switched) return;
+        switched = true;
+        agent.model.select(routeSelection(next));
+        agent[method](userTextMessage('B'));
+        agent.followup(userTextMessage('C'));
+      });
+      agent.followup(userTextMessage('A'));
+      await agent.whenIdle();
+      const events = agent.session.snapshotEvents();
+      const expected = [first, first, next];
+      assert.deepEqual(events.filter(event => event.type === 'step/start').map(event => event.data.turn), [1, 1, 2]);
+      assert.deepEqual(selections, expected);
+      assert.deepEqual(events.filter(event => event.type === 'request/context').map(event => event.data.provider), [first, next]);
+      assert.deepEqual(events.filter(event => event.type === 'turn/end').map(event => event.data.reason.kind), ['completed', 'completed']);
+      assert.deepEqual(calls, expected.filter(provider => provider !== 'mock-native'));
+      assert.deepEqual(contexts, calls);
+      assert.equal(mockNative.requests.length, 3 - calls.length);
+      assert.equal(agent.model.current().provider, next);
+    });
+  }
+}
+
+if (process.env.YI_DRIVER_DIR) test('independent Yi v1: register, run, resume and unload', async t => {
+  const dir = process.env.YI_DRIVER_DIR;
+  const manifest = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'));
+  assert.equal(manifest.name, 'dsh-external-agent-yi');
+  const plugin = await import(pathToFileURL(join(dir, manifest.main)));
+  const root = mkdtempSync(join(tmpdir(), 'yi-integration-'));
+  const { ctx } = await bootTestHarness(root, join(root, 'sessions'));
+  t.after(async () => { await ctx.fiber.dispose(); rmSync(root, { recursive: true, force: true }); });
+  const binaryPath = join(root, 'yi-agent');
+  const modelsPath = join(root, 'models.json');
+  writeFileSync(modelsPath, JSON.stringify({ models: [{ name: 'probe' }] }));
+  writeFileSync(binaryPath, `#!/usr/bin/env node
+const { createInterface } = require('node:readline');
+let route;
+const send = value => console.log(JSON.stringify({ jsonrpc: '2.0', ...value }));
+createInterface({ input: process.stdin }).on('line', line => {
+  const { id, method, params } = JSON.parse(line);
+  if (id === undefined) return;
+  if (method === 'thread/start') route = 'fresh';
+  if (method === 'thread/resume') route = 'resume:' + params.threadId;
+  send({ id, result: { thread_id: 'yi-thread' } });
+  if (method === 'turn/start') {
+    require('node:fs').appendFileSync(${JSON.stringify(join(root, 'yi-inputs.jsonl'))}, JSON.stringify(params.input) + '\\n');
+    send({ method: 'item/started', params: { item: { type: 'agentMessage', id: 'reply', text: route } } });
+    send({ method: 'turn/completed', params: { status: 'completed' } });
+  }
+});
+`, { mode: 0o755 });
+  const load = () => ctx.plugin(plugin, { binaryPath, modelsPath, discoverOnStart: false });
+  const fiber = load();
+  await fiber.await();
+  const provider = 'local-yi-agent';
+  const driver = ctx.externalAgents.getDriverByProvider(provider);
+  assert.equal(driver.contractVersion, 1);
+  assert.equal(driver.getBinaryPath(), binaryPath);
+  assert.equal(driver.capabilities.mcpServers, false);
+  assert.equal(ctx.externalAgents.resolveModel(provider, 'probe').id, 'probe');
+  const events = await checkDriverTurn(driver, {
+    cwd: root, model: 'probe', prompt: 'check', permission: 'default', planMode: false,
+    attachments: [], env: {}, mcpServers: {}, signal: new AbortController().signal,
+  }, { emit() {}, request: async () => ({ kind: 'approval', allow: false }) });
+  assert.ok(events.some(event => event.type === 'text_delta' && event.text === 'fresh'));
+  const { agent } = await ctx.agents.create({ sessionId: 'yi-probe', meta: { cwd: root }, agentOptions: { provider, model: 'probe' } });
+  for (const text of ['A', 'B']) {
+    agent.followup(userTextMessage(text));
+    await agent.whenIdle();
+    assert.equal(agent.session.snapshotEvents().at(-1).data.reason.kind, 'completed');
+  }
+  const replies = agent.session.deriveMessages().filter(message => message.role === 'assistant');
+  assert.deepEqual(replies.map(message => message.content[0].text), ['fresh', 'resume:yi-thread']);
+  agent.model.select(routeSelection('mock-native'));
+  agent.followup(userTextMessage(`BEGIN83${'x'.repeat(60000)}END83`));
+  await agent.whenIdle();
+  agent.model.select({ provider, model: 'probe' });
+  agent.followup(userTextMessage('CHECK84'));
+  await agent.whenIdle();
+  const inputs = readFileSync(join(root, 'yi-inputs.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line));
+  assert.equal(inputs.length, 4);
+  const prompt = inputs.at(-1)[0].text;
+  assert.match(prompt, /BEGIN83.*truncated.*END83.*CHECK84/s);
+  assert.doesNotMatch(prompt, /dsh_session_history|User: A\b|User: B\b/);
+  await fiber.dispose();
+  assert.equal(ctx.externalAgents.isExternalProvider(provider), false);
+  await load().await();
+  assert.equal(ctx.externalAgents.isExternalProvider(provider), true);
+});
 
 test('DSH full Cordis runtime: external CLI turn, approval, V4 JSONL reload, provider switch, and optional turn rollback', async () => {
   assert.equal(CLI_BINDING_RECORD_TYPE, 'plugin:dsh-external-agents/cli-binding');
@@ -1109,6 +1318,191 @@ async function queryMcpStdio(serverConfig, call) {
   }
 }
 
+for (const enabled of [false, true]) {
+  test(`semantic delivery: history hint matches actual MCP catalog (enabled=${enabled})`, async t => {
+    const root = mkdtempSync(join(tmpdir(), 'history-bridge-'));
+    const { ctx } = await bootTestHarness(root, join(root, 'sessions'));
+    t.after(async () => { await ctx.fiber.dispose(); rmSync(root, { recursive: true, force: true }); });
+    ctx.tools.register({ name: 'probe_ping', description: 'Probe', parameters: { type: 'object', properties: {} },
+      output: { schema: { type: 'string' }, render: (_, text) => [{ type: 'text', text }] }, execute: async () => 'pong' });
+    const name = 'dsh_session_history';
+    if (!enabled) ctx.externalHostBridge.config.excludeTools = [name];
+    let prompt, response;
+    ctx.externalAgents.registerDriver(createMockDriver({ id: 'probe', providerId: 'probe', displayName: 'Probe',
+      capabilities: { systemPromptAppend: true }, async onTurn({ text, mcpServers, output }) {
+        prompt = text;
+        const range = /fromSeq=(\d+) toSeq=(\d+)/.exec(text);
+        response = await queryMcpStdio(mcpServers.dsh_host, enabled && range ? { name, args: {
+          fromSeq: Number(range[1]), toSeq: Number(range[2]), maxChars: 64000 } } : null);
+        output('assistant', 'OK');
+      } }));
+    const { agent } = await ctx.agents.create({ sessionId: 'history-mcp', meta: { cwd: root }, agentOptions: routeSelection('mock-native') });
+    agent.followup(userTextMessage(`${'a'.repeat(32000)}MIDDLE85${'b'.repeat(26000)}`));
+    await agent.whenIdle();
+    agent.model.select(routeSelection('probe'));
+    agent.followup(userTextMessage('NOW86'));
+    await agent.whenIdle();
+    assert.ok(response.tools.some(tool => tool.name === 'probe_ping'));
+    assert.equal(response.tools.some(tool => tool.name === name), enabled);
+    assert.match(prompt, /truncated/);
+    assert.doesNotMatch(prompt, /MIDDLE85/);
+    assert.equal(prompt.includes(name), enabled);
+    if (enabled) {
+      assert.match(response.callResult.content[0].text, /MIDDLE85/);
+      assert.doesNotMatch(response.callResult.content[0].text, /NOW86/);
+    }
+  });
+}
+
+test('external attempt: pending approval is cancelled inside its turn on driver failure', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'bridge-approval-'));
+  const { ctx } = await bootTestHarness(root, join(root, 'sessions'));
+  t.after(async () => { await ctx.fiber.dispose(); rmSync(root, { recursive: true, force: true }); });
+  const ready = Promise.withResolvers(), answer = Promise.withResolvers();
+  ctx.on('approval/request', () => { ready.resolve(); return answer.promise; });
+  let pending;
+  ctx.externalAgents.registerDriver(createMockDriver({ id: 'probe', providerId: 'probe', displayName: 'Probe',
+    async onTurn({ sink }) {
+      pending = sink.request({ kind: 'approval', toolName: 'probe' });
+      await ready.promise;
+      throw new Error('driver exited');
+    },
+  }));
+  const { agent } = await ctx.agents.create({ sessionId: 'approval', meta: { cwd: root }, agentOptions: { provider: 'probe', model: 'default' } });
+  agent.followup(userTextMessage('A'));
+  await agent.whenIdle();
+  answer.resolve('allowed-once');
+  assert.equal((await pending).allow, false);
+  const events = agent.session.snapshotEvents();
+  assert.equal(events.find(event => event.type === 'approval/decided').data.outcome, 'cancelled');
+  assert.equal(events.at(-1).type, 'turn/end');
+});
+
+test('external attempt: driver exit cancels and drains an in-flight host tool', { timeout: 5000 }, async t => {
+  const root = mkdtempSync(join(tmpdir(), 'bridge-pending-'));
+  const { ctx } = await bootTestHarness(root, join(root, 'sessions'));
+  t.after(async () => { await ctx.fiber.dispose(); rmSync(root, { recursive: true, force: true }); });
+  const ready = Promise.withResolvers();
+  let finished = false, request;
+  ctx.tools.register({
+    name: 'probe_pending', description: 'Probe', parameters: { type: 'object', properties: {} },
+    output: { schema: { type: 'string' }, render: (_, text) => [{ type: 'text', text }] },
+    execute: async (_, execution) => {
+      ready.resolve();
+      await new Promise(resolve => execution.signal.addEventListener('abort', resolve, { once: true }));
+      await new Promise(resolve => setImmediate(resolve));
+      finished = true;
+      return 'stopped';
+    },
+  });
+  ctx.externalAgents.registerDriver(createMockDriver({ id: 'probe', providerId: 'probe', displayName: 'Probe',
+    async onTurn({ mcpServers }) {
+      request = queryMcpStdio(mcpServers.dsh_host, { name: 'probe_pending' });
+      await ready.promise;
+      throw new Error('driver exited');
+    },
+  }));
+  const { agent } = await ctx.agents.create({ sessionId: 'pending', meta: { cwd: root }, agentOptions: { provider: 'probe', model: 'default' } });
+  agent.followup(userTextMessage('A'));
+  await agent.whenIdle();
+  assert.equal(finished, true);
+  await request;
+});
+
+test('host grace: bridge closes before a pending tool drains and guards matching native routes', { timeout: 5000 }, async t => {
+  const root = mkdtempSync(join(tmpdir(), 'bridge-guard-'));
+  const { ctx, mockNative } = await bootTestHarness(root, join(root, 'sessions'));
+  const ready = Promise.withResolvers(), release = Promise.withResolvers();
+  t.after(async () => { release.resolve(); await ctx.fiber.dispose(); rmSync(root, { recursive: true, force: true }); });
+  ctx.tools.register({
+    name: 'probe_guard', description: 'Probe', parameters: { type: 'object', properties: {} },
+    output: { schema: { type: 'string' }, render: (_, text) => [{ type: 'text', text }] },
+    execute: async (_, execution) => { ready.resolve(execution.signal); await release.promise; return 'late'; },
+  });
+  let request;
+  ctx.externalAgents.registerDriver(createMockDriver({ id: 'probe', providerId: 'probe', displayName: 'Probe',
+    async onTurn({ mcpServers, signal }) {
+      request = queryMcpStdio(mcpServers.dsh_host, { name: 'probe_guard' });
+      await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+    },
+  }));
+  const { agent } = await ctx.agents.create({ sessionId: 'guard', meta: { cwd: root }, agentOptions: routeSelection('probe') });
+  agent.followup(userTextMessage('A'));
+  const toolSignal = await ready.promise;
+  assert.equal(ctx.externalHostBridge.openClosers.size, 1);
+  agent.cancel({ kind: 'user' });
+  await request;
+  assert.equal(toolSignal.aborted, true);
+  assert.equal(ctx.externalHostBridge.openClosers.size, 0);
+  const peer = await ctx.agents.create({ sessionId: 'same', meta: { cwd: root }, agentOptions: routeSelection('mock-native') });
+  peer.agent.followup(userTextMessage('B'));
+  await peer.agent.whenIdle();
+  assert.match(peer.agent.session.snapshotEvents().at(-1).data.reason.error.message, /host operation/);
+  assert.equal(mockNative.requests.length, 0);
+  const other = await ctx.agents.create({ sessionId: 'other', meta: { cwd: tmpdir() }, agentOptions: routeSelection('mock-native') });
+  other.agent.followup(userTextMessage('C'));
+  await other.agent.whenIdle();
+  assert.equal(mockNative.requests.length, 1);
+  release.resolve();
+  await agent.whenIdle();
+  assert.equal(ctx.externalAgents.unfinishedHostWork.size, 0);
+});
+
+test('external attempt: failed preparation does not suppress required context on resume', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'bridge-guidance-'));
+  const { ctx } = await bootTestHarness(root, join(root, 'sessions'));
+  t.after(async () => { await ctx.fiber.dispose(); rmSync(root, { recursive: true, force: true }); });
+  const calls = [];
+  ctx.externalAgents.registerDriver(createMockDriver({ id: 'probe', providerId: 'probe', displayName: 'Probe',
+    async onTurn({ text, bind }) { calls.push(text); bind('thread'); },
+  }));
+  const { agent } = await ctx.agents.create({ sessionId: 'guidance', meta: { cwd: root }, agentOptions: { provider: 'probe', model: 'default' } });
+  const send = async text => { agent.followup(userTextMessage(text)); await agent.whenIdle(); };
+  await send('A');
+  ctx.systemPrompt.context({ name: 'required-probe', order: 1, required: true, text: 'REQUIRED_MARKER' });
+  const dispose = ctx.externalAgents.registerTurnContributor({ prepare() { throw new Error('later failure'); } });
+  await send('B');
+  dispose();
+  await send('C');
+  assert.equal(calls.length, 3);
+  assert.match(calls[1], /REQUIRED_MARKER[\s\S]*B$/);
+  assert.equal(calls[2], 'C');
+});
+
+test('external admission: required runtime context and concluding host tool with deferred input', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'bridge-terminal-'));
+  const { ctx } = await bootTestHarness(root, join(root, 'sessions'));
+  t.after(async () => { await ctx.fiber.dispose(); rmSync(root, { recursive: true, force: true }); });
+  ctx.systemPrompt.context({ name: 'required-probe', order: 1, required: true, text: 'REQUIRED_MARKER' });
+  ctx.tools.register({
+    name: 'probe_ping', description: 'Probe', parameters: { type: 'object', properties: {} },
+    output: { schema: { type: 'string' }, render: (_, text) => [{ type: 'text', text }] },
+    execute: async (_, execution) => {
+      execution.deferContext(userTextMessage('DEFERRED_MARKER'));
+      execution.concludeTurn();
+      return 'pong';
+    },
+  });
+  const calls = [];
+  ctx.externalAgents.registerDriver(createMockDriver({ id: 'probe', providerId: 'probe', displayName: 'Probe',
+    async onTurn({ mcpServers, text, bind, signal, output }) {
+      calls.push({ text, signal });
+      bind('thread');
+      if (calls.length === 1) await queryMcpStdio(mcpServers.dsh_host, { name: 'probe_ping' });
+      output('assistant', calls.length === 1 ? 'stale-output' : 'ok');
+    },
+  }));
+  const { agent } = await ctx.agents.create({ sessionId: 'terminal', meta: { cwd: root }, agentOptions: { provider: 'probe', model: 'default' } });
+  agent.followup(userTextMessage('A'));
+  await agent.whenIdle();
+  assert.match(calls[0].text, /REQUIRED_MARKER/);
+  assert.equal(calls[0].signal.aborted, true);
+  assert.equal(calls.length, 2);
+  assert.match(calls[1].text, /DEFERRED_MARKER/);
+  assert.doesNotMatch(JSON.stringify(agent.session.snapshotEvents()), /stale-output/);
+  assert.equal(agent.session.snapshotEvents().at(-1).data.reason.kind, 'completed');
+});
+
 test('dsh_host dynamically bridges Preset/custom tools, skips minimal preset, executes via ctx.tools with single approval, deduplicates <dsh-host-environment>, and passes Plan mode', async () => {
   const root = mkdtempSync(join(tmpdir(), 'dsh-host-bridge-it-'));
   const workspaceDir = join(root, 'workspace');
@@ -1599,7 +1993,7 @@ test('Native fork routing: forkAtTurn truncates mid-session rewind, tip-only for
             // Emit session_bound before failing (simulating thread/fork ok -> turn/start fail)
             // to verify no orphan binding is persisted before fallback.
             sink.emit({ type: 'session_bound', sessionId: 'codex-orphan-failed-fork' });
-            return { done: Promise.reject(new Error('Simulated missing external thread')) };
+            return { done: Promise.reject(Object.assign(new Error('Simulated missing external thread'), { code: 'EXTERNAL_FORK_UNAVAILABLE' })) };
           }
           const sessionId = input.externalSessionId || `codex-th-${++codexThreadSeq}`;
           const turnId = `codex-turn-${++codexTurnSeq}`;

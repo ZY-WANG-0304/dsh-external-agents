@@ -1,31 +1,34 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { setImmediate as tick } from 'node:timers/promises';
+import { setImmediate as tick, setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
 import { Context } from '@deepseek-ai/cordis';
 import AgentRegistry from '@deepseek-ai/dsh-agent';
 import LlmRuntime, { createUserMessage } from '@deepseek-ai/dsh-llm';
 import SessionStore, { Session } from '@deepseek-ai/dsh-session-store';
-import * as Jsonl from '@deepseek-ai/dsh-session-persistence-jsonl';
+const Persistence = process.env.DSH_TEST_SQLITE === '1'
+  ? await import('@deepseek-ai/dsh-session-persistence-sqlite')
+  : await import('@deepseek-ai/dsh-session-persistence-jsonl');
 import SessionData from '@deepseek-ai/dsh-session-data-persisted';
 import Projections from '@deepseek-ai/dsh-session-projection';
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
 import Tools from '@deepseek-ai/dsh-tools';
+import TokenMeter from '@deepseek-ai/dsh-token-meter';
 import * as NativeRegistry from '@deepseek-ai/dsh-tool-registry-native';
 import Hybrid from '../packages/dsh-hybrid-agent-loop/src/index.mjs';
+import { createCodexDriver } from '../packages/dsh-external-agent-providers/src/drivers/codex.mjs';
+import { executionHost } from '../packages/dsh-hybrid-agent-loop/src/compatibility.mjs';
+import { resolveBindingWatermarkSeq } from '../packages/dsh-hybrid-agent-loop/src/binding-store.mjs';
+import { readCliBinding, buildHandoffSummary } from '../packages/dsh-hybrid-agent-loop/src/external-driver.mjs';
+import { executeSessionHistoryTool } from '../packages/dsh-external-host-bridge/src/session-history-tool.mjs';
 
 const user = text => createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } });
 
-async function harness(t, startTurn, steer = true) {
-  const root = mkdtempSync(join(tmpdir(), 'hybrid-rc1-'));
+async function probeContext(root, startTurn, steer, capabilities) {
   const ctx = new Context();
-  t.after(async () => {
-    await ctx.fiber.dispose();
-    rmSync(root, { recursive: true, force: true });
-  });
-  await ctx.plugin(Jsonl, { root: join(root, 'sessions') });
+  await ctx.plugin(Persistence, { root: join(root, 'sessions') });
   for (const service of [LlmRuntime, SessionStore, SessionData, Projections, SystemPrompt,
     Tools, NativeRegistry, AgentRegistry, Hybrid]) await ctx.plugin(service, {});
   ctx.externalAgents.registerDriver({
@@ -34,15 +37,1034 @@ async function harness(t, startTurn, steer = true) {
     provider: { id: 'probe', displayName: 'Probe' },
     ui: { shortLabel: 'Probe', iconKey: 'probe', order: 1 },
     initialModels: [{ id: 'default', name: 'Default' }],
-    capabilities: { resume: true, steer, permissions: ['default'] },
+    capabilities: { resume: true, steer, permissions: ['default'], ...capabilities },
     isAvailable: () => true,
     startTurn,
+  });
+  return ctx;
+}
+
+async function harness(t, startTurn, steer = true, capabilities = {}) {
+  const root = mkdtempSync(join(tmpdir(), 'hybrid-rc1-'));
+  const ctx = await probeContext(root, startTurn, steer, capabilities);
+  t.after(async () => {
+    await ctx.fiber.dispose();
+    rmSync(root, { recursive: true, force: true });
   });
   const handle = await ctx.agents.create({
     sessionId: 'probe-session', agentOptions: { provider: 'probe', model: 'default' }, meta: { cwd: root },
   });
   return { ctx, handle, agent: handle.agent };
 }
+
+for (const [label, invalid] of Object.entries({ missing: undefined, empty: {}, scalar: { done: 42 }, async: Promise.resolve({}) })) {
+  test(`driver v1: invalid handle (${label}) never confirms delivery`, async t => {
+    let signal;
+    const { agent } = await harness(t, (input, sink) => {
+      signal = input.signal;
+      sink.emit({ type: 'session_bound', sessionId: 'S' });
+      return invalid;
+    });
+    agent.followup(user('UNCONFIRMED'));
+    await agent.whenIdle();
+    assert.equal(agent.session.snapshotEvents().at(-1).data.reason.kind, 'error');
+    assert.equal(readCliBinding(agent.session).unconfirmed, true);
+    assert.equal(readCliBinding(agent.session).syncedUpToSeq, -1);
+    assert.equal(signal.aborted, true);
+  });
+}
+
+test('driver v1: explicit effort opt-out overrides stale selection in input and binding', async t => {
+  let received;
+  const { agent } = await harness(t, (input, sink) => {
+    received = input;
+    sink.emit({ type: 'session_bound', sessionId: 'S' });
+    return { done: Promise.resolve() };
+  }, false, { reasoningEffort: false });
+  agent.model.select({ provider: 'probe', model: 'default', reasoningEffort: 'high' });
+  assert.equal(agent.model.current().reasoningEffort, 'high');
+  agent.followup(user('CHECK'));
+  await agent.whenIdle();
+  assert.equal(received.reasoningEffort, undefined);
+  assert.equal(readCliBinding(agent.session).reasoning, '');
+});
+
+test('driver v1: registration validates capabilities before publishing a route', async t => {
+  const { ctx } = await harness(t, () => Promise.resolve());
+  const driver = {
+    contractVersion: 1, id: 'contract', provider: { id: 'contract', displayName: 'Contract' },
+    startTurn: () => Promise.resolve(), initialModels: [{ id: 'example', reasoningEfforts: ['high'] }],
+  };
+  for (const capabilities of [{ forkAtTurn: true }, { steer: 'false' }, { permissions: ['root'] },
+    { inputModalities: ['file'] }, { permissions: [] }, { resume: 1 }]) {
+    assert.throws(() => ctx.externalAgents.registerDriver({ ...driver, capabilities }), /capabilities/);
+    assert.equal(ctx.externalAgents.isExternalProvider('contract'), false);
+  }
+  ctx.externalAgents.registerDriver({ ...driver, capabilities: { reasoningEffort: false } });
+  assert.equal(ctx.externalAgents.resolveModel('contract', 'example').reasoning, undefined);
+});
+
+for (const action of ['cancel', 'continue']) {
+  test('turn route: pending provider survives ' + action + ' and reload', async t => {
+    const ready = Promise.withResolvers(), done = Promise.withResolvers();
+    const calls = [];
+    const { ctx, handle, agent } = await harness(t, (input, sink) => {
+      calls.push('probe');
+      sink.emit({ type: 'text_delta', text: 'answer' });
+      ready.resolve();
+      return { done: done.promise, steer() { calls.push('live'); return true; } };
+    });
+    ctx.externalAgents.registerDriver({ contractVersion: 1, id: 'other', provider: { id: 'other', displayName: 'Other' },
+      initialModels: [{ id: 'default', name: 'Default' }], startTurn() {
+        calls.push('other');
+        return { done: Promise.resolve() };
+      } });
+    agent.followup(user('A'));
+    await ready.promise;
+    agent.model.select({ provider: 'other', model: 'default' });
+    if (action === 'cancel') agent.cancel({ kind: 'user' });
+    else agent.steer(user('B'));
+    await tick();
+    done.resolve();
+    await agent.whenIdle();
+    assert.equal(agent.session.snapshotEvents().at(-1).data.reason.kind, action === 'cancel' ? 'aborted' : 'completed');
+    await handle.dispose();
+    const restored = await ctx.agents.resume({ resumeSessionId: 'probe-session' });
+    restored.agent.followup(user('C'));
+    await restored.agent.whenIdle();
+    assert.deepEqual(calls, action === 'cancel' ? ['probe', 'other'] : ['probe', 'live', 'other']);
+    await restored.dispose();
+  });
+}
+
+test('turn route: same driver may change model between invocations', async t => {
+  const models = [];
+  const { agent, ctx } = await harness(t, input => {
+    models.push(input.model);
+    return { done: Promise.resolve() };
+  });
+  ctx.on('agent/turn-stopping', () => {
+    if (models.length !== 1) return;
+    agent.model.select({ provider: 'probe', model: 'second' });
+    agent.inject(user('B'));
+  });
+  agent.followup(user('A'));
+  await agent.whenIdle();
+  assert.deepEqual(models, [undefined, 'second']);
+});
+
+test('turn route: unloading a driver during preparation prevents dispatch', async t => {
+  const calls = [];
+  const { agent, ctx } = await harness(t, () => { calls.push('probe'); });
+  const unload = ctx.externalAgents.registerDriver({ contractVersion: 1, id: 'other', provider: { id: 'other', displayName: 'Other' },
+    initialModels: [{ id: 'default', name: 'Default' }], startTurn() { calls.push('other'); } });
+  ctx.externalAgents.registerTurnContributor({ prepare() { unload(); } });
+  agent.model.select({ provider: 'other', model: 'default' });
+  agent.followup(user('A'));
+  await agent.whenIdle();
+  assert.deepEqual(calls, []);
+  assert.equal(agent.session.snapshotEvents().at(-1).data.reason.kind, 'error');
+  assert.equal(agent.inbox.nextTurn[0].content[0].text, 'A');
+});
+
+for (const action of ['cancel', 'plan']) {
+  test('2F admission publication: ' + action, async t => {
+    let plan = false;
+    const calls = [];
+    const { ctx, agent } = await harness(t, input => {
+      calls.push(input.planMode);
+      return { done: Promise.resolve() };
+    });
+    ctx.provide('planMode', { selectedActive: () => plan });
+    ctx.on('session/event', (session, event) => {
+      if (session !== agent.session || event.type !== 'step/start') return;
+      if (action === 'cancel') agent.cancel({ kind: 'user' }, { keepInbox: true });
+      else plan = true;
+    });
+    agent.followup(user('A'));
+    await agent.whenIdle();
+    if (action === 'cancel') {
+      assert.deepEqual(calls, []);
+      assert.equal(agent.session.snapshotEvents().at(-1).data.reason.kind, 'aborted');
+    } else {
+      agent.followup(user('B'));
+      await agent.whenIdle();
+      assert.deepEqual(calls, [false, true]);
+    }
+  });
+}
+
+test('2F failure cuts off ACK before abort callbacks', async t => {
+  const ready = Promise.withResolvers(), offered = Promise.withResolvers();
+  const done = Promise.withResolvers(), ack = Promise.withResolvers();
+  const { ctx, agent } = await harness(t, () => {
+    ready.resolve();
+    return { done: done.promise, steer() { offered.resolve(); return ack.promise; } };
+  });
+  ctx.externalAgents.registerTurnContributor({ prepare({ signal }) {
+    signal.addEventListener('abort', () => ack.resolve(true), { once: true });
+  } });
+  agent.followup(user('A'));
+  await ready.promise;
+  agent.steer(user('X'));
+  await offered.promise;
+  done.reject(new Error('driver exited'));
+  await agent.whenIdle();
+  assert.deepEqual(agent.inbox.nextStep.map(message => message.content[0].text), ['X']);
+  assert.equal(agent.session.snapshotEvents().filter(event => event.type === 'user/message').length, 1);
+});
+
+for (const timing of ['send', 'send-cancel', 'cancel-send', 'cancel-on-insert']) {
+  test('2F preparation cleanup wake: ' + timing, async t => {
+    const calls = [];
+    let attempts = 0;
+    const { ctx, agent } = await harness(t, (input, sink) => {
+      calls.push(input.prompt);
+      sink.emit({ type: 'session_bound', sessionId: 'thread' });
+      return { done: Promise.resolve() };
+    });
+    const cancel = () => agent.cancel({ kind: 'user' }, { keepInbox: true });
+    if (timing === 'cancel-on-insert') ctx.on('agent/inbox/inserted', ({ message }) => {
+      if (message.content[0].text === 'B') cancel();
+    });
+    ctx.externalAgents.registerTurnContributor({ prepare() {
+      return () => {
+        if (attempts !== 1) return;
+        if (timing === 'cancel-send') cancel();
+        agent.followup(user('B'));
+        if (timing === 'send-cancel') cancel();
+      };
+    } });
+    ctx.externalAgents.registerTurnContributor({ prepare() {
+      if (++attempts === 1) throw new Error('prepare failed');
+    } });
+    agent.followup(user('A'));
+    await agent.whenIdle();
+    const cancelled = timing === 'send-cancel' || timing === 'cancel-on-insert';
+    assert.deepEqual(calls, cancelled ? [] : ['A', 'B']);
+    assert.deepEqual(agent.inbox.nextTurn.map(message => message.content[0].text), cancelled ? ['A', 'B'] : []);
+  });
+}
+
+test('2F invalid rewrite of valid input preserves the original without automatic retry', async t => {
+  const calls = [];
+  const { ctx, agent } = await harness(t, input => {
+    calls.push(input.prompt);
+    return { done: Promise.resolve() };
+  });
+  ctx.on('agent/pre-step', ({ messages }) => ({ kind: 'enter', messages: [
+    { ...messages[0], content: [{ type: 'file', attachment: { name: 'missing' } }] },
+  ] }));
+  agent.followup(user('A'));
+  await agent.whenIdle();
+  assert.deepEqual(calls, []);
+  assert.deepEqual(agent.inbox.nextTurn.map(message => message.content[0].text), ['A']);
+});
+
+test('external admission: changed plan queues steer and rejects stale approval', async t => {
+  const calls = [];
+  const ready = Promise.withResolvers();
+  const done = Promise.withResolvers();
+  let plan = false;
+  const { ctx, agent } = await harness(t, (input, sink) => {
+    calls.push([input.prompt, input.planMode]);
+    sink.emit({ type: 'session_bound', sessionId: 'S' });
+    ready.resolve(sink);
+    return { done: done.promise, steer: text => calls.push(text) };
+  });
+  ctx.provide('planMode', { selectedActive: () => plan });
+  ctx.provide('approval', { request: () => 'allowed-once' });
+  agent.followup(user('A'));
+  const sink = await ready.promise;
+  plan = true;
+  agent.steer(user('B'));
+  await tick();
+  const response = await sink.request({ kind: 'approval' });
+  done.resolve();
+  await agent.whenIdle();
+  assert.equal(response.allow, false);
+  assert.deepEqual(calls, [['A', false], ['B', true]]);
+});
+
+test('external admission: ordered attachment references, atomic admission and image-only live input', async t => {
+  const calls = [];
+  const ready = Promise.withResolvers();
+  const done = Promise.withResolvers();
+  const { ctx, agent } = await harness(t, (input, sink) => {
+    calls.push([input.prompt, input.attachments]);
+    sink.emit({ type: 'session_bound', sessionId: 'S' });
+    ready.resolve();
+    return { done: done.promise, steer: (...args) => { calls.push(args); } };
+  }, true, { inputModalities: ['text', 'image'] });
+  let admitted;
+  ctx.on('session/event', (session, event) => {
+    if (event.type === 'step/start') admitted = session.snapshotEvents().some(item => item.type === 'user/message');
+  });
+  const image = { type: 'image', attachment: { savedPath: '/tmp/image.png' } };
+  const msg = content => createUserMessage({ source: { kind: 'user' }, content });
+  agent.followup(msg([{ type: 'text', text: '  start' }, image, { type: 'file', attachment: { savedPath: '/tmp/file' } }, { type: 'text', text: 'end  ' }]));
+  await ready.promise;
+  agent.steer(msg([image]));
+  await tick();
+  done.resolve();
+  await agent.whenIdle();
+  assert.equal(admitted, true);
+  assert.match(calls[0][0], /^  start\n\n\[Image 1\]\n\n\[File: .*\]\n\nend  $/);
+  assert.deepEqual(calls[1], ['', calls[0][1]]);
+});
+
+test('legacy binding cannot claim a later turn or a future sequence', () => {
+  const session = { snapshotEvents: () => [
+    { seq: 0, type: 'turn/start', data: { turn: 1 } },
+    { seq: 1, type: 'turn/end', data: { turn: 1 } },
+    { seq: 2, type: 'plugin:dsh-external-agents/cli-binding' },
+    { seq: 3, type: 'turn/start', data: { turn: 2 } },
+    { seq: 4, type: 'turn/end', data: { turn: 2 } },
+  ] };
+  const watermark = data => resolveBindingWatermarkSeq(session, { recordSeq: 2, ...data });
+  assert.equal(watermark({}), 2);
+  assert.equal(watermark({ syncedUpToTurn: 1 }), 1);
+  assert.equal(watermark({ syncedUpToSeq: 99 }), -1);
+  assert.equal(watermark({ unconfirmed: true }), -1);
+});
+
+test('external history: next-step work stays in the same host turn', async t => {
+  const { agent } = await harness(t, (input, sink) => {
+    sink.emit({ type: 'session_bound', sessionId: 'S' });
+    if (input.prompt === 'A') {
+      sink.emit({ type: 'activity', kind: 'tool', id: 'one', activityStatus: 'completed' });
+      agent.inject(user('SECOND_STEP'));
+    }
+    sink.emit({ type: 'text_delta', text: 'ok' });
+    return { done: Promise.resolve() };
+  });
+  agent.followup(user('A'));
+  await agent.whenIdle();
+  const history = executeSessionHistoryTool(agent.session, { toTurn: 1 }).content[0].text;
+  assert.match(history, /SECOND_STEP/);
+  assert.match(history, /1\/1 turns/);
+  assert.match(buildHandoffSummary(agent.session), /User: A[\s\S]*Assistant: ok[\s\S]*User: SECOND_STEP[\s\S]*Assistant: ok/);
+});
+
+test('external history: exact seq excludes long earlier output in the same turn', async t => {
+  const { agent } = await harness(t, (input, sink) => {
+    sink.emit({ type: 'session_bound', sessionId: 'S' });
+    if (input.prompt === 'A') agent.inject(user('SECOND_STEP'));
+    sink.emit({ type: 'text_delta', text: input.prompt === 'A' ? 'x'.repeat(66000) : 'TAIL' });
+    return { done: Promise.resolve() };
+  });
+  agent.followup(user('A'));
+  await agent.whenIdle();
+  const { seq } = agent.session.snapshotEvents().find(event =>
+    event.type === 'user/message' && event.data.content[0].text === 'SECOND_STEP');
+  const history = executeSessionHistoryTool(agent.session, {
+    fromSeq: seq, toSeq: seq, maxChars: 64000, includeToolResults: false,
+  }).content[0].text;
+  assert.ok(history.includes('SECOND_STEP'));
+  assert.ok(history.includes(`Turn 1 (seq ${seq}..${seq})`));
+  assert.doesNotMatch(history, /xxx|TAIL|truncated/);
+});
+
+test('external history: returning to an engine uses its own checkpoint', async t => {
+  const calls = [];
+  const startTurn = (input, sink) => {
+    calls.push(input);
+    sink.emit({ type: 'session_bound', sessionId: calls.length === 2 ? 'other-thread' : 'probe-thread' });
+    sink.emit({ type: 'text_delta', text: 'ok' });
+    return { done: Promise.resolve() };
+  };
+  const { ctx, agent } = await harness(t, startTurn);
+  ctx.externalAgents.registerDriver({ contractVersion: 1, id: 'other', provider: { id: 'other', displayName: 'Other' },
+    initialModels: [{ id: 'default', name: 'Default' }], startTurn });
+  for (const [provider, text] of [['probe', 'FIRST'], ['other', 'SECOND'], ['probe', 'THIRD']]) {
+    agent.model.select({ provider, model: 'default' });
+    agent.followup(user(text));
+    await agent.whenIdle();
+  }
+  assert.deepEqual(calls.map(input => input.externalSessionId), [undefined, undefined, 'probe-thread']);
+  assert.match(calls[2].prompt, /SECOND/);
+  assert.doesNotMatch(calls[2].prompt, /FIRST/);
+});
+
+test('external output: one result per ID, failure inference and unfinished tools', async t => {
+  const { agent } = await harness(t, (_, sink) => {
+    for (const status of ['failed', 'declined', 'interrupted', 'completed', 'completed', 'running']) {
+      sink.emit({ type: 'activity', kind: 'tool', id: status, activityStatus: status });
+    }
+    return { done: Promise.resolve() };
+  });
+  agent.followup(user('A'));
+  await agent.whenIdle();
+  const results = agent.session.snapshotEvents().filter(event => event.type === 'tool/result');
+  assert.deepEqual(results.map(event => event.data.message.isError), [true, true, true, false, true]);
+  assert.doesNotMatch(results.at(-1).data.message.content[0].text, /Completed/);
+});
+
+test('external output: interleaved frames settle in their starting step, including replacements and plans', async t => {
+  const frames = [];
+  const { ctx, agent } = await harness(t, (_, sink) => {
+    sink.emit({ type: 'activity', id: 'plan', kind: 'plan', activityStatus: 'reported', detail: 'PLAN_MARKER' });
+    sink.emit({ type: 'activity', id: 'tool', kind: 'tool', activityStatus: 'running' });
+    sink.emit({ type: 'text_delta', itemId: 'draft', text: 'draft' });
+    sink.emit({ type: 'text_delta', itemId: 'draft', text: 'final', replace: true });
+    sink.emit({ type: 'activity', id: 'tool', kind: 'tool', activityStatus: 'completed' });
+    sink.emit({ type: 'text_delta', text: 'end' });
+    return { done: Promise.resolve() };
+  });
+  ctx.on('agent/assistant-stream', ({ frame }) => frames.push(frame));
+  agent.followup(user('A'));
+  await agent.whenIdle();
+  const events = agent.session.snapshotEvents();
+  const messages = events.filter(event => event.type === 'assistant/message');
+  const texts = messages.flatMap(event => event.data.message.content.map(block => block.text)).filter(Boolean);
+  assert.match(texts.join(''), /PLAN_MARKER/);
+  assert.deepEqual(texts.slice(-2), ['final', 'end']);
+  assert.equal(events.filter(event => event.type === 'tool/call').length, 1);
+  for (const frame of frames.filter(frame => frame.type === 'end')) {
+    const start = frames.find(item => item.type === 'start' && item.attemptId === frame.attemptId);
+    assert.equal(events[frame.outcome.seq].data.step, start.step);
+  }
+});
+
+for (const mode of ['parallel', 'split', 'tail', 'usage-only']) {
+  test('external output: official token projection ' + mode, async t => {
+    const { ctx, agent } = await harness(t, (_, sink) => {
+      const activity = (id, activityStatus) => sink.emit({ type: 'activity', kind: 'tool', id, activityStatus });
+      const usage = () => sink.emit({ type: 'usage', inputTokens: 12, outputTokens: 7, cacheReadTokens: 4, cacheWriteTokens: 3 });
+      if (mode !== 'tail') usage();
+      if (mode !== 'usage-only') {
+        activity('a', 'running');
+        if (mode === 'parallel') activity('b', 'running');
+        activity('a', 'completed');
+        if (mode === 'parallel') activity('b', 'completed');
+      }
+      if (mode === 'tail') usage();
+      if (mode === 'split') sink.emit({ type: 'text_delta', text: 'end' });
+      return { done: Promise.resolve() };
+    });
+    await ctx.plugin(TokenMeter, {});
+    agent.followup(user('A'));
+    await agent.whenIdle();
+    assert.equal(agent.session.snapshotEvents().at(-1).data.reason.kind, 'completed');
+    assert.deepEqual(ctx.sessionProjections.stateOf(agent.session, 'tokenUsage').totals, {
+      uncachedInputTokens: 12, outputTokens: 7, cacheReadTokens: 4, cacheWriteTokens: 3,
+    });
+  });
+}
+
+test('semantic delivery: repeated switches deliver only the missing suffix for each engine', async t => {
+  const calls = [];
+  const driver = id => (input, sink) => {
+    calls.push({ id, thread: input.externalSessionId, markers: input.prompt.match(/(?:REQ|ANS)\d+/g) });
+    sink.emit({ type: 'session_bound', sessionId: `thread-${id}` });
+    sink.emit({ type: 'text_delta', text: `ANS${calls.length}` });
+    return { done: Promise.resolve() };
+  };
+  const { ctx, agent } = await harness(t, driver('probe'));
+  for (const id of ['second', 'third']) {
+    ctx.externalAgents.registerDriver({ contractVersion: 1, id, provider: { id, displayName: id }, startTurn: driver(id) });
+  }
+  const history = [];
+  const offsets = new Map();
+  for (const id of ['probe', 'second', 'third', 'second', 'probe', 'third', 'third', 'probe', 'second']) {
+    const index = history.length / 2 + 1;
+    agent.model.select({ provider: id, model: 'default' });
+    agent.followup(user(`REQ${index}`));
+    await agent.whenIdle();
+    assert.equal(calls.length, index);
+    assert.deepEqual(calls.at(-1), { id, thread: offsets.has(id) ? `thread-${id}` : undefined,
+      markers: [...history.slice(offsets.get(id) ?? 0), `REQ${index}`] });
+    history.push(`REQ${index}`, `ANS${index}`);
+    offsets.set(id, history.length);
+  }
+});
+
+for (const fault of ['exit', 'invalid-json', 'timeout']) {
+  test(`fault recovery: Codex ${fault} then reopen persisted session`, async t => {
+    const root = mkdtempSync(join(tmpdir(), 'hybrid-recovery-'));
+    const binaryPath = join(root, 'cli.mjs');
+    const record = join(root, 'requests');
+    writeFileSync(binaryPath, `#!${process.execPath}
+import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+const send = msg => console.log(JSON.stringify(msg));
+createInterface({ input: process.stdin }).on('line', line => {
+  const { id, method } = JSON.parse(line);
+  if (id === undefined) return;
+  appendFileSync('requests', line + '\\n');
+  if (method !== 'turn/start') return send({ id, result: { thread: { id: 'original' } } });
+  const index = readFileSync('requests', 'utf8').trim().split('\\n').map(JSON.parse)
+    .filter(request => request.method === 'turn/start').length;
+  if (index === 2 && '${fault}' === 'timeout') return writeFileSync('stalled', '');
+  send({ id, result: { turn: { id: 'turn-' + index } } });
+  if (index === 2) {
+    if ('${fault}' === 'invalid-json') return console.log('bad-json');
+    send({ method: 'item/agentMessage/delta', params: { delta: 'PARTIAL71', itemId: 'reply' } });
+    process.exitCode = 7;
+    return process.stdin.destroy();
+  }
+  send({ method: 'turn/completed', params: { turn: { status: 'completed' } } });
+});`, { mode: 0o755 });
+    const driver = createCodexDriver({ binaryPath });
+    const start = (input, sink) => driver.startTurn(input, sink);
+    let ctx = await probeContext(root, start, false, {});
+    t.after(async () => {
+      await ctx.fiber.dispose();
+      rmSync(root, { recursive: true, force: true });
+    });
+    const requests = method => readFileSync(record, 'utf8').trim().split('\n').map(JSON.parse)
+      .filter(request => request.method === method).map(request => request.params);
+    const sessionId = 'recovery';
+    const handle = await ctx.agents.create({ sessionId, agentOptions: { provider: 'probe', model: 'default' }, meta: { cwd: root } });
+    const { agent } = handle;
+    agent.followup(user('BASE70'));
+    await agent.whenIdle();
+    const watermark = readCliBinding(agent.session).syncedUpToSeq;
+    if (fault === 'timeout') t.mock.timers.enable({ apis: ['setTimeout'] });
+    agent.followup(user('WORK71'));
+    if (fault === 'timeout') {
+      const stalled = join(root, 'stalled');
+      for (let retry = 0; retry < 400 && !existsSync(stalled); retry++) await delay(10);
+      assert.ok(existsSync(stalled));
+      t.mock.timers.tick(30_000);
+    }
+    await agent.whenIdle();
+    if (fault === 'timeout') t.mock.timers.reset();
+    assert.equal(agent.session.snapshotEvents().at(-1).data.reason.kind, 'error');
+    assert.equal(requests('turn/start').length, 2);
+    const failed = readCliBinding(agent.session);
+    assert.equal(failed.unconfirmed, true);
+    assert.equal(failed.syncedUpToSeq, watermark);
+    await handle.dispose();
+    await ctx.fiber.dispose();
+    ctx = await probeContext(root, start, false, {});
+    const restored = await ctx.agents.resume({ resumeSessionId: sessionId });
+    await restored.agent.whenIdle();
+    assert.deepEqual(readCliBinding(restored.agent.session), failed);
+    assert.equal(restored.agent.inbox.hasPending, false);
+    assert.equal(requests('turn/start').length, 2);
+    restored.agent.followup(user('INSPECT72'));
+    await restored.agent.whenIdle();
+    assert.equal(requests('thread/start').length, 1);
+    assert.deepEqual(requests('thread/resume').map(params => params.threadId), ['original', 'original']);
+    const turns = requests('turn/start');
+    assert.equal(turns.length, 3);
+    const prompt = turns[2].input[0].text;
+    assert.deepEqual(prompt.match(/BASE70|WORK71|INSPECT72/g), ['WORK71', 'INSPECT72']);
+    if (fault === 'exit') assert.match(prompt, /PARTIAL71/);
+    assert.match(prompt, /Current user request:\nINSPECT72$/);
+    const confirmed = readCliBinding(restored.agent.session);
+    assert.ok(!confirmed.unconfirmed && confirmed.syncedUpToSeq > watermark);
+    assert.equal(confirmed.externalTurnId, 'turn-3');
+    await restored.dispose();
+  });
+}
+
+test('fault recovery: interrupted host log after dispatch never requeues the started request', async t => {
+  const ready = Promise.withResolvers();
+  const calls = [];
+  const start = (input, sink) => {
+    calls.push(input);
+    sink.emit({ type: 'session_bound', sessionId: 'original' });
+    if (calls.length !== 2) return { done: Promise.resolve() };
+    sink.emit({ type: 'turn_bound', turnId: 'in-flight' });
+    sink.emit({ type: 'activity', id: 'saved', toolName: 'save_file', activityStatus: 'completed', detail: 'SAVED71' });
+    ready.resolve();
+    return { done: new Promise(resolve => input.signal.addEventListener('abort', () => resolve(), { once: true })) };
+  };
+  const { agent } = await harness(t, start);
+  agent.followup(user('BASE70'));
+  await agent.whenIdle();
+  const watermark = readCliBinding(agent.session).syncedUpToSeq;
+  agent.followup(user('WORK71'));
+  await ready.promise;
+  const seed = agent.session.snapshotEvents();
+  agent.cancel({ kind: 'user' });
+  await agent.whenIdle();
+  const root = mkdtempSync(join(tmpdir(), 'hybrid-interrupted-'));
+  const ctx = await probeContext(root, start, false, {});
+  t.after(async () => {
+    await ctx.fiber.dispose();
+    rmSync(root, { recursive: true, force: true });
+  });
+  const data = await ctx.sessionData.create(agent.session.id, { cwd: root }, { seed });
+  await data.flush();
+  await data.close();
+  const restored = await ctx.agents.resume({ resumeSessionId: agent.session.id });
+  const binding = readCliBinding(restored.agent.session);
+  assert.equal(binding.unconfirmed, true);
+  assert.equal(binding.syncedUpToSeq, watermark);
+  assert.equal(restored.agent.inbox.hasPending, false);
+  assert.equal(calls.length, 2);
+  restored.agent.followup(user('INSPECT72'));
+  await restored.agent.whenIdle();
+  assert.equal(calls.length, 3);
+  assert.equal(calls[2].externalSessionId, 'original');
+  assert.deepEqual(calls[2].prompt.match(/BASE70|WORK71|SAVED71|INSPECT72/g), ['WORK71', 'SAVED71', 'INSPECT72']);
+  assert.match(calls[2].prompt, /Current user request:\nINSPECT72$/);
+  await restored.dispose();
+});
+
+for (const outcome of ['cancel', 'failure']) {
+  test(`semantic delivery: ${outcome} after partial work preserves evidence without replay`, async t => {
+    const ready = Promise.withResolvers();
+    const calls = [];
+    const { ctx, agent, handle } = await harness(t, (input, sink) => {
+      calls.push(input);
+      sink.emit({ type: 'session_bound', sessionId: 'original' });
+      if (calls.length !== 2) return { done: Promise.resolve() };
+      sink.emit({ type: 'activity', id: 'saved', toolName: 'save_file', activityStatus: 'completed', detail: 'SAVED71' });
+      sink.emit({ type: 'activity', id: 'pending', toolName: 'verify_file', activityStatus: 'running' });
+      ready.resolve();
+      return { done: outcome === 'failure' ? Promise.reject(new Error('disconnect')) : new Promise(resolve => {
+        input.signal.addEventListener('abort', () => resolve(), { once: true });
+      }) };
+    });
+    agent.followup(user('BASE70'));
+    await agent.whenIdle();
+    const watermark = readCliBinding(agent.session).syncedUpToSeq;
+    agent.followup(user('WORK71'));
+    await ready.promise;
+    if (outcome === 'cancel') agent.cancel({ kind: 'user' });
+    await agent.whenIdle();
+    assert.equal(calls.length, 2);
+    assert.equal(readCliBinding(agent.session).syncedUpToSeq, watermark);
+    await handle.dispose();
+    const restored = await ctx.agents.resume({ resumeSessionId: 'probe-session' });
+    restored.agent.followup(user('INSPECT72'));
+    await restored.agent.whenIdle();
+    assert.equal(calls.length, 3);
+    const { prompt } = calls[2];
+    assert.deepEqual(prompt.match(/BASE70|WORK71|SAVED71|INSPECT72/g), ['WORK71', 'SAVED71', 'INSPECT72']);
+    assert.match(prompt, /verify_file \((?:unknown|error|incomplete)\)/);
+    assert.match(prompt, /Current user request:\nINSPECT72$/);
+    await restored.dispose();
+  });
+}
+
+test('external history: preserve sequences, failed tool identity and unconfirmed input on reload', async t => {
+  const inputs = [];
+  const { ctx, agent, handle } = await harness(t, (input, sink) => {
+    inputs.push(input);
+    sink.emit({ type: 'session_bound', sessionId: 'S' });
+    if (inputs.length === 2) throw new Error('not accepted');
+    sink.emit({ type: 'turn_bound', turnId: 'T' });
+    sink.emit({ type: 'activity', id: 'task', toolName: 'check', activityStatus: 'failed', isError: true, detail: 'bad' });
+    return { done: Promise.resolve() };
+  });
+  agent.followup(user('FIRST'));
+  await agent.whenIdle();
+  const seq = agent.session.snapshotEvents().find(event => event.type === 'user/message').seq;
+  const text = executeSessionHistoryTool(agent.session, { fromSeq: seq }).content[0].text;
+  assert.match(text, /ToolResult \(ext_1_1_task, error\)/);
+  assert.match(buildHandoffSummary(agent.session), /check \(error\)/);
+  const watermark = readCliBinding(agent.session).syncedUpToSeq;
+  agent.followup(user('UNCONFIRMED'));
+  await agent.whenIdle();
+  assert.equal(readCliBinding(agent.session).syncedUpToSeq, watermark);
+  await handle.dispose();
+  const restored = await ctx.agents.resume({ resumeSessionId: 'probe-session' });
+  restored.agent.followup(user('NEXT'));
+  await restored.agent.whenIdle();
+  assert.match(inputs.at(-1).prompt, /UNCONFIRMED/);
+  assert.doesNotMatch(inputs.at(-1).prompt, /FIRST/);
+  assert.equal(inputs.at(-1).externalSessionId, 'S');
+  await restored.dispose();
+});
+
+test('external history: checkpoints never pair a new session with a previous turn', async t => {
+  const checkpoints = [];
+  const { agent } = await harness(t, (_, sink) => {
+    for (const event of [{ type: 'turn_bound', turnId: 'T1' }, { type: 'session_bound', sessionId: 'S1' },
+      { type: 'session_bound', sessionId: 'S2' }, { type: 'turn_bound', turnId: 'T2' }]) {
+      sink.emit(event);
+      checkpoints.push(readCliBinding(agent.session)?.externalTurnId);
+    }
+    return { done: Promise.resolve() };
+  });
+  agent.followup(user('A'));
+  await agent.whenIdle();
+  assert.deepEqual(checkpoints, [undefined, 'T1', undefined, 'T2']);
+});
+
+test('external history: a resumed turn can bind before a replacement session', async t => {
+  const { agent } = await harness(t, (input, sink) => {
+    if (input.externalSessionId) {
+      sink.emit({ type: 'turn_bound', turnId: 'T2' });
+      assert.notEqual(readCliBinding(agent.session).externalTurnId, 'T2');
+      sink.emit({ type: 'session_bound', sessionId: 'S2' });
+    } else sink.emit({ type: 'session_bound', sessionId: 'S1', turnId: 'T1' });
+    return { done: Promise.resolve() };
+  });
+  for (const text of ['A', 'B']) {
+    agent.followup(user(text));
+    await agent.whenIdle();
+  }
+  const binding = readCliBinding(agent.session);
+  assert.deepEqual([binding.externalSessionId, binding.externalTurnId], ['S2', 'T2']);
+});
+
+for (const binding of ['parent', 'child-thread']) {
+  test('2F fork identity on failure: ' + binding, async t => {
+    const calls = [];
+    const { ctx, agent } = await harness(t, (input, sink) => {
+      calls.push(input);
+      if (calls.length === 1) sink.emit({ type: 'session_bound', sessionId: 'parent', turnId: 'T' });
+      if (calls.length === 2) {
+        sink.emit({ type: 'session_bound', sessionId: binding });
+        if (binding === 'parent') sink.emit({ type: 'text_delta', text: 'partial' });
+        return { done: Promise.reject(new Error('disconnected')) };
+      }
+      return { done: Promise.resolve() };
+    }, true, { fork: true, forkAtTurn: true });
+    agent.followup(user('A'));
+    await agent.whenIdle();
+    const data = await agent.session.readonlyView().fork('child', { at: agent.session.snapshotEvents().at(-1).seq });
+    const child = await ctx.agents.createFromData(data, { mode: 'create', agentOptions: { provider: 'probe', model: 'default' } });
+    child.agent.followup(user('B'));
+    await child.agent.whenIdle();
+    assert.equal(calls[1].forkFromSessionId, 'parent');
+    await child.dispose();
+    const restored = await ctx.agents.resume({ resumeSessionId: 'child' });
+    restored.agent.followup(user('C'));
+    await restored.agent.whenIdle();
+    assert.equal(calls[2].externalSessionId, binding === 'parent' ? undefined : binding);
+    assert.match(calls[2].prompt, /User: B/);
+    assert.doesNotMatch(calls[2].prompt, /User: A/);
+    await restored.dispose();
+  });
+}
+
+test('external history: failed fork after output retains the child thread', async t => {
+  const calls = [];
+  const { ctx, agent } = await harness(t, (input, sink) => {
+    calls.push(input);
+    if (calls.length === 1) sink.emit({ type: 'session_bound', sessionId: 'parent', turnId: 'T' });
+    else sink.emit({ type: 'session_bound', sessionId: 'child-thread' });
+    sink.emit({ type: 'text_delta', text: 'partial' });
+    return { done: calls.length === 2 ? Promise.reject(new Error('failed')) : Promise.resolve() };
+  }, true, { fork: true, forkAtTurn: true });
+  agent.followup(user('A'));
+  await agent.whenIdle();
+  const data = await agent.session.readonlyView().fork('child', { at: agent.session.snapshotEvents().at(-1).seq });
+  const { agent: child } = await ctx.agents.createFromData(data, { mode: 'create', agentOptions: { provider: 'probe', model: 'default' } });
+  child.followup(user('B'));
+  await child.whenIdle();
+  assert.equal(calls[1].forkFromSessionId, 'parent');
+  assert.equal(readCliBinding(child.session).unconfirmed, true);
+  child.followup(user('C'));
+  await child.whenIdle();
+  assert.equal(calls[2].externalSessionId, 'child-thread');
+  assert.equal(calls[2].forkFromSessionId, undefined);
+  assert.match(calls[2].prompt, /User: B/);
+  assert.doesNotMatch(calls[2].prompt, /User: A/);
+});
+
+test('external attempt: close sink before draining live ACK', async t => {
+  const ready = Promise.withResolvers();
+  const done = Promise.withResolvers();
+  const ack = Promise.withResolvers();
+  const offered = Promise.withResolvers();
+  const { ctx, agent } = await harness(t, (_, sink) => {
+    ready.resolve(sink);
+    return { done: done.promise, steer() { offered.resolve(); return ack.promise; } };
+  });
+  ctx.provide('approval', { request: () => 'allowed-once' });
+  agent.followup(user('A'));
+  const sink = await ready.promise;
+  agent.steer(user('B'));
+  await offered.promise;
+  done.resolve();
+  await tick();
+  sink.emit({ type: 'text_delta', text: 'late-output' });
+  const approval = await sink.request({ kind: 'approval' });
+  ack.resolve(true);
+  await agent.whenIdle();
+  assert.equal(approval.allow, false);
+  assert.doesNotMatch(JSON.stringify(agent.session.snapshotEvents()), /late-output/);
+  assert.equal(agent.inbox.hasPending, false);
+});
+
+for (const failure of ['missing', 'unknown', 'started', 'wrong-code', 'bound']) {
+  test('semantic continuity: resume failure ' + failure, async t => {
+    const calls = [];
+    const { ctx, agent } = await harness(t, (input, sink) => {
+      calls.push(input);
+      if (calls.length === 2) {
+        if (failure === 'started') sink.emit({ type: 'text_delta', text: 'partial' });
+        if (failure === 'bound') sink.emit({ type: 'session_bound', sessionId: 'old' });
+        const error = new Error('missing thread');
+        if (failure !== 'unknown') error.code = failure === 'wrong-code' ? 'EXTERNAL_FORK_UNAVAILABLE' : 'EXTERNAL_RESUME_UNAVAILABLE';
+        return { done: Promise.reject(error) };
+      }
+      sink.emit({ type: 'session_bound', sessionId: calls.length === 1 ? 'old' : 'replacement' });
+      sink.emit({ type: 'text_delta', text: calls.length === 1 ? 'Artifact Z86' : 'ok' });
+      return { done: Promise.resolve() };
+    });
+    ctx.externalAgents.registerDriver({ contractVersion: 1, id: 'other', provider: { id: 'other', displayName: 'Other' },
+      startTurn(input, sink) {
+        sink.emit({ type: 'text_delta', text: 'Use Rust instead' });
+        return { done: Promise.resolve() };
+      } });
+    for (const [provider, text] of [['probe', 'Alpha71 Python'], ['other', 'Rename to Beta39'], ['probe', 'Implement Q24']]) {
+      agent.model.select({ provider, model: 'default' });
+      agent.followup(user(text));
+      await agent.whenIdle();
+    }
+    assert.equal(calls[1].externalSessionId, 'old');
+    const facts = input => input.prompt.match(/Alpha71|Python|Z86|Beta39|Rust|Q24/g);
+    assert.deepEqual(facts(calls[1]), ['Beta39', 'Rust', 'Q24']);
+    if (failure !== 'missing') {
+      assert.equal(calls.length, 2);
+      assert.equal(agent.session.snapshotEvents().at(-1).data.reason.kind, 'error');
+      return;
+    }
+    assert.equal(calls.length, 3);
+    assert.equal(calls[2].externalSessionId, undefined);
+    assert.deepEqual(facts(calls[2]), ['Alpha71', 'Python', 'Z86', 'Beta39', 'Rust', 'Q24']);
+    assert.equal(agent.session.deriveMessages().filter(message => message.content[0]?.text === 'Implement Q24').length, 1);
+    agent.followup(user('Continue'));
+    await agent.whenIdle();
+    assert.equal(calls[3].externalSessionId, 'replacement');
+    assert.equal(facts(calls[3]), null);
+  });
+}
+
+for (const mode of ['unknown', 'tool', 'approval', 'usage', 'safe']) {
+  test('external attempt: fork failure ' + mode, async t => {
+    let stale;
+    const calls = [];
+    const { ctx, agent } = await harness(t, (input, sink) => {
+      calls.push(input);
+      if (input.forkFromSessionId) {
+        stale = sink;
+        if (mode === 'tool') sink.emit({ type: 'activity', id: 'one', kind: 'tool', activityStatus: 'completed' });
+        if (mode === 'approval') void sink.request({ kind: 'approval' });
+        if (mode === 'usage') sink.emit({ type: 'usage', inputTokens: 99 });
+        const error = new Error('fork failed');
+        if (mode !== 'unknown') error.code = 'EXTERNAL_FORK_UNAVAILABLE';
+        return { done: Promise.reject(error) };
+      }
+      stale?.emit({ type: 'text_delta', text: 'stale-output' });
+      sink.emit({ type: 'session_bound', sessionId: stale ? 'child' : 'parent', turnId: 'T' });
+      sink.emit({ type: 'text_delta', text: 'ok' });
+      return { done: Promise.resolve() };
+    }, true, { fork: true, forkAtTurn: true });
+    agent.followup(user('A'));
+    await agent.whenIdle();
+    const data = await agent.session.readonlyView().fork('child', { at: agent.session.snapshotEvents().at(-1).seq });
+    const child = await ctx.agents.createFromData(data, { mode: 'create', agentOptions: { provider: 'probe', model: 'default' } });
+    child.agent.followup(user('BRANCH'));
+    await child.agent.whenIdle();
+    const events = child.agent.session.snapshotEvents();
+    assert.equal(calls.length, mode === 'safe' ? 3 : 2);
+    assert.equal(events.at(-1).data.reason.kind, mode === 'safe' ? 'completed' : 'error');
+    assert.doesNotMatch(JSON.stringify(events), /stale-output/);
+    if (mode === 'safe') assert.equal(calls.at(-1).prompt.match(/BRANCH/g).length, 1);
+    await child.dispose();
+  });
+}
+
+test('external attempt: failed preparation restores unstarted input without a retry loop', async t => {
+  const calls = [];
+  const { ctx, agent } = await harness(t, () => { throw new Error('unexpected dispatch'); });
+  for (const id of [1, 2, 3]) ctx.externalAgents.registerTurnContributor({ prepare() {
+    calls.push(id);
+    if (id === 3) throw new Error('prepare failed');
+    return () => calls.push(-id);
+  } });
+  agent.followup(user('A'));
+  await agent.whenIdle();
+  assert.deepEqual(calls, [1, 2, 3, -2, -1]);
+  assert.equal(agent.inbox.nextTurn[0].content[0].text, 'A');
+});
+
+test('live admission: standalone execution does not require the Loop route', async () => {
+  const message = user('standalone');
+  const acknowledged = [];
+  const { live } = executionHost({
+    turn: 1,
+    selection: { provider: 'probe', model: 'default' },
+    agent: {
+      phase: { step: 1 },
+      inbox: { nextStep: [message], acknowledgeLive: (...args) => acknowledged.push(args) },
+    },
+    dispatch: { waterfall: (_name, _input, next) => next() },
+  });
+  assert.equal(await live.admit(message, new AbortController().signal, () => true), true);
+  live.acknowledge(message);
+  assert.deepEqual(acknowledged, [[message, 1]]);
+});
+
+for (const mode of ['pass', 'switch', 'reject', 'policy', 'decline', 'edit', 'finish', 'series', 'error']) {
+  test('live admission: ' + mode, async t => {
+    const calls = [], offers = [], selections = [];
+    const ready = Promise.withResolvers(), done = Promise.withResolvers(), gate = Promise.withResolvers();
+    let plan = false;
+    const { ctx, agent } = await harness(t, (input, sink) => {
+      calls.push(input.prompt);
+      sink.emit({ type: 'session_bound', sessionId: 'thread' });
+      ready.resolve();
+      return { done: done.promise, steer(text) { offers.push(text); return mode !== 'decline'; } };
+    });
+    ctx.provide('planMode', { selectedActive: () => plan });
+    ctx.externalAgents.registerDriver({ contractVersion: 1, id: 'other', provider: { id: 'other', displayName: 'Other' },
+      initialModels: [{ id: 'default', name: 'Default' }], startTurn() { assert.fail('pending engine ran'); } });
+    ctx.on('agent/pre-step', async ({ messages, modelSelection }, next) => {
+      if (messages[0]?.content[0].text === 'B') {
+        selections.push(modelSelection.provider);
+        await gate.promise;
+        if (mode === 'reject') return { kind: 'reject' };
+        if (mode === 'error') throw new Error('admission failed');
+        if (mode === 'series') return { kind: 'enter', messages, startsRequestSeries: true };
+      }
+      return next();
+    });
+    agent.followup(user('A'));
+    await ready.promise;
+    if (mode === 'switch') agent.model.select({ provider: 'other', model: 'default' });
+    const pending = user('B');
+    agent.followup(pending);
+    agent.inbox.remove(pending.id);
+    agent.steer(pending);
+    await tick();
+    const before = [...selections];
+    assert.deepEqual(offers, []);
+    if (mode === 'policy') plan = true;
+    if (mode === 'edit') agent.inbox.replace(pending.id, { ...user('C'), id: pending.id });
+    if (mode === 'finish') { done.resolve(); await tick(); }
+    gate.resolve();
+    await tick();
+    done.resolve();
+    await agent.whenIdle();
+    assert.deepEqual(before, ['probe']);
+    if (mode !== 'policy' && mode !== 'finish') assert.deepEqual(selections, ['probe']);
+    if (mode === 'error') {
+      assert.deepEqual(offers, []);
+      assert.deepEqual(calls, ['A']);
+      assert.equal(agent.session.snapshotEvents().at(-1).data.reason.kind, 'error');
+      assert.deepEqual(agent.inbox.nextTurn.map(message => message.id), [pending.id]);
+      return;
+    }
+    const live = mode === 'pass' || mode === 'switch';
+    assert.deepEqual(offers, live || mode === 'decline' ? ['B'] : []);
+    assert.deepEqual(calls, live || mode === 'reject' ? ['A'] : ['A', mode === 'edit' ? 'C' : 'B']);
+    const events = agent.session.snapshotEvents();
+    assert.equal(events.at(-1).data.reason.kind, mode === 'reject' ? 'blocked' : 'completed');
+    assert.equal(events.filter(event => event.type === 'agent/inbox/spliced' && event.data.live).length, Number(live));
+    assert.equal(events.filter(event => event.type === 'user/message' && event.data.id === pending.id).length, Number(mode !== 'reject'));
+  });
+}
+
+test('external admission: pre-step owns live edits', async t => {
+  const seen = [];
+  const ready = Promise.withResolvers();
+  const done = Promise.withResolvers();
+  const { ctx, agent } = await harness(t, (input, sink) => {
+    seen.push(input.prompt);
+    sink.emit({ type: 'session_bound', sessionId: 'thread' });
+    ready.resolve();
+    return { done: done.promise, steer: text => seen.push(text) };
+  });
+  let edits = 0;
+  ctx.on('agent/pre-step', ({ messages }, next) => messages[0]?.content[0].text === 'B' && ++edits === 1
+    ? { kind: 'enter', messages: [user('  edited  ')] } : next());
+  agent.followup(user('A'));
+  await ready.promise;
+  agent.steer(user('B'));
+  await tick();
+  done.resolve();
+  await agent.whenIdle();
+  assert.deepEqual(seen, ['A', '  edited  ']);
+  assert.equal(edits, 1);
+});
+
+test('external admission: policy change during preparation precedes admission', async t => {
+  let plan = false;
+  const calls = [];
+  const { ctx, agent } = await harness(t, input => {
+    calls.push([input.prompt, input.planMode]);
+    return { done: Promise.resolve() };
+  });
+  ctx.provide('planMode', { selectedActive: () => plan });
+  ctx.externalAgents.registerTurnContributor({ prepare() { plan = true; } });
+  agent.followup(user('A'));
+  await agent.whenIdle();
+  assert.deepEqual(calls, [['A', true]]);
+  assert.equal(agent.session.snapshotEvents().filter(event => event.type === 'user/message').length, 1);
+});
+
+test('external admission: unresolved and unsupported images never silently dispatch', async t => {
+  const calls = [];
+  const { agent } = await harness(t, input => { calls.push(input); return { done: Promise.resolve() }; });
+  for (const attachment of [{ name: 'missing.png' }, { savedPath: '/tmp/image.png' }]) {
+    const message = createUserMessage({ source: { kind: 'user' }, content: [{ type: 'image', attachment }] });
+    agent.followup(message);
+    await agent.whenIdle();
+    assert.equal(agent.session.snapshotEvents().at(-1).data.reason.kind, 'error');
+    assert.equal(agent.inbox.hasPending, false);
+  }
+  assert.equal(calls.length, 0);
+  agent.followup(user('valid'));
+  await agent.whenIdle();
+  assert.deepEqual(calls.map(input => input.prompt), ['valid']);
+});
+
+async function mixedAttachmentAdmission(t, rewrite) {
+  const calls = [];
+  const { ctx, agent } = await harness(t, (input, sink) => {
+    sink.emit({ type: 'session_bound', sessionId: 'thread' });
+    calls.push(input.prompt);
+    if (calls.length === 1) {
+      agent.inject(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'file', attachment: { name: 'missing' } }] }));
+      agent.inject(user('valid'));
+      agent.followup(user('later'));
+    }
+    return { done: Promise.resolve() };
+  });
+  if (rewrite) ctx.on('agent/pre-step', ({ messages }, next) => messages[0]?.content[0].type === 'file'
+    ? { kind: 'enter', messages: [createUserMessage({ source: { kind: 'user' }, content: messages[0].content }), ...messages.slice(1)] }
+    : next());
+  agent.followup(user('first'));
+  await agent.whenIdle();
+  assert.deepEqual(calls, ['first', 'valid', 'later']);
+  assert.equal(agent.inbox.hasPending, false);
+}
+
+for (const rewrite of [false, true]) {
+  test('external admission: one bad attachment does not discard other queued messages, rewrite=' + rewrite,
+    t => mixedAttachmentAdmission(t, rewrite));
+}
+
+test('external admission: second policy drift wakes a new send during scope abort', async t => {
+  let count = 0;
+  const calls = [];
+  const { ctx, agent } = await harness(t, (input, sink) => {
+    calls.push(input.prompt);
+    sink.emit({ type: 'session_bound', sessionId: 'S' });
+    return { done: Promise.resolve() };
+  });
+  ctx.provide('planMode', { selectedActive: () => count === 1 });
+  ctx.externalAgents.registerTurnContributor({ prepare({ signal }) {
+    if (++count === 2) signal.addEventListener('abort', () => agent.followup(user('B')), { once: true });
+  } });
+  agent.followup(user('A'));
+  await agent.whenIdle();
+  assert.deepEqual(calls, ['A', 'B']);
+  assert.equal(agent.inbox.hasPending, false);
+});
+
+test('external admission: unstable policy stops after one reprepare without consuming input', async t => {
+  let count = 0;
+  const { ctx, agent } = await harness(t, () => { throw new Error('unexpected dispatch'); });
+  ctx.provide('planMode', { selectedActive: () => count % 2 === 1 });
+  ctx.externalAgents.registerTurnContributor({ prepare() { count++; } });
+  agent.followup(user('A'));
+  await agent.whenIdle();
+  assert.equal(count, 2);
+  assert.equal(agent.inbox.nextTurn[0].content[0].text, 'A');
+  assert.equal(agent.session.snapshotEvents().some(event => event.type === 'step/start'), false);
+});
 
 for (const outcome of ['accept', 'decline', 'cancel']) {
   test('late steer acknowledgement after driver completion: ' + outcome, async t => {
@@ -220,6 +1242,283 @@ for (const queued of [false, true]) {
     assert.equal(agent.inbox.nextStep.length, Number(queued));
     assert.equal(agent.session.snapshotEvents().at(-1).data.reason.kind, 'aborted');
   });
+}
+
+for (const stage of ['startTurn', 'done', 'both']) {
+  test(`driver cancellation: shared 15s grace for ${stage}`, async t => {
+    const ready = Promise.withResolvers(), start = Promise.withResolvers(), done = Promise.withResolvers();
+    let stops = 0, starts = 0, cleanups = 0;
+    const handle = { done: done.promise, abort() { stops++; } };
+    const { ctx, agent } = await harness(t, (input, sink) => {
+      starts++;
+      sink.emit({ type: 'session_bound', sessionId: 'old' });
+      ready.resolve(sink);
+      return stage === 'done' ? handle : start.promise;
+    });
+    ctx.externalAgents.registerTurnContributor({ prepare() { return () => { cleanups++; }; } });
+    agent.followup(user('A'));
+    const sink = await ready.promise;
+    const timers = t.mock.timers;
+    timers.enable({ apis: ['setTimeout'] });
+    let idle = false;
+    const finished = agent.whenIdle().then(() => { idle = true; });
+    try {
+      timers.tick(60_000);
+      await tick();
+      assert.equal(idle, false);
+      agent.cancel({ kind: 'user' });
+      timers.tick(10_000);
+      if (stage === 'both') start.resolve(handle);
+      await tick();
+      timers.tick(4999);
+      await tick();
+      assert.equal(idle, false);
+      assert.equal(stops, stage === 'startTurn' ? 0 : 1);
+      timers.tick(1);
+      await tick();
+      assert.equal(cleanups, 1);
+      timers.reset();
+      await finished;
+      assert.equal(agent.session.snapshotEvents().at(-1).data.reason.kind, 'aborted');
+      assert.equal(readCliBinding(agent.session).unconfirmed, true);
+      ctx.externalAgents.registerDriver({ contractVersion: 1, id: 'next', provider: { id: 'next', displayName: 'Next' },
+        startTurn(input, nextSink) {
+          nextSink.emit({ type: 'session_bound', sessionId: 'new' });
+          nextSink.emit({ type: 'text_delta', text: 'NEW-ANSWER' });
+          return { done: Promise.resolve() };
+        },
+      });
+      agent.model.select({ provider: 'next', model: 'default' });
+      agent.followup(user('B'));
+      await agent.whenIdle();
+      start.resolve(handle);
+      await tick();
+      done.reject(new Error('late rejection'));
+      sink.emit({ type: 'session_bound', sessionId: 'late' });
+      sink.emit({ type: 'text_delta', text: 'OLD-ANSWER' });
+      assert.equal((await sink.request({ kind: 'approval', toolName: 'probe' })).allow, false);
+      await tick();
+      assert.equal(starts, 1);
+      assert.equal(stops, 1);
+      assert.equal(cleanups, 2);
+      assert.equal(readCliBinding(agent.session).externalSessionId, 'new');
+      const history = JSON.stringify(agent.session.deriveMessages());
+      assert.match(history, /NEW-ANSWER/);
+      assert.doesNotMatch(history, /OLD-ANSWER/);
+    } finally {
+      timers.reset();
+      start.resolve(handle);
+      done.resolve();
+      await finished;
+    }
+  });
+}
+
+test('driver cancellation: late ACK cannot consume input while a peer session completes', async t => {
+  const started = Promise.withResolvers(), offered = Promise.withResolvers();
+  const done = Promise.withResolvers(), ack = Promise.withResolvers();
+  const { ctx, agent } = await harness(t, (input, sink) => {
+    if (input.prompt === 'PEER') {
+      sink.emit({ type: 'text_delta', text: 'peer answer' });
+      return { done: Promise.resolve() };
+    }
+    started.resolve();
+    return { done: done.promise, steer() { offered.resolve(); return ack.promise; } };
+  });
+  const peer = await ctx.agents.create({ sessionId: 'peer', agentOptions: { provider: 'probe', model: 'default' } });
+  agent.followup(user('A'));
+  await started.promise;
+  const queued = user('X');
+  agent.steer(queued);
+  await offered.promise;
+  agent.cancel({ kind: 'user' }, { keepInbox: true });
+  try {
+    peer.agent.followup(user('PEER'));
+    await peer.agent.whenIdle();
+    assert.equal(peer.agent.session.snapshotEvents().at(-1).data.reason.kind, 'completed');
+    ack.resolve(true);
+    await tick();
+  } finally {
+    done.resolve();
+    await agent.whenIdle();
+    await peer.dispose();
+  }
+  assert.deepEqual(agent.inbox.nextStep.map(message => message.id), [queued.id]);
+});
+
+test('host grace: cancellation denies a stalled approval and shares the cleanup deadline', async t => {
+  const answer = Promise.withResolvers(), ready = Promise.withResolvers(), cleanup = Promise.withResolvers();
+  let response, decision, released = false;
+  const { ctx, agent } = await harness(t, (input, sink) => {
+    response = sink.request({ kind: 'approval', toolName: 'test' }).then(result => { decision = result; });
+    ready.resolve();
+    return { done: response };
+  });
+  ctx.provide('approval', { request: () => answer.promise });
+  ctx.externalAgents.registerTurnContributor({ prepare() { return () => { released = true; }; } });
+  ctx.externalAgents.registerTurnContributor({ prepare() { return () => cleanup.promise; } });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    agent.followup(user('A'));
+    await ready.promise;
+    agent.cancel({ kind: 'user' });
+    await tick();
+    assert.equal(decision?.allow, false);
+    t.mock.timers.tick(15_000);
+    await tick();
+    assert.equal(released, true);
+  } finally {
+    t.mock.timers.reset();
+    answer.resolve('allowed-once');
+    cleanup.reject(new Error('late cleanup failure'));
+    await agent.whenIdle();
+    await tick();
+  }
+  assert.equal(decision.allow, false);
+  assert.equal(ctx.externalAgents.unfinishedHostWork.size, 0);
+  assert.equal(agent.session.snapshotEvents().at(-1).data.reason.kind, 'aborted');
+});
+
+for (const stage of ['prepare', 'track', 'cleanup']) {
+  test(`host grace: ${stage} is bounded, isolated and released once`, async t => {
+    const ready = Promise.withResolvers(), blocked = Promise.withResolvers();
+    const cleanups = [];
+    const requests = [];
+    let context, starts = 0;
+    const { ctx, agent } = await harness(t, (input, sink) => {
+      starts++;
+      requests.push(input.prompt.split('Current user request:\n').at(-1));
+      sink.emit({ type: 'session_bound', sessionId: 'thread' });
+      sink.emit({ type: 'text_delta', text: 'answer' });
+      return { done: Promise.resolve() };
+    });
+    ctx.externalAgents.registerTurnContributor({ prepare() { return () => cleanups.push('first'); } });
+    const unregister = ctx.externalAgents.registerTurnContributor({ async prepare(current) {
+      context = current;
+      if (stage === 'prepare') {
+        ready.resolve();
+        await blocked.promise;
+      }
+      if (stage === 'track') {
+        current.track(blocked.promise);
+        current.signal.addEventListener('abort', ready.resolve, { once: true });
+      }
+      return async () => {
+        cleanups.push('second');
+        if (stage === 'cleanup') {
+          ready.resolve();
+          await blocked.promise;
+        }
+      };
+    } });
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    try {
+      agent.followup(user('A'));
+      await ready.promise;
+      if (stage === 'prepare') agent.cancel({ kind: 'user' }, { keepInbox: true });
+      await tick();
+      t.mock.timers.tick(14_999);
+      await tick();
+      assert.ok(!cleanups.includes('first'));
+      t.mock.timers.tick(1);
+      await tick();
+      assert.ok(cleanups.includes('first'));
+      t.mock.timers.reset();
+      await agent.whenIdle();
+      assert.equal(agent.session.snapshotEvents().at(-1).data.reason.kind,
+        stage === 'prepare' ? 'aborted' : stage === 'track' ? 'error' : 'completed');
+      assert.equal(starts, stage === 'prepare' ? 0 : 1);
+      assert.equal(context.signal.aborted, true);
+      assert.throws(() => context.beforeTool(), /ended/);
+      context.onToolBatch({ additionalContexts: [user('STALE')] });
+      if (stage === 'track') {
+        assert.equal(readCliBinding(agent.session).unconfirmed, true);
+        agent.followup(user('B'));
+        await agent.whenIdle();
+        assert.equal(starts, 1);
+        assert.match(agent.session.snapshotEvents().at(-1).data.reason.error.message, /host operation/);
+        assert.deepEqual(agent.inbox.nextTurn.map(message => message.content[0].text), ['B']);
+      }
+    } finally {
+      t.mock.timers.reset();
+      blocked.resolve();
+      await agent.whenIdle();
+      await tick();
+      unregister();
+    }
+    assert.deepEqual(cleanups, stage === 'prepare' ? ['first', 'second'] : ['second', 'first']);
+    agent.followup(user('C'));
+    await agent.whenIdle();
+    assert.deepEqual(requests, stage === 'track' ? ['A', 'B', 'C'] : ['A', 'C']);
+    assert.doesNotMatch(JSON.stringify(agent.session.deriveMessages()), /STALE/);
+  });
+}
+
+if (process.env.DSH_PROBE_LIFECYCLE === '1') {
+  for (const stage of ['startTurn', 'done', 'track', 'prepare', 'cleanup']) {
+    test(`lifecycle probe: cancel during ${stage}`, async t => {
+      const observationMs = 16_500;
+      const ready = Promise.withResolvers();
+      const release = Promise.withResolvers();
+      let driverSink, starts = 0, cleanups = 0, stops = 0;
+      const { ctx, agent } = await harness(t, (input, sink) => {
+        starts++;
+        driverSink = sink;
+        sink.emit({ type: 'session_bound', sessionId: 'probe-thread' });
+        if (stage !== 'cleanup') ready.resolve();
+        const handle = {
+          done: stage === 'done' ? release.promise : Promise.resolve(),
+          abort() { stops++; },
+        };
+        return stage === 'startTurn' ? release.promise.then(() => handle) : handle;
+      });
+      ctx.externalAgents.registerTurnContributor({ async prepare(context) {
+        if (stage === 'prepare') {
+          ready.resolve();
+          await release.promise;
+        }
+        if (stage === 'track') context.track(release.promise);
+        return async () => {
+          cleanups++;
+          if (stage === 'cleanup') {
+            ready.resolve();
+            await release.promise;
+          }
+        };
+      } });
+      agent.followup(user('CANCEL-PROBE'));
+      await ready.promise;
+      const before = readCliBinding(agent.session);
+      t.diagnostic(`${stage}: confirmed before cancel=${Boolean(before && !before.unconfirmed)}`);
+      const cancelledAt = performance.now();
+      agent.cancel({ kind: 'user' });
+      const idle = agent.whenIdle();
+      let timer;
+      try {
+        const settled = await Promise.race([idle.then(() => true), new Promise(resolve => {
+          timer = setTimeout(() => resolve(false), observationMs);
+        })]);
+        const elapsed = Math.round(performance.now() - cancelledAt);
+        t.diagnostic(`${stage}: ${settled ? 'idle' : 'BLOCKED'} at ${elapsed}ms, stops=${stops}, cleanups=${cleanups}`);
+        assert.ok(settled && elapsed >= 14_900);
+        driverSink?.emit({ type: 'text_delta', text: 'LATE-PROBE' });
+      } finally {
+        clearTimeout(timer);
+        release.resolve();
+      }
+      await idle;
+      await tick();
+      const reason = agent.session.snapshotEvents().at(-1).data.reason.kind;
+      const binding = readCliBinding(agent.session);
+      t.diagnostic(`${stage}: after release reason=${reason}, confirmed=${Boolean(binding && !binding.unconfirmed)}`);
+      assert.equal(starts, stage === 'prepare' ? 0 : 1);
+      assert.equal(cleanups, 1);
+      assert.doesNotMatch(JSON.stringify(agent.session.deriveMessages()), /LATE-PROBE/);
+      assert.equal(reason, 'aborted');
+      if (stage === 'cleanup') assert.deepEqual(binding, before);
+      else assert.ok(!binding || binding.unconfirmed);
+    });
+  }
 }
 
 test('cancel during preparation returns the claim without starting a driver', async t => {
@@ -564,7 +1863,7 @@ test('deprecated agents config is accepted and warns only when non-empty', async
       warn: (...args) => warnings.push(args.join(' ')),
     };
     try {
-      await ctx.plugin(Jsonl, { root: join(root, 'sessions') });
+      await ctx.plugin(Persistence, { root: join(root, 'sessions') });
       for (const service of [LlmRuntime, SessionStore, SessionData, Projections, SystemPrompt,
         Tools, NativeRegistry, AgentRegistry]) await ctx.plugin(service, {});
       await ctx.plugin(Hybrid, { agents });

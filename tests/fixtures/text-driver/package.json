@@ -1,0 +1,8 @@
+{
+  "name": "dsh-test-text-driver",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "main": "./index.mjs",
+  "dsh": { "bundle": { "patch": "./cordis.patch.yml" } }
+}

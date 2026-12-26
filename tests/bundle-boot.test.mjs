@@ -176,10 +176,12 @@ test('DSH app-boot loads dsh-external-agents over @deepseek-ai/dsh-base without 
   const linked = packed ? null : resolveLinkedSuite(profileDir);
 
   try {
-    initProfile(profileDir, packed ? ['@deepseek-ai/dsh-base', 'dsh-external-agents'] : ['@deepseek-ai/dsh-base']);
+    const bundles = ['@deepseek-ai/dsh-base', 'dsh-external-agents'];
+    if (packed) bundles.push('dsh-test-text-driver');
+    initProfile(profileDir, packed ? bundles : ['@deepseek-ai/dsh-base']);
     if (packed) {
       const archives = readdirSync(packed).filter(name => name.endsWith('.tgz'));
-      assert.equal(archives.length, 5);
+      assert.equal(archives.length, 6);
       execFileSync('npm', ['install', '--offline', '--ignore-scripts', '--legacy-peer-deps',
         '--no-audit', '--no-fund', ...archives.map(name => join(packed, name))], { cwd: profileDir });
     } else {
@@ -195,7 +197,7 @@ test('DSH app-boot loads dsh-external-agents over @deepseek-ai/dsh-base without 
       installAnchor: DSH_INSTALL_ANCHOR,
       cwd: workspaceDir,
       home,
-      startedBundles: ['@deepseek-ai/dsh-base', 'dsh-external-agents'],
+      startedBundles: bundles,
       managedBundles: [],
       telemetryDisabledEnv: '1',
       overlayPaths: [join(profileDir, 'test-overlays.json')],
@@ -241,6 +243,31 @@ test('DSH app-boot loads dsh-external-agents over @deepseek-ai/dsh-base without 
       assert.ok(providerIds.includes('local-codex'));
       assert.ok(providerIds.includes('local-claude'));
       assert.ok(providerIds.includes('local-antigravity'));
+
+      if (packed) {
+        const provider = 'independent-text';
+        const entry = [...ctx.loader.entries()].find(item => item.options.id === 'test-text-driver');
+        assert.ok(entry?.fiber);
+        assert.ok(providerIds.includes(provider));
+        const driver = ctx.externalAgents.getDriverByProvider(provider);
+        assert.equal(driver.id, 'text-only');
+        const handle = await ctx.agents.create({
+          sessionId: SessionId('independent-text-session'), meta: { cwd: workspaceDir },
+          agentOptions: { provider, model: 'default' },
+        });
+        const marker = 'INDEPENDENT_TEXT_5E_8741';
+        handle.agent.followup(createUserMessage({ content: [{ type: 'text', text: marker }], source: { kind: 'user' } }));
+        await handle.agent.whenIdle();
+        assert.equal(handle.agent.session.snapshotEvents().at(-1).data.reason.kind, 'completed');
+        const replies = handle.agent.session.deriveMessages().filter(message => message.role === 'assistant');
+        assert.equal(replies.length, 1);
+        assert.ok(replies[0].content[0].text.startsWith('Received: '));
+        assert.equal(replies[0].content[0].text.split(marker).length, 2);
+        await handle.dispose();
+        await entry.fiber.dispose();
+        assert.equal(ctx.externalAgents.getDriverByProvider(provider), undefined);
+        assert.ok(!ctx.llm.listProviders().some(item => item.id === provider));
+      }
 
       for (const [position, expected] of [
         ['before', ['local-claude', 'local-codex', 'local-antigravity']],
@@ -887,6 +914,7 @@ test('DSH web-app bridges PTC tools and imports provider history through the bun
       const stored = await ctx.sessionPersistence.open(importedId, 'read');
       try {
         const { events } = await stored.read(0);
+        assert.equal(events.some(event => event.type === 'plugin:dsh-external-agents/cli-binding'), false);
         assert.equal(events.find((event) => event.type === 'assistant/message').data.message.content[0].text, answer);
       } finally {
         await stored.close();
@@ -1048,6 +1076,10 @@ test('DSH web-app bridges PTC tools and imports provider history through the bun
       const storedBound = await ctx.sessionPersistence.open(importedBoundId, 'read');
       try {
         const { events } = await storedBound.read(0);
+        const binding = events.find(event => event.type === 'plugin:dsh-external-agents/cli-binding');
+        assert.equal(binding.data.imported, true);
+        assert.equal(binding.data.dshSessionId, importedBoundId);
+        assert.equal(binding.data.syncedUpToSeq, binding.seq - 1);
         const assistantEvents = events.filter((e) => e.type === 'assistant/message');
         const allBlocks = assistantEvents.flatMap((e) => e.data?.message?.content || []);
         assert.ok(allBlocks.some((b) => b.type === 'reasoning' && b.text === 'Thinking through the request'));

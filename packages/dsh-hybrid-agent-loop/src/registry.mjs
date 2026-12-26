@@ -15,10 +15,11 @@
  *      so browser UI components can discover engines and icons dynamically.
  */
 
+import { assertValidDriver } from './driver-v1.mjs';
 import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { Service } from '@deepseek-ai/cordis';
 import { LlmAdapter, LlmError, ReasoningEffortId } from '@deepseek-ai/dsh-llm';
 import {
@@ -298,38 +299,6 @@ function normalizeDriverModels(rawModels, driver) {
 }
 
 /**
- * Validate an `ExternalAgentDriver` v1 object at registration time.
- * @param {any} driver
- */
-function assertValidDriver(driver) {
-  if (!driver || typeof driver !== 'object') {
-    throw new TypeError('externalAgents.registerDriver: driver must be an object');
-  }
-  if (driver.contractVersion !== 1) {
-    throw new TypeError(
-      `externalAgents.registerDriver: unsupported contractVersion "${String(driver.contractVersion)}" (expected 1)`,
-    );
-  }
-  if (typeof driver.id !== 'string' || driver.id.trim().length === 0) {
-    throw new TypeError('externalAgents.registerDriver: driver.id must be a non-empty string');
-  }
-  if (
-    !driver.provider ||
-    typeof driver.provider.id !== 'string' ||
-    driver.provider.id.trim().length === 0 ||
-    typeof driver.provider.displayName !== 'string' ||
-    driver.provider.displayName.trim().length === 0
-  ) {
-    throw new TypeError(
-      'externalAgents.registerDriver: driver.provider must provide non-empty id and displayName',
-    );
-  }
-  if (typeof driver.startTurn !== 'function') {
-    throw new TypeError('externalAgents.registerDriver: driver.startTurn must be a function');
-  }
-}
-
-/**
  * Per-driver virtual `LlmAdapter` registered into `ctx.llm`.
  *
  * Metadata methods (`providerInfo`, `listModels`, `resolveModel`) power DSH's native
@@ -517,7 +486,7 @@ class DriverRecord {
       name,
       inputModalities,
       context: { contextWindow },
-      ...(efforts.length > 0
+      ...(this.driver.capabilities?.reasoningEffort !== false && efforts.length > 0
         ? {
             reasoning: {
               efforts: efforts.map((effort) => ({
@@ -576,6 +545,7 @@ export class ExternalAgentsService extends Service {
 
   constructor(ctx, configOptions = {}) {
     super(ctx, 'externalAgents');
+    this.unfinishedHostWork = new Set();
     this.defaultOrder = configOptions.driverOrder ?? [];
     this.contractVersion = EXTERNAL_AGENTS_CONTRACT_VERSION;
     this.supportedContractVersions = SUPPORTED_CONTRACT_VERSIONS;
@@ -1330,6 +1300,21 @@ export class ExternalAgentsService extends Service {
     };
   }
 
+  holdHostWork(sessionId, cwd, operation) {
+    const entry = { sessionId, cwd: resolve(cwd) };
+    this.unfinishedHostWork.add(entry);
+    const release = () => this.unfinishedHostWork.delete(entry);
+    operation.then(release, release);
+  }
+
+  checkHostWork(sessionId, cwd) {
+    for (const entry of this.unfinishedHostWork) {
+      if (entry.sessionId === sessionId || entry.cwd === resolve(cwd)) {
+        throw new Error('Previous host operation still pending in this session or working directory; retry after it finishes.');
+      }
+    }
+  }
+
   /**
    * Run all registered TurnContributors in registration order, collecting MCP servers,
    * extra env vars, system prompt appends, and prompt prefixes. If any contributor throws,
@@ -1340,6 +1325,7 @@ export class ExternalAgentsService extends Service {
   async prepareTurnContributions(info) {
     /** @type {Record<string, { command: string; args: string[]; env?: Record<string, string> }>} */
     const mcpServers = {};
+    let historyToolAvailable = false;
     /** @type {Record<string, string>} */
     const env = {};
     /** @type {string[]} */
@@ -1348,6 +1334,7 @@ export class ExternalAgentsService extends Service {
     const systemPromptAppends = [];
     /** @type {Array<() => void | Promise<void>>} */
     const cleanups = [];
+    const confirmations = [];
 
     const capabilities = normalizeCapabilities(info.driver?.capabilities);
 
@@ -1360,15 +1347,21 @@ export class ExternalAgentsService extends Service {
       planMode: Boolean(info.planMode),
       driverId: String(info.driver?.id || ''),
       providerId: String(info.driver?.provider?.id || ''),
+      modelSelection: info.selection && Object.freeze({ ...info.selection }),
       capabilities,
       signal: info.signal,
-      addMcpServer(name, serverConfig) {
+      onToolBatch: info.onToolBatch,
+      beforeTool: info.beforeTool,
+      track: info.track,
+      onConfirmed(callback) { confirmations.push(callback); },
+      addMcpServer(name, serverConfig, options) {
         if (typeof name !== 'string' || !name) {
           throw new TypeError('addMcpServer: name must be a non-empty string');
         }
         if (!serverConfig || typeof serverConfig.command !== 'string') {
           throw new TypeError('addMcpServer: serverConfig.command must be a string');
         }
+        if (name === 'dsh_host') historyToolAvailable = options?.historyToolAvailable === true;
         mcpServers[name] = {
           command: serverConfig.command,
           args: Array.isArray(serverConfig.args) ? [...serverConfig.args] : [],
@@ -1394,7 +1387,9 @@ export class ExternalAgentsService extends Service {
     const runCleanups = async () => {
       for (let idx = cleanups.length - 1; idx >= 0; idx -= 1) {
         try {
-          await cleanups[idx]();
+          const operation = cleanups[idx]();
+          if (info.waitHost && operation?.then) await info.waitHost(operation, 'cleanup');
+          else await operation;
         } catch (cleanupError) {
           this.hostCtx.logger?.warn('externalAgents: turn contributor cleanup failed:', cleanupError);
         }
@@ -1404,21 +1399,30 @@ export class ExternalAgentsService extends Service {
     try {
       for (const contributor of [...this.contributors]) {
         info.signal?.throwIfAborted();
-        const cleanup = await contributor.prepare(turnContext);
+        const prepared = contributor.prepare(turnContext);
+        const cleanup = info.waitHost && prepared?.then
+          ? await info.waitHost(prepared, 'prepare', late => typeof late === 'function' ? late() : undefined)
+          : await prepared;
         if (typeof cleanup === 'function') {
           cleanups.push(cleanup);
         }
       }
+      info.signal?.throwIfAborted();
     } catch (error) {
+      info.onPrepareFailure?.();
       await runCleanups();
       throw error;
     }
 
     return {
       mcpServers,
+      historyToolAvailable,
       env,
       promptPrefixes,
       systemPromptAppends,
+      confirm() {
+        for (const callback of confirmations) callback();
+      },
       cleanup: runCleanups,
     };
   }
@@ -1469,7 +1473,7 @@ export class ExternalAgentsService extends Service {
 
   /** @param {string | undefined} providerId */
   isExternalProvider(providerId) {
-    return Boolean(providerId && this.driversByProvider.has(providerId));
+    return Boolean(this.driversByProvider.get(providerId)?.disposeLlm);
   }
 
   /**
