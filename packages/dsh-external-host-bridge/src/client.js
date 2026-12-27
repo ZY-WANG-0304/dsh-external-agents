@@ -583,6 +583,7 @@ window.__ModuleLoader__.load({
       let snapshot = EMPTY_SESSION_OVERRIDE_SNAPSHOT;
       const listeners = new Set();
       const inflightReads = new Map();
+      const deferredReads = new Map();
       const versionBySessionId = new Map();
       const pendingWritesBySessionId = new Map();
 
@@ -638,13 +639,17 @@ window.__ModuleLoader__.load({
         classOverrides: normalizeClassOverrides(raw?.classOverrides, fallback?.classOverrides),
       });
 
-      const loadSession = (sessionId) => {
+      const loadSession = (sessionId, context = '') => {
         if (typeof sessionId !== 'string' || !sessionId.trim()) return Promise.resolve(null);
         if (typeof window === 'undefined' || typeof window.fetch !== 'function') {
           return Promise.resolve(null);
         }
+        if (pendingWritesBySessionId.has(sessionId)) {
+          if (context) deferredReads.set(sessionId, context);
+          return Promise.resolve(null);
+        }
         const existingRead = inflightReads.get(sessionId);
-        if (existingRead && isCurrentVersion(sessionId, existingRead.version)) {
+        if (existingRead?.context === context && isCurrentVersion(sessionId, existingRead.version)) {
           return existingRead.promise;
         }
         const reqVersion = nextVersion(sessionId);
@@ -736,7 +741,7 @@ window.__ModuleLoader__.load({
               }));
             }
           });
-        inflightReads.set(sessionId, { version: reqVersion, promise: req });
+        inflightReads.set(sessionId, { context, version: reqVersion, promise: req });
         return req;
       };
 
@@ -838,6 +843,9 @@ window.__ModuleLoader__.load({
           const remaining = Math.max(0, (pendingWritesBySessionId.get(sessionId) || 1) - 1);
           if (remaining === 0) {
             pendingWritesBySessionId.delete(sessionId);
+            const context = deferredReads.get(sessionId);
+            deferredReads.delete(sessionId);
+            if (context) void loadSession(sessionId, context);
             updateSnapshot((prev) => ({
               ...prev,
               pendingBySessionId: { ...prev.pendingBySessionId, [sessionId]: false },
@@ -1028,9 +1036,9 @@ window.__ModuleLoader__.load({
 
       React.useEffect(() => {
         if (menuOpen && sessionId && sessionBridgeStore) {
-          sessionBridgeStore.loadSession(sessionId);
+          sessionBridgeStore.loadSession(sessionId, JSON.stringify([presetId, dirState?.current?.provider]));
         }
-      }, [menuOpen, sessionId, presetId, sessionBridgeStore]);
+      }, [menuOpen, sessionId, presetId, dirState?.current?.provider, sessionBridgeStore]);
 
       React.useEffect(() => {
         setMenuOpen(false);

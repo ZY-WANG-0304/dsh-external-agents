@@ -61,6 +61,7 @@ export const DEFAULT_DISABLED_TOOLS = Object.freeze([
   'create_worktree',
   'ralph',
   'ralph-loop',
+  'team_task_*',
   'team_task_create',
   'team_task_get',
   'team_task_list',
