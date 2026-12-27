@@ -12,10 +12,10 @@
 
 [![npm version](https://img.shields.io/npm/v/dsh-external-agents?color=4d6bfe&label=npm)](https://www.npmjs.com/package/dsh-external-agents)
 [![license](https://img.shields.io/github/license/ZY-WANG-0304/dsh-external-agents?color=22c55e)](./LICENSE)
-[![DSH](https://img.shields.io/badge/DeepSeek%20Harness-%3E%3D0.2.2--rc.3-111827)](https://github.com/deepseek-ai/deepseek-harness#run-from-npm)
+[![DSH](https://img.shields.io/badge/DeepSeek%20Harness-0.2.x-111827)](https://github.com/deepseek-ai/deepseek-harness#run-from-npm)
 [![Node.js](https://img.shields.io/badge/node-%3E%3D22-339933)](https://nodejs.org/)
 
-[功能演示](#功能演示) · [快速开始](#快速开始) · [搭配 T3 Inbox](#搭配-t3-inbox) · [使用指南](./docs/usage.md) · [开发驱动](./docs/build-a-driver.md)
+[功能演示](#功能演示) · [快速开始](#快速开始) · [版本对应与安装](#版本对应与安装) · [搭配 T3 Inbox](#搭配-t3-inbox) · [使用指南](./docs/usage.md) · [开发驱动](./docs/build-a-driver.md)
 
 </div>
 
@@ -85,11 +85,63 @@
 
 ## 快速开始
 
+当前分支面向 DSH `0.2.x`。其他版本请参阅[版本对应与安装](#版本对应与安装)。
+
 1. 安装 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness#run-from-npm) `0.2.2-rc.3` 或同一 0.2.x 系列的更新版本，并登录本地命令行工具（`codex`、`claude` 或 `agy`）。
-2. 在**插件**中安装并启用 `dsh-external-agents`，然后重启当前 DSH Profile。
+2. 在**插件**中安装并启用 `dsh-external-agents@0.2.2`，然后重启当前 DSH Profile。
 3. 打开工作区，在模型选择器旁选择引擎。
 
 [手动安装](./docs/usage.md#install-the-bundle) · [权限与模式](./docs/usage.md#permission--mode-mapping) · [开发与测试](./docs/development.md)
+
+## 版本对应与安装
+
+请按当前 Profile 的 DSH 版本选择插件。下表列出各系列的适用范围。建议为不同系列使用独立的 Profile。
+
+| DeepSeek Harness 版本 | 插件系列 | npm dist-tag | 对应分支 | 安装标识 |
+| --- | --- | --- | --- | --- |
+| `0.4.x`（`>=0.4.0-rc.1 <0.5.0-0`，已验证 `0.4.0-rc.1`） | `0.4.0-rc.1` | `rc` | [`release/0.4.x`](https://github.com/ZY-WANG-0304/dsh-external-agents/tree/release/0.4.x) | `dsh-external-agents@rc` 或 `dsh-external-agents@0.4.0-rc.1` |
+| `0.3.x`（`>=0.3.0-rc.1 <0.4.0-0`，已验证 `0.3.0-rc.5`） | `0.3.x`（当前：`0.3.0-rc.1`） | `next` | `main` / [`release/0.3.x`](https://github.com/ZY-WANG-0304/dsh-external-agents/tree/release/0.3.x) | `dsh-external-agents@next` 或 `dsh-external-agents@0.3.0-rc.1` |
+| `0.2.x`（`>=0.2.2-rc.3 <0.3.0-0`） | `0.2.x`（当前：`0.2.2`） | `latest` | [`release/0.2.x`](https://github.com/ZY-WANG-0304/dsh-external-agents/tree/release/0.2.x) | `dsh-external-agents@latest` 或 `dsh-external-agents@0.2.2` |
+
+### DSH 0.4.x 候选版
+
+使用 Node.js `^24.22.3 || >=26.13.1`。在 DSH **插件**页安装并启用 `dsh-external-agents@rc`，重启当前 Profile。也可以在 DSH 0.4.x 的 Profile 目录中任选一条命令安装。
+
+在由 DSH 提供运行时依赖的 Profile 中，以下命令使用 `--legacy-peer-deps` 避免 npm 另装一套宿主依赖。在 DSH 0.4.0-rc.1 的 Web 测试中，省略该选项后创建会话会报 `Agent preset binding requires a scoped context`。
+
+```bash
+npm install --ignore-scripts --legacy-peer-deps dsh-external-agents@rc
+# 或固定候选版本
+npm install --ignore-scripts --legacy-peer-deps --save-exact dsh-external-agents@0.4.0-rc.1
+```
+
+手动安装后，在 Profile 的 `package.json` 中将 `"dsh-external-agents"` 加入 `dsh.profile.bundles` 并重启 DSH。
+
+### DSH 0.2.x 和 0.3.x 插件页安装
+
+打开 DSH **插件**页面，按你使用的 DSH 系列选择对应版本安装（DSH `0.3.x` 选 `dsh-external-agents@next` / `0.3.0-rc.1`，DSH `0.2.x` 选 `dsh-external-agents@latest` / `0.2.2`），启用后重启当前 DSH Profile。
+
+### 通过命令行安装（在 DSH Profile 目录中执行）
+
+**DSH 0.3.x：**
+
+```bash
+# 在你的 DSH 0.3.x Profile 目录中执行
+npm install dsh-external-agents@next
+# 或固定具体预发布版本：
+npm install dsh-external-agents@0.3.0-rc.1
+```
+
+**DSH 0.2.x：**
+
+```bash
+# 在你的 DSH 0.2.x Profile 目录中执行
+npm install dsh-external-agents@latest
+# 或固定具体 0.2.x 版本：
+npm install dsh-external-agents@0.2.2
+```
+
+安装完成后，确保 Profile 的 `package.json` 中 `dsh.profile.bundles` 包含 `"dsh-external-agents"` 并重启 DSH（详见[手动安装](./docs/usage.md#install-the-bundle)）。
 
 ## 支持的引擎
 
