@@ -530,7 +530,7 @@ window.__ModuleLoader__.load({
             for await (const row of selected()) {
               const projectId = row.id;
               const target = overrides.get(row.path) ?? row.target;
-              const destinationId = workspaces.find(w => w.path === target)?.id;
+              const destinationId = workspace?.workspaceId ?? workspaces.find(w => w.path === target)?.id;
               const update = change => updateSource(item.id, source => {
                 const projects = [...source.projects];
                 let index = projects.findIndex(p => p.id === projectId);

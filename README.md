@@ -15,7 +15,7 @@ Ask a local CLI to edit code, switch agents in the same conversation, and review
 [![DSH](https://img.shields.io/badge/DeepSeek%20Harness-0.4.x-111827)](https://github.com/deepseek-ai/deepseek-harness#run-from-npm)
 [![Node.js](https://img.shields.io/badge/node-%3E%3D22-339933)](https://nodejs.org/)
 
-[In Action](#in-action) · [Quick Start](#quick-start) · [Pairing with T3 Inbox](#pairing-with-t3-inbox) · [User Guide](./docs/usage.md) · [Build a Driver](./docs/build-a-driver.md)
+[In Action](#in-action) · [Quick Start](#quick-start) · [Version Matrix & Installation](#version-matrix--installation) · [Pairing with T3 Inbox](#pairing-with-t3-inbox) · [User Guide](./docs/usage.md) · [Build a Driver](./docs/build-a-driver.md)
 
 </div>
 

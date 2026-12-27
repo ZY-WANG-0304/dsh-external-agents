@@ -907,7 +907,10 @@ test('DSH web-app bridges PTC tools and imports provider history through the bun
       assert.deepEqual(listedAfterImport.data.sessions.map((item) => item.id), [emptySession.id]);
 
       assert.equal(named.sessionIds.includes(importedId), false);
-      const attached = await importApi('import', null, { ...body, projectId:'planning', key:scoped.key });
+      const attached = await importApi('import', null, {
+        ...body, projectId: 'planning', key: scoped.key, target: realpathSync(workspaceDir),
+        workspaceId: scoped.workspaceId, manual: false,
+      });
       assert.equal(attached.data.workspaceId, named.id);
       assert.equal(attached.data.reusedWorkspace, true);
       assert.equal(named.title, 'My Harness title');
