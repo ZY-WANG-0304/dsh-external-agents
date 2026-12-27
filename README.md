@@ -15,7 +15,7 @@ Ask a local CLI to edit code, switch agents in the same conversation, and review
 [![DSH](https://img.shields.io/badge/DeepSeek%20Harness-0.3.x-111827)](https://github.com/deepseek-ai/deepseek-harness#run-from-npm)
 [![Node.js](https://img.shields.io/badge/node-%3E%3D22-339933)](https://nodejs.org/)
 
-[In Action](#in-action) · [Quick Start](#quick-start) · [Pairing with T3 Inbox](#pairing-with-t3-inbox) · [User Guide](./docs/usage.md) · [Build a Driver](./docs/build-a-driver.md)
+[In Action](#in-action) · [Quick Start](#quick-start) · [Version Matrix & Installation](#version-matrix--installation) · [Pairing with T3 Inbox](#pairing-with-t3-inbox) · [User Guide](./docs/usage.md) · [Build a Driver](./docs/build-a-driver.md)
 
 </div>
 
@@ -75,15 +75,50 @@ Open **Harness Bridge** in the composer to preview host context and choose which
 
 ## Quick Start
 
-`release/0.3.x` targets DSH 0.3.x. For DSH 0.2.x, see [main](https://github.com/ZY-WANG-0304/dsh-external-agents/tree/main).
+`main` targets DSH 0.3.x. For DSH 0.2.x, see [`release/0.2.x`](https://github.com/ZY-WANG-0304/dsh-external-agents/tree/release/0.2.x).
 
 This branch supports native session forks. When you switch engines or a native fork is unavailable, the plugin transfers context within a token budget (default cap: 16,000 tokens, adjustable in External Agents settings). With the history tool enabled, agents can retrieve earlier messages on demand.
 
-1. Install [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness#run-from-npm) `>=0.3.0-rc.1 <0.4.0` (tested on `0.3.0-rc.5`) and sign in to a local CLI (`codex`, `claude`, or `agy`).
-2. In **Plugins**, select the `0.3.0-rc.1` prerelease of `dsh-external-agents` (npm `next`), enable it and restart your DSH profile. If only `latest` is available, use [manual setup](./docs/usage.md#install-the-bundle).
+1. Install a matching [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness#run-from-npm) version (see [Version Matrix & Installation](#version-matrix--installation)) and sign in to a local CLI (`codex`, `claude`, or `agy`).
+2. Install the matching `dsh-external-agents` series for your DSH `0.x` line in **Plugins** (or manually in your DSH profile), enable it, and restart your DSH profile.
 3. Open a workspace and choose an engine beside the model picker.
 
 [Manual setup](./docs/usage.md#install-the-bundle) · [Permissions](./docs/usage.md#permission--mode-mapping) · [Development and testing](./docs/development.md)
+
+## Version Matrix & Installation
+
+Each DSH `0.x` minor line pairs with a matching `dsh-external-agents` series. Match the package version to the DSH version installed in your profile, and keep separate DSH profiles when switching across lines.
+
+| DeepSeek Harness | Package series | npm dist-tag | Branch | Install spec |
+| --- | --- | --- | --- | --- |
+| `0.3.x` (`>=0.3.0-rc.1 <0.4.0`, tested on `0.3.0-rc.5`) | `0.3.x` (current: `0.3.0-rc.1`) | `next` | `main` (`release/0.3.x`) | `dsh-external-agents@next` or `dsh-external-agents@0.3.0-rc.1` |
+| `0.2.x` (`>=0.2.2-rc.3 <0.3.0`) | `0.2.x` (current: `0.2.2`) | `latest` | [`release/0.2.x`](https://github.com/ZY-WANG-0304/dsh-external-agents/tree/release/0.2.x) | `dsh-external-agents@latest` or `dsh-external-agents@0.2.2` |
+
+### Install in DSH Plugins UI
+
+Open **Plugins** in DSH and install using the spec for your DSH line (`dsh-external-agents@next` / `0.3.0-rc.1` for DSH `0.3.x`, or `dsh-external-agents@latest` / `0.2.2` for DSH `0.2.x`), then enable it and restart your DSH profile.
+
+### Install via CLI (in your DSH profile directory)
+
+**DSH 0.3.x:**
+
+```bash
+# Inside your DSH 0.3.x profile directory
+npm install dsh-external-agents@next
+# Or pin the exact release candidate:
+npm install dsh-external-agents@0.3.0-rc.1
+```
+
+**DSH 0.2.x:**
+
+```bash
+# Inside your DSH 0.2.x profile directory
+npm install dsh-external-agents@latest
+# Or pin the exact 0.2.x release:
+npm install dsh-external-agents@0.2.2
+```
+
+Then add `"dsh-external-agents"` to `dsh.profile.bundles` in the profile's `package.json` and restart DSH (see [Manual setup](./docs/usage.md#install-the-bundle)).
 
 ## Supported Engines
 
