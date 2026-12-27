@@ -1,4 +1,8 @@
-# External execution compatibility — DSH 0.3.0-rc.4
+# External execution compatibility — DSH 0.3.x
+
+The published `0.3.0-rc.1` bundle passed the [RC.5 gate and npm smoke checks](dsh-compatibility.md#published-candidate--2026-12-27).
+The real CLI matrix below records RC.4 runs, not a repeat on RC.5. Optional
+features depend on driver declarations and the protocol negotiated by each CLI.
 
 Historical audit baseline: `34f7240`. The host owns input admission, durable events, scheduling
 and host tool policy. Drivers own inference and CLI tools. Do not simulate a

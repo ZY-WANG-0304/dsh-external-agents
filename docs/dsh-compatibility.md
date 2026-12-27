@@ -3,7 +3,8 @@
 Start with the [three-way review](development.md#review-an-agent-loop-upgrade).
 Never replace the pristine base just to pass the check. Compare both the changes
 to the official package and the final customization diff, even on a clean merge.
-The RC.2 base matches RC.4 byte-for-byte; the table below was reviewed on RC.4.
+The recorded RC.2 loop and license still match RC.5 byte-for-byte. Keep the
+original baseline until the upstream implementation actually changes.
 
 ```sh
 DSH_MODULES_DIR=/absolute/path/to/target/node_modules \
@@ -22,6 +23,26 @@ separate temporary DSH home. `npm run test:sqlite` runs just the SQLite suite.
 The native suite checks scenario names against `tests/native-baseline.txt`;
 review additions or renames together with the tests. The gate checks that the
 entire inventory actually ran, not just a filtered subset.
+
+## Published candidate — 2026-12-27
+
+`dsh-external-agents@0.3.0-rc.1` (`next`, `428df02`) targets DSH 0.3.x.
+The release gate ran against DSH and Agent Loop `0.3.0-rc.5`, Node `26.13.1`
+and independent Yi driver `0.2.0`. All 462 checks passed: 64 native differential,
+96 runtime/provider/bridge, 175 DSH/JSONL/Yi, 125 SQLite and 2 packed checks.
+The three-way preview reproduced the maintained loop; both Runtime Kit copies matched.
+
+For post-release verification, install the published bundle in a clean directory
+with `npm install --ignore-scripts --legacy-peer-deps dsh-external-agents@0.3.0-rc.1`.
+Check all five package versions and SHA-512 integrities against the release archives.
+Use that lockfile with `npm ci` in fresh test profiles instead of linking the checkout.
+Both base app boot and Web PTC/host bridge/session import passed without the
+workspace loader. These two smoke checks are separate from the release gate.
+
+The [external execution record](external-compatibility.md) distinguishes historical
+CLI evidence from these scripted checks. Do not infer live model behavior, Yi cache
+accounting or DSH 0.4.x support. The stable 0.2.x channel uses separate profiles;
+cross-line configuration migration is not a release requirement.
 
 ## Phase 5 closeout (2026-12-25)
 
