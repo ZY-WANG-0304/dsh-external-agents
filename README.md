@@ -75,7 +75,7 @@ Open **Harness Bridge** in the composer to preview host context and choose which
 
 ## Quick Start
 
-`main` targets DSH 0.3.x. For DSH 0.2.x, see [`release/0.2.x`](https://github.com/ZY-WANG-0304/dsh-external-agents/tree/release/0.2.x).
+This branch targets DSH `0.3.x`. See [Version Matrix & Installation](#version-matrix--installation) for other versions.
 
 This branch supports native session forks. When you switch engines or a native fork is unavailable, the plugin transfers context within a token budget (default cap: 16,000 tokens, adjustable in External Agents settings). With the history tool enabled, agents can retrieve earlier messages on demand.
 
@@ -87,14 +87,29 @@ This branch supports native session forks. When you switch engines or a native f
 
 ## Version Matrix & Installation
 
-Each DSH `0.x` minor line pairs with a matching `dsh-external-agents` series. Match the package version to the DSH version installed in your profile, and keep separate DSH profiles when switching across lines.
+Choose the plugin for the DSH version in your profile. The table shows the supported ranges. Use separate profiles for different DSH lines.
 
 | DeepSeek Harness | Package series | npm dist-tag | Branch | Install spec |
 | --- | --- | --- | --- | --- |
-| `0.3.x` (`>=0.3.0-rc.1 <0.4.0-0`, tested on `0.3.0-rc.5`) | `0.3.x` (current: `0.3.0-rc.1`) | `next` | `main` (`release/0.3.x`) | `dsh-external-agents@next` or `dsh-external-agents@0.3.0-rc.1` |
-| `0.2.x` (`>=0.2.2-rc.3 <0.3.0`) | `0.2.x` (current: `0.2.2`) | `latest` | [`release/0.2.x`](https://github.com/ZY-WANG-0304/dsh-external-agents/tree/release/0.2.x) | `dsh-external-agents@latest` or `dsh-external-agents@0.2.2` |
+| `0.4.x` (`>=0.4.0-rc.1 <0.5.0-0`, tested on `0.4.0-rc.1`) | `0.4.0-rc.1` | `rc` | [`release/0.4.x`](https://github.com/ZY-WANG-0304/dsh-external-agents/tree/release/0.4.x) | `dsh-external-agents@rc` or `dsh-external-agents@0.4.0-rc.1` |
+| `0.3.x` (`>=0.3.0-rc.1 <0.4.0-0`, tested on `0.3.0-rc.5`) | `0.3.x` (current: `0.3.0-rc.1`) | `next` | `main` / [`release/0.3.x`](https://github.com/ZY-WANG-0304/dsh-external-agents/tree/release/0.3.x) | `dsh-external-agents@next` or `dsh-external-agents@0.3.0-rc.1` |
+| `0.2.x` (`>=0.2.2-rc.3 <0.3.0-0`) | `0.2.x` (current: `0.2.2`) | `latest` | [`release/0.2.x`](https://github.com/ZY-WANG-0304/dsh-external-agents/tree/release/0.2.x) | `dsh-external-agents@latest` or `dsh-external-agents@0.2.2` |
 
-### Install in DSH Plugins UI
+### DSH 0.4.x release candidate
+
+Use Node.js `^24.22.3 || >=26.13.1`. Install and enable `dsh-external-agents@rc` in **Plugins** and restart your profile. Alternatively, run one of these commands in the DSH 0.4.x profile directory.
+
+For profiles where DSH supplies the runtime dependencies, `--legacy-peer-deps` keeps npm from installing a second copy of the host packages. In the DSH 0.4.0-rc.1 Web test, omitting this flag caused session creation to fail with `Agent preset binding requires a scoped context`.
+
+```bash
+npm install --ignore-scripts --legacy-peer-deps dsh-external-agents@rc
+# Or pin the release candidate
+npm install --ignore-scripts --legacy-peer-deps --save-exact dsh-external-agents@0.4.0-rc.1
+```
+
+After a manual install, add `"dsh-external-agents"` to `dsh.profile.bundles` in the profile’s `package.json` and restart DSH.
+
+### DSH 0.2.x and 0.3.x in the Plugins UI
 
 Open **Plugins** in DSH and install using the spec for your DSH line (`dsh-external-agents@next` / `0.3.0-rc.1` for DSH `0.3.x`, or `dsh-external-agents@latest` / `0.2.2` for DSH `0.2.x`), then enable it and restart your DSH profile.
 
