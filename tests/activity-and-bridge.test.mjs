@@ -3113,6 +3113,7 @@ test('dsh-external-host-bridge client opens popover menu with details and toggle
             const body = JSON.parse(init.body);
             sessionStateOnServer = {
               enabled: typeof body.enabled === 'boolean' ? body.enabled : sessionStateOnServer.enabled,
+              toolsEnabled: body.tools ?? sessionStateOnServer.toolsEnabled ?? true,
               hostContext:
                 typeof body.hostContext === 'boolean'
                   ? body.hostContext
@@ -3567,6 +3568,24 @@ test('dsh-external-host-bridge client opens popover menu with details and toggle
       (n) => n.props?.['data-dsh-bridge-tool'] === 'taskboard_list',
     )[0];
     assert.ok(userToolRow, 'user-installed plugin tools must still be listed');
+    const sectionSwitch = section => findNodes(findNodes(tree,
+      node => node.props?.['data-dsh-bridge-section'] === section)[0], node => node.props?.role === 'switch')[0];
+    const setTools = async tools => {
+      fetchCalls.length = 0;
+      sectionSwitch('tools').props.onChange(tools);
+      await new Promise(resolve => setTimeout(resolve, 10));
+      const post = fetchCalls.find(call => call.init?.method === 'POST' && call.url.includes('/host-bridge/session'));
+      assert.deepEqual(JSON.parse(post.init.body), { sessionId: 'session-1', tools });
+      tree = render();
+      assert.equal(sectionSwitch('tools').props.checked, tools);
+    };
+    await setTools(false);
+    assert.equal(sectionSwitch('user-tools').props.disabled, true);
+    const pausedRow = findNodes(tree, node => node.props?.['data-dsh-bridge-tool'] === 'taskboard_list')[0];
+    const pausedSwitch = findNodes(pausedRow, node => node.props?.role === 'switch')[0];
+    assert.equal(pausedSwitch.props.disabled, true);
+    assert.equal(pausedSwitch.props.checked, true);
+    await setTools(true);
     assert.equal(
       findNodes(userToolRow, (n) => n.props?.['data-dsh-bridge-tool-tag']).length,
       0,
@@ -3646,6 +3665,14 @@ test('dsh-external-host-bridge client opens popover menu with details and toggle
     tree = render();
     const partialTrigger = findNodes(tree, (n) => n.props?.['data-dsh-host-bridge-hint'] === 'true')[0];
     assert.equal(partialTrigger.props['data-bridge-mode'], 'partial');
+    sectionSwitch('official-tools').props.onChange(false);
+    await new Promise(resolve => setTimeout(resolve, 10));
+    tree = render();
+    assert.equal(sectionSwitch('tools').props.checked, true);
+    await setTools(false);
+    await setTools(true);
+    assert.equal(sectionSwitch('official-tools').props.checked, false);
+    assert.equal(sectionSwitch('user-tools').props.checked, false);
 
     // Toggle master switch off -> POST /api/dsh-external-agents/host-bridge/session { sessionId: 'session-1', enabled: false }
     const sw = findNodes(tree, (n) => n.props?.role === 'switch')[0];
@@ -4308,7 +4335,7 @@ test('settings page renders granular Bridge defaults cards and persists per-item
       {
         id: 'provider:filesystem',
         label: 'filesystem',
-        skills: [{ name: 'dsh-doc', description: 'Docs', provider: 'filesystem', source: 'custom' }],
+        skills: [{ name: 'dsh-doc', description: 'Docs', provider: 'filesystem', source: 'custom' }, { name: 'hidden-guide' }],
       },
     ],
     mcpServers: [{ name: 'demo-mcp', transport: 'stdio', enabled: true, status: 'connected', tools: [] }],
@@ -4409,7 +4436,47 @@ test('settings page renders granular Bridge defaults cards and persists per-item
       tree = render();
     };
     const toggle = name => findNodes(tree, node => node.props?.['data-dsh-settings-tool-toggle'] === name)[0];
+    const master = name => findNodes(tree, node => node.props?.['data-dsh-settings-bridge-toggle'] === name)[0];
+    const clickSwitch = button => { button.props.onClick(); tree = render(); };
+    for (const [section, kind, name] of [['tools', 'tool', 'plugin_manager'], ['skills', 'skill', 'dsh-doc'], ['mcp', 'mcp', 'demo-mcp']]) {
+      search(name);
+      const item = () => findNodes(tree, node => node.props?.[`data-dsh-settings-${kind}-toggle`] === name)[0];
+      clickSwitch(master(section));
+      assert.equal(item().props.disabled, true);
+      assert.equal(item().props['aria-checked'], true);
+      clickSwitch(master(section));
+      clickSwitch(item());
+      assert.equal(master(section).props['aria-checked'], true);
+      clickSwitch(master(section));
+      clickSwitch(master(section));
+      assert.equal(item().props['aria-checked'], false);
+      clickSwitch(item());
+    }
+    const groupSwitch = label => findNodes(tree, node => node.props?.['aria-label'] === label)[0];
+    search('dsh-doc');
+    clickSwitch(groupSwitch('filesystem'));
+    assert.equal(groupSwitch('filesystem').props['aria-checked'], false);
+    search('hidden-guide');
+    assert.equal(groupSwitch('filesystem').props['aria-checked'], true);
+    search('dsh-doc');
+    clickSwitch(groupSwitch('filesystem'));
     search('team_task_future');
+    clickSwitch(groupSwitch('settings.bridge.userTools'));
+    assert.equal(toggle('team_task_future').props['aria-checked'], true);
+    search('web_search');
+    assert.equal(groupSwitch('settings.bridge.userTools').props['aria-checked'], false);
+    assert.equal(toggle('web_search').props['aria-checked'], false);
+    search('team_task_future');
+    clickSwitch(groupSwitch('settings.bridge.userTools'));
+    assert.equal(toggle('team_task_future').props['aria-checked'], false);
+    toggle('team_task_future').props.onClick();
+    tree = render();
+    assert.equal(toggle('team_task_future').props['aria-checked'], true);
+    clickSwitch(master('tools'));
+    clickSwitch(master('tools'));
+    assert.equal(toggle('team_task_future').props['aria-checked'], true);
+    toggle('team_task_future').props.onClick();
+    tree = render();
     assert.equal(toggle('team_task_future').props['aria-checked'], false);
     search('web_search');
     toggle('web_search').props.onClick();

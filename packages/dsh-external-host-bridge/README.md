@@ -18,6 +18,17 @@ When an external engine (`Codex`, `Claude Code`, `Antigravity`, or a third-party
 
 ## Configuration
 
+Tools, Skills and MCP switches pause or resume delivery without changing
+item preferences. A category can stay on with zero selected items. While
+paused, its groups and items show saved choices but cannot be edited.
+Group switches change the displayed items in bulk. Reset restores inheritance.
+
+Provider and preset `disabledTools` lists can retain `team_task_*` and add
+exact exceptions such as `!team_task_get`. An exception applies only within
+that rule, including its redundant fixed names. Removing it restores the
+original list. New tasks stay off. Without the wildcard, lists retain their
+previous meaning. Exceptions do not override host exclusions or Plan mode.
+
 ```yaml
 - id: external-host-bridge
   name: 'dsh-external-host-bridge'
