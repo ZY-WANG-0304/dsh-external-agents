@@ -22,6 +22,21 @@ npm run verify:upgrade
 
 只要有套件缺失，或有用例失败、跳过或标记为待办，检查就不能通过。原生差分测试会将场景名称与 `tests/native-baseline.txt` 逐一核对。新增或重命名场景时，应同时审查清单和测试代码。脚本还会确认清单中的场景已全部执行，防止只运行筛选后的部分用例。
 
+## 0.4 系列候选版发布验证（2026-12-28）
+
+五个 npm 包均已发布为 `0.4.0-rc.1`，使用 `rc` 标签。发布时 `next` 仍指向 `0.3.0-rc.1`，`latest` 仍指向 `0.2.2`。发布前在 DSH 0.4.0-rc.1、Node 24.22.3、Yi 0.2.0 环境中重跑了全部 463 项检查，全部通过。
+
+在空目录中执行 `npm install --ignore-scripts --legacy-peer-deps dsh-external-agents@rc`，对照本地发布归档检查锁文件，五个包的版本和 SHA-512 均一致。将 npm 实际安装的包复制到独立临时 Profile，使用 DSH 自带依赖解析，不链接工作树源码，不加载工作区测试钩子。
+
+以下两项发布后测试均通过，单独统计。测试未使用真实模型账号。
+
+- 基础应用加载插件，未发生 Agent Loop 注册冲突。
+- Web 应用通过宿主桥接使用 PTC 工具，并完成外部会话历史导入。
+
+### 手动安装对照
+
+使用 npm 11.16.0 和 Node 24.22.3 在空目录直接执行 `npm install dsh-external-agents@rc` 时，npm 安装了 34 个包，包括额外的 Cordis、DSH Agent 和 Scope。基础启动检查通过，但 Web 测试在创建会话时两次返回 `Agent preset binding requires a scoped context`。按上文命令只安装五个插件包，Web 测试两次通过。由 DSH 提供运行时依赖的 Profile 请使用 README 中的手动安装命令。该对照未覆盖插件页安装。
+
 ## DSH 0.4.0-rc.1 迁移（2026-12-27）
 
 三方合并保留了外部引擎的路由改动。新建会话、恢复会话和从已有数据启动会话，均使用官方工厂的 `start` 方法。原生差分测试新增了对 `agent/request-finish` 重试条件、`beforeResend` 回调，以及引导消息（steer）入队后显式调用 `wake()` 的验证。

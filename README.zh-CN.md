@@ -13,7 +13,7 @@
 [![npm version](https://img.shields.io/npm/v/dsh-external-agents?color=4d6bfe&label=npm)](https://www.npmjs.com/package/dsh-external-agents)
 [![license](https://img.shields.io/github/license/ZY-WANG-0304/dsh-external-agents?color=22c55e)](./LICENSE)
 [![DSH](https://img.shields.io/badge/DeepSeek%20Harness-0.4.x-111827)](https://github.com/deepseek-ai/deepseek-harness#run-from-npm)
-[![Node.js](https://img.shields.io/badge/node-%3E%3D22-339933)](https://nodejs.org/)
+[![Node.js](https://img.shields.io/badge/node-%5E24.22.3%20%7C%7C%20%3E%3D26.13.1-339933)](https://nodejs.org/)
 
 [功能演示](#功能演示) · [快速开始](#快速开始) · [版本对应与安装](#版本对应与安装) · [搭配 T3 Inbox](#搭配-t3-inbox) · [使用指南](./docs/usage.md) · [开发驱动](./docs/build-a-driver.md)
 
@@ -45,7 +45,7 @@
   <img src="./docs/images/host-bridge-approval.png" alt="Codex 调用 DSH 插件管理器时显示的审批卡片" width="820" />
 </p>
 
-## 0.4.0-alpha.1（开发中）
+## 0.4.0-rc.1 候选版
 
 适配 DSH 0.4.0-rc.1 的统一 Agent 工厂与请求结束事件。会话导入从工作区默认环境读取主目录。
 
@@ -79,27 +79,41 @@
 
 ## 快速开始
 
-当前分支面向 DSH 0.4.x，尚未发布。`main` 分支面向 DSH 0.3.x。使用 DSH 0.2.x 请看 [`release/0.2.x` 分支](https://github.com/ZY-WANG-0304/dsh-external-agents/tree/release/0.2.x)。
+当前分支面向 DSH `0.4.x`。其他版本请参阅[版本对应与安装](#版本对应与安装)。
 
 当前分支支持原生会话分叉。切换引擎或无法原生分叉时，插件按预算传递上下文（默认上限 16,000 tokens，可在「外部智能体」设置中调整）。启用历史工具后，智能体还可以按需查阅更早的对话。
 
 1. 安装对应的 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness#run-from-npm) 版本（见[版本对应与安装](#版本对应与安装)），并登录本地命令行工具（`codex`、`claude` 或 `agy`）。
-2. 在**插件**中（或通过 Profile 手动）安装与你的 DSH `0.x` 系列匹配的 `dsh-external-agents` 版本，启用后重启当前 DSH Profile。
+2. 在**插件**中安装并启用 `dsh-external-agents@0.4.0-rc.1`，重启当前 Profile。
 3. 打开工作区，在模型选择器旁选择引擎。
 
 [手动安装](./docs/usage.md#install-the-bundle) · [权限与模式](./docs/usage.md#permission--mode-mapping) · [开发与测试](./docs/development.md)
 
 ## 版本对应与安装
 
-DeepSeek Harness 每个 `0.x` 次版本系列都对应一条独立的 `dsh-external-agents` 发布线。请按当前 Profile 里的 DSH 版本选择对应的包系列，不同系列之间建议使用独立的 DSH Profile。
+请按当前 Profile 的 DSH 版本选择插件。下表列出各系列的适用范围。建议为不同系列使用独立的 Profile。
 
 | DeepSeek Harness 版本 | 插件系列 | npm dist-tag | 对应分支 | 安装标识 |
 | --- | --- | --- | --- | --- |
-| `0.4.x` (`>=0.4.0-rc.1 <0.5.0-0`) | `0.4.0-alpha.1` | — | `release/0.4.x` | [本地开发版](./docs/development.md) |
-| `0.3.x`（`>=0.3.0-rc.1 <0.4.0`，已验证 `0.3.0-rc.5`） | `0.3.x`（当前：`0.3.0-rc.1`） | `next` | `main`（`release/0.3.x`） | `dsh-external-agents@next` 或 `dsh-external-agents@0.3.0-rc.1` |
-| `0.2.x`（`>=0.2.2-rc.3 <0.3.0`） | `0.2.x`（当前：`0.2.2`） | `latest` | [`release/0.2.x`](https://github.com/ZY-WANG-0304/dsh-external-agents/tree/release/0.2.x) | `dsh-external-agents@latest` 或 `dsh-external-agents@0.2.2` |
+| `0.4.x`（`>=0.4.0-rc.1 <0.5.0-0`，已验证 `0.4.0-rc.1`） | `0.4.0-rc.1` | `rc` | [`release/0.4.x`](https://github.com/ZY-WANG-0304/dsh-external-agents/tree/release/0.4.x) | `dsh-external-agents@rc` 或 `dsh-external-agents@0.4.0-rc.1` |
+| `0.3.x`（`>=0.3.0-rc.1 <0.4.0-0`，已验证 `0.3.0-rc.5`） | `0.3.x`（当前：`0.3.0-rc.1`） | `next` | `main` / [`release/0.3.x`](https://github.com/ZY-WANG-0304/dsh-external-agents/tree/release/0.3.x) | `dsh-external-agents@next` 或 `dsh-external-agents@0.3.0-rc.1` |
+| `0.2.x`（`>=0.2.2-rc.3 <0.3.0-0`） | `0.2.x`（当前：`0.2.2`） | `latest` | [`release/0.2.x`](https://github.com/ZY-WANG-0304/dsh-external-agents/tree/release/0.2.x) | `dsh-external-agents@latest` 或 `dsh-external-agents@0.2.2` |
 
-### 在 DSH 插件页安装
+### DSH 0.4.x 候选版
+
+使用 Node.js `^24.22.3 || >=26.13.1`。在 DSH **插件**页安装并启用 `dsh-external-agents@rc`，重启当前 Profile。也可以在 DSH 0.4.x 的 Profile 目录中任选一条命令安装。
+
+在由 DSH 提供运行时依赖的 Profile 中，以下命令使用 `--legacy-peer-deps` 避免 npm 另装一套宿主依赖。在 DSH 0.4.0-rc.1 的 Web 测试中，省略该选项后创建会话会报 `Agent preset binding requires a scoped context`。
+
+```bash
+npm install --ignore-scripts --legacy-peer-deps dsh-external-agents@rc
+# 或固定候选版本
+npm install --ignore-scripts --legacy-peer-deps --save-exact dsh-external-agents@0.4.0-rc.1
+```
+
+手动安装后，在 Profile 的 `package.json` 中将 `"dsh-external-agents"` 加入 `dsh.profile.bundles` 并重启 DSH。
+
+### DSH 0.2.x 和 0.3.x 插件页安装
 
 打开 DSH **插件**页面，按你使用的 DSH 系列选择对应版本安装（DSH `0.3.x` 选 `dsh-external-agents@next` / `0.3.0-rc.1`，DSH `0.2.x` 选 `dsh-external-agents@latest` / `0.2.2`），启用后重启当前 DSH Profile。
 
