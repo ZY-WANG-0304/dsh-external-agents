@@ -45,9 +45,9 @@ Agents can call DSH skills and plugin tools through `dsh_host`. Here, Codex asks
   <img src="./docs/images/host-bridge-approval.png" alt="Codex calls the DSH plugin manager and DSH presents a native approval card" width="820" />
 </p>
 
-## What's New Since 0.1.2
+## What's New in 0.3.0-rc.1
 
-For the features below, [try the current checkout](./docs/development.md#local-development--testing).
+The first release candidate adds per-preset bridge controls, native skill and MCP delivery, and budgeted context handoff.
 
 ### Manage Agents and Identify Replies
 
@@ -77,10 +77,10 @@ Open **Harness Bridge** in the composer to preview host context and choose which
 
 `release/0.3.x` targets DSH 0.3.x. For DSH 0.2.x, see [main](https://github.com/ZY-WANG-0304/dsh-external-agents/tree/main).
 
-This branch supports native session forks. When you switch engines or a native fork is unavailable, the plugin transfers context within a token budget (default cap: 16,000 tokens, adjustable in External Agents settings). With the history tool enabled, agents can retrieve earlier messages on demand. These features are not included in `0.3.0-alpha.1`.
+This branch supports native session forks. When you switch engines or a native fork is unavailable, the plugin transfers context within a token budget (default cap: 16,000 tokens, adjustable in External Agents settings). With the history tool enabled, agents can retrieve earlier messages on demand.
 
-1. Install [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness#run-from-npm) `>=0.3.0-rc.1 <0.4.0` (tested on `0.3.0-rc.2`) and sign in to a local CLI (`codex`, `claude`, or `agy`).
-2. In **Plugins**, select the `0.3.0-alpha.1` prerelease of `dsh-external-agents` (npm `next`), enable it and restart your DSH profile. If only `latest` (currently `0.2.0`) is available, use [manual setup](./docs/usage.md#install-the-bundle).
+1. Install [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness#run-from-npm) `>=0.3.0-rc.1 <0.4.0` (tested on `0.3.0-rc.5`) and sign in to a local CLI (`codex`, `claude`, or `agy`).
+2. In **Plugins**, select the `0.3.0-rc.1` prerelease of `dsh-external-agents` (npm `next`), enable it and restart your DSH profile. If only `latest` is available, use [manual setup](./docs/usage.md#install-the-bundle).
 3. Open a workspace and choose an engine beside the model picker.
 
 [Manual setup](./docs/usage.md#install-the-bundle) · [Permissions](./docs/usage.md#permission--mode-mapping) · [Development and testing](./docs/development.md)

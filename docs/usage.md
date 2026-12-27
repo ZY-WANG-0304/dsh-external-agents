@@ -16,7 +16,7 @@ Add `dsh-external-agents` to your DSH profile's `package.json` (or install direc
 ```json
 {
   "dependencies": {
-    "dsh-external-agents": "0.3.0-alpha.1"
+    "dsh-external-agents": "0.3.0-rc.1"
   },
   "dsh": {
     "profile": {
@@ -31,7 +31,7 @@ Add `dsh-external-agents` to your DSH profile's `package.json` (or install direc
 
 If installing from **Plugins**, select **Enable now**. The current session keeps its native loop. Restart the DSH profile once to activate External Agents. The engine switcher appears in the composer toolbar and automatically discovers your installed CLIs and available models.
 
-The npm release `0.1.2` predates the settings page, reply badges, per-session bridge controls, and session import. To try these features, [link the current checkout](development.md#local-development--testing).
+Use the `next` tag or pin the version above. The `latest` tag targets DSH 0.2.x.
 
 ## Work in one conversation
 

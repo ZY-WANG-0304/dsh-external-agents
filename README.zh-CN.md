@@ -45,9 +45,9 @@
   <img src="./docs/images/host-bridge-approval.png" alt="Codex 调用 DSH 插件管理器时显示的审批卡片" width="820" />
 </p>
 
-## 0.1.2 之后的新功能
+## 0.3.0-rc.1 新功能
 
-要体验以下功能，请[从当前源码运行](./docs/development.md#local-development--testing)。
+首个候选版支持按预设配置能力桥、原生交付技能与 MCP，以及按预算交接会话上下文。
 
 ### 调整智能体顺序，识别回复来源
 
@@ -77,10 +77,10 @@
 
 `release/0.3.x` 面向 DSH 0.3.x。使用 DSH 0.2.x 请看 [main 分支](https://github.com/ZY-WANG-0304/dsh-external-agents/tree/main)。
 
-当前分支支持原生会话分叉。切换引擎或无法原生分叉时，插件按预算传递上下文（默认上限 16,000 tokens，可在「外部智能体」设置中调整）。启用历史工具后，智能体还可以按需查阅更早的对话。这些功能尚未包含在 `0.3.0-alpha.1` 中。
+当前分支支持原生会话分叉。切换引擎或无法原生分叉时，插件按预算传递上下文（默认上限 16,000 tokens，可在「外部智能体」设置中调整）。启用历史工具后，智能体还可以按需查阅更早的对话。
 
-1. 安装 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness#run-from-npm) `>=0.3.0-rc.1 <0.4.0`（已验证 `0.3.0-rc.2`），并登录本地命令行工具（`codex`、`claude` 或 `agy`）。
-2. 在**插件**中选择 `dsh-external-agents` 的 `0.3.0-alpha.1` 预发布版（npm `next`），启用后重启当前 DSH Profile。若只能选择 `latest`（目前为 `0.2.0`），请改用[手动安装](./docs/usage.md#install-the-bundle)。
+1. 安装 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness#run-from-npm) `>=0.3.0-rc.1 <0.4.0`（已验证 `0.3.0-rc.5`），并登录本地命令行工具（`codex`、`claude` 或 `agy`）。
+2. 在**插件**中选择 `dsh-external-agents` 的 `0.3.0-rc.1` 预发布版（npm `next`），启用后重启当前 DSH Profile。若只能选择 `latest`，请改用[手动安装](./docs/usage.md#install-the-bundle)。
 3. 打开工作区，在模型选择器旁选择引擎。
 
 [手动安装](./docs/usage.md#install-the-bundle) · [权限与模式](./docs/usage.md#permission--mode-mapping) · [开发与测试](./docs/development.md)
