@@ -17,7 +17,10 @@ import { ToolStep } from '@deepseek-ai/dsh-tools/pipeline';
 import { ToolBatchExecutionError } from '@deepseek-ai/dsh-tools';
 import z from '@deepseek-ai/schemastery';
 import { openLocalMcpBridge } from './bridge.mjs';
-import { buildDshHostEnvironmentBlock } from './host-context.mjs';
+import { buildDshHostEnvironmentBlock, collectVisibleSkills, collectVisibleSkillDefinitions } from './host-context.mjs';
+import { classifyTool, normalizeSessionClassOverrides, resolveCapabilityPolicy } from './capability-policy.mjs';
+import { officialToolTag } from './official-tools.mjs';
+import { collectDefaultDisabledTools, matchesAnyToolPattern } from './tool-filter.mjs';
 import {
   DEFAULT_EXCLUDED_TOOLS,
   PLAN_MODE_SAFE_HOST_TOOLS,
@@ -56,13 +59,12 @@ export const HOST_MCP_SERVER_NAME = 'dsh_host';
 export const HOST_BRIDGE_SESSION_EVENT_TYPE = 'plugin:dsh-external-host-bridge/session';
 export const HOST_BRIDGE_SESSION_PROJECTION_KEY = 'externalHostBridge';
 export const HOST_BRIDGE_SESSION_API_PATH = '/api/dsh-external-agents/host-bridge/session';
+export const HOST_BRIDGE_CATALOG_API_PATH = '/api/dsh-external-agents/host-bridge/catalog';
 const MAX_TRACKED_CONTEXT_SESSIONS = 256;
 const EMPTY_LIST = Object.freeze([]);
-const DEFAULT_SESSION_BRIDGE_STATE = Object.freeze({
-  enabled: true,
-  hostContext: true,
-  disabledTools: EMPTY_LIST,
-});
+const DEFAULT_SESSION_BRIDGE_STATE = Object.freeze({ enabled: true });
+const SWITCHES = ['enabled', 'hostContext', 'historyRecall', 'tools'];
+const LISTS = ['disabledTools', 'disabledSkills', 'disabledMcpServers'];
 
 function normalizeDisabledTools(raw) {
   if (!Array.isArray(raw) || raw.length === 0) return EMPTY_LIST;
@@ -83,24 +85,17 @@ function normalizeSessionBridgeState(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return DEFAULT_SESSION_BRIDGE_STATE;
   }
-  const enabled = typeof raw.enabled === 'boolean' ? raw.enabled : true;
-  const hostContext = typeof raw.hostContext === 'boolean' ? raw.hostContext : true;
-  const disabledTools = normalizeDisabledTools(raw.disabledTools);
-  if (enabled && hostContext && disabledTools.length === 0) {
-    return DEFAULT_SESSION_BRIDGE_STATE;
-  }
-  return Object.freeze({ enabled, hostContext, disabledTools });
+  const state = { enabled: true };
+  for (const key of SWITCHES) if (typeof raw[key] === 'boolean') state[key] = raw[key];
+  for (const key of LISTS) if (Array.isArray(raw[key])) state[key] = normalizeDisabledTools(raw[key]);
+  if (Array.isArray(raw.legacyExcluded) && !state.disabledTools) state.legacyExcluded = normalizeDisabledTools(raw.legacyExcluded);
+  const classes = normalizeSessionClassOverrides(raw.classOverrides);
+  if (Object.keys(classes).length) state.classOverrides = Object.freeze(classes);
+  return Object.freeze(state);
 }
 
 function sessionBridgeStateEquals(a, b) {
-  if (a === b) return true;
-  if (!a || !b) return false;
-  if (a.enabled !== b.enabled || a.hostContext !== b.hostContext) return false;
-  if (a.disabledTools.length !== b.disabledTools.length) return false;
-  for (let i = 0; i < a.disabledTools.length; i += 1) {
-    if (a.disabledTools[i] !== b.disabledTools[i]) return false;
-  }
-  return true;
+  return a === b || JSON.stringify(a) === JSON.stringify(b);
 }
 
 function summarizeToolDescription(description) {
@@ -123,6 +118,68 @@ function classifyBridgedTool(toolName) {
   return 'other';
 }
 
+function publicPrefix(name) {
+  return `mcp__${name}__`.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 51);
+}
+
+function managedServers(entries, state, policy, excluded) {
+  const servers = new Map();
+  for (const [name, entry] of Object.entries(entries ?? {})) {
+    if (!entry || !name || name === HOST_MCP_SERVER_NAME || name === '__proto__') continue;
+    const values = [entry.command, entry.cwd, entry.url, ...(entry.args ?? []), ...Object.values(entry.env ?? {}), ...Object.values(entry.headers ?? {})];
+    const credentialManaged = Boolean(entry.oauth) || values.some(value => typeof value === 'string' && value.includes('${'));
+    const supported = entry.transport === 'stdio' ? Boolean(entry.command) : entry.transport === 'streamable-http' && Boolean(entry.url);
+    const prefix = publicPrefix(name);
+    const blocked = excluded.some(pattern => pattern.startsWith(prefix) || matchesAnyToolPattern(prefix, [pattern]));
+    const disabledReason = entry.enabled === false ? 'server-disabled' : credentialManaged ? 'credential-managed'
+      : !supported ? 'unsupported' : blocked ? 'policy-excluded' : null;
+    const enabled = policy.mcp && !disabledReason && !state.disabledMcpServers.includes(name);
+    servers.set(name, { name, transport: entry.transport, enabled, credentialManaged, disabledReason, tools: [] });
+  }
+  return servers;
+}
+
+function buildSkillGroups(skills, policy, sessionState) {
+  const disabled = new Set(Array.isArray(sessionState?.disabledSkills) ? sessionState.disabledSkills : []);
+  const groups = new Map();
+  const flat = [];
+  for (const skill of Array.isArray(skills) ? skills : []) {
+    if (!skill || typeof skill.name !== 'string') continue;
+    const provider =
+      typeof skill.provider === 'string' && skill.provider ? skill.provider : 'unknown';
+    const source = typeof skill.source === 'string' && skill.source ? skill.source : 'custom';
+    const key = `provider:${provider}`;
+    const label = provider;
+    let group = groups.get(key);
+    if (!group) {
+      group = {
+        id: key,
+        label,
+        kind: 'provider',
+        total: 0,
+        enabledCount: 0,
+        skills: [],
+      };
+      groups.set(key, group);
+    }
+    const enabled = policy.skills !== false && !disabled.has(skill.name);
+    group.total += 1;
+    if (enabled) group.enabledCount += 1;
+    const entry = {
+      name: skill.name,
+      description: typeof skill.description === 'string' ? skill.description : '',
+      provider,
+      source,
+      enabled,
+    };
+    group.skills.push(entry);
+    flat.push(entry);
+  }
+  const list = Array.from(groups.values()).sort((a, b) => a.label.localeCompare(b.label));
+  return { skills: flat, groups: list };
+}
+
+
 const sessionBridgeStateSchema = Object.freeze({
   parse(value) {
     if (!value || typeof value !== 'object' || Array.isArray(value)) {
@@ -137,7 +194,7 @@ const sessionBridgeStateSchema = Object.freeze({
 
 export const externalHostBridgeProjectionDefinition = Object.freeze({
   key: HOST_BRIDGE_SESSION_PROJECTION_KEY,
-  stateVersion: 2,
+  stateVersion: 9,
   stateSchema: sessionBridgeStateSchema,
   init: () => DEFAULT_SESSION_BRIDGE_STATE,
   apply: (state, event) => {
@@ -145,11 +202,11 @@ export const externalHostBridgeProjectionDefinition = Object.freeze({
     if (!record || record.type !== HOST_BRIDGE_SESSION_EVENT_TYPE) return state;
     const data = record.data;
     if (!data || typeof data !== 'object' || Array.isArray(data)) return state;
-    const next = normalizeSessionBridgeState({
-      enabled: typeof data.enabled === 'boolean' ? data.enabled : state?.enabled,
-      hostContext: typeof data.hostContext === 'boolean' ? data.hostContext : state?.hostContext,
-      disabledTools: Array.isArray(data.disabledTools) ? data.disabledTools : state?.disabledTools,
-    });
+    if (data.reset === true || data.customized === false) return DEFAULT_SESSION_BRIDGE_STATE;
+    const legacy = Array.isArray(data.disabledTools) && !('classOverrides' in data || 'customized' in data || 'tools' in data);
+    const next = normalizeSessionBridgeState(legacy
+      ? { ...state, ...data, disabledTools: undefined, legacyExcluded: data.disabledTools }
+      : { ...state, ...data });
     return sessionBridgeStateEquals(state, next) ? state : next;
   },
   wire: {
@@ -195,7 +252,9 @@ export class ExternalHostBridgeService extends Service {
 
   static Config = z.object({
     enabled: z.boolean().default(true),
-    bridgeWebTools: z.boolean().default(false),
+    bridgeWebTools: z.boolean().default(true),
+    bridgeSkills: z.boolean().default(true),
+    activateSkillGatedTools: z.boolean().default(true),
     bridgeMcpTools: z.boolean().default(true),
     bridgeSubagentTools: z.boolean().default(true),
     includeTools: z.array(z.string()).default([]),
@@ -208,6 +267,7 @@ export class ExternalHostBridgeService extends Service {
     this.config = config;
     /** @type {Set<() => void>} */
     this.openClosers = new Set();
+    this.activatedSkills = new WeakMap();
     /** @type {Map<string, string>} `${sessionId}:${driverId}` -> sha256 of last injected prompt-fallback `<dsh-host-environment>` */
     this.lastContextHashBySession = new Map();
     /** @type {any} */
@@ -255,6 +315,11 @@ export class ExternalHostBridgeService extends Service {
 
     this.hostCtx.inject(['connection'], (connCtx) => {
       connCtx.connection.fetch.register({
+        path: HOST_BRIDGE_CATALOG_API_PATH,
+        methods: ['GET'],
+        fetch: async request => this.handleBridgeCatalogRequest(request),
+      });
+      connCtx.connection.fetch.register({
         path: HOST_BRIDGE_SESSION_API_PATH,
         methods: ['GET', 'POST'],
         requestBody: 'buffered',
@@ -289,10 +354,11 @@ export class ExternalHostBridgeService extends Service {
         }
       } catch {}
     }
-    if (session && typeof session.events === 'function') {
+    const events = session?.snapshotEvents ?? session?.events;
+    if (typeof events === 'function') {
       let current = DEFAULT_SESSION_BRIDGE_STATE;
       let found = false;
-      for (const event of session.events()) {
+      for (const event of events.call(session)) {
         const record = pluginRecordOf(event);
         if (record && record.type === HOST_BRIDGE_SESSION_EVENT_TYPE && record.data && typeof record.data === 'object') {
           current = externalHostBridgeProjectionDefinition.apply(current, event);
@@ -372,106 +438,156 @@ export class ExternalHostBridgeService extends Service {
     return activeDriver.capabilities?.mcpServers !== false;
   }
 
-  /**
-   * Inspect the real candidate DSH tools currently bridgeable for a live session.
-   * Respects the session's active Preset (`minimal` supports none) and Plan mode.
-   * @param {string} sessionId
-   */
+  resolveDelivery({ sessionId, session, providerId, presetId, planMode, supportsMcp = true, nativeSkills = false, parentAgent }) {
+    const registry = this.hostCtx.get('externalAgents');
+    const activePreset = presetId || this.hostCtx.get('agentPresets')?.defaultId || 'standard';
+    const defaults = registry?.getBridgeDefaults?.(providerId, activePreset);
+    const stored = sessionId ? this.getSessionBridgeState(sessionId, session) : DEFAULT_SESSION_BRIDGE_STATE;
+    const policy = resolveCapabilityPolicy({ config: this.config,
+      providerDefaults: registry?.getExplicitBridgeClassOverrides?.(providerId, activePreset),
+      sessionOverrides: stored.classOverrides });
+    const { legacyExcluded = [], ...overrides } = stored;
+    const state = { hostContext: true, historyRecall: true, tools: true, disabledSkills: [], disabledMcpServers: [],
+      classOverrides: {}, ...defaults, ...overrides };
+    const active = this.config.enabled && state.enabled && activePreset !== 'minimal';
+    const allowed = active && supportsMcp;
+    const excluded = [...(this.config.excludeTools ?? []), ...(state.disabledTools ?? []), ...legacyExcluded];
+    const classPolicies = {
+      mcp: allowed && !planMode && policy.mcp,
+      skills: active && (supportsMcp || nativeSkills) && policy.skills && !matchesAnyToolPattern('skill', excluded),
+    };
+    const scoped = parentAgent && this.hostCtx.get('agentPresets')?.serviceFor?.(parentAgent, 'mcpManager');
+    const entries = (scoped ?? this.hostCtx.get('mcpManager'))?.entries?.() ?? {};
+    const servers = managedServers(entries, state, classPolicies, excluded);
+    return { activePreset, allowed, state, stored, defaults, legacyExcluded, classPolicies, servers, entries, nativeSkills, supportsMcp, planMode };
+  }
+
+  resolveCatalog(schemas, options) {
+    const { activePreset, allowed, state, stored, defaults, legacyExcluded, classPolicies, servers, nativeSkills, supportsMcp, planMode } =
+      options.delivery ?? this.resolveDelivery(options);
+    const { inspect = true, hasStep = true, staticCatalog = false } = options;
+    const config = { ...this.config, planMode, bridgeMcpTools: true };
+    const candidates = schemas.filter(({ name }) => name !== SESSION_HISTORY_TOOL_NAME &&
+      classifyTool(name) !== 'workspace' && shouldBridgeTool(name, config));
+    const names = candidates.map(entry => entry.name);
+    const baseline = defaults?.disabledTools ?? collectDefaultDisabledTools(names);
+    state.disabledTools = stored.disabledTools ?? normalizeDisabledTools([
+      ...legacyExcluded, ...baseline.flatMap(pattern => pattern === 'team_task_*' ? names.filter(name => name.startsWith('team_task_')) : [pattern]),
+    ]);
+    const managed = [HOST_MCP_SERVER_NAME, ...servers.keys()].sort((left, right) => right.length - left.length);
+    const owner = name => managed.find(server => name.startsWith(publicPrefix(server)));
+    const enabled = name => {
+      if (!allowed || matchesAnyToolPattern(name, state.disabledTools)) return false;
+      switch (classifyTool(name)) {
+        case 'mcp': return classPolicies.mcp && !owner(name) && !state.disabledMcpServers.some(server => name.startsWith(publicPrefix(server)));
+        case 'skills': return !nativeSkills && classPolicies.skills && (name === 'skill' || !state.disabledSkills.includes(name.slice(6)));
+        default: return state.tools;
+      }
+    };
+    const catalog = buildBridgedToolCatalog(candidates.filter(entry => enabled(entry.name)), config);
+    const historyRecallSupported = Boolean(hasStep && supportsMcp && activePreset !== 'minimal' && shouldBridgeTool(SESSION_HISTORY_TOOL_NAME, config));
+    if (matchesAnyToolPattern(SESSION_HISTORY_TOOL_NAME, state.disabledTools)) state.historyRecall = false;
+    if (allowed && historyRecallSupported && state.historyRecall && !catalog.mcpToDsh.has(SESSION_HISTORY_TOOL_NAME)) {
+      catalog.mcpTools.push(SESSION_HISTORY_TOOL_DESCRIPTOR);
+    }
+    if (!inspect) return { catalog, effectiveState: state };
+    const tools = [];
+    const preview = buildBridgedToolCatalog(candidates, config);
+    for (const { name, description } of candidates) {
+      const category = classifyTool(name);
+      const row = { name, description: summarizeToolDescription(description), enabled: enabled(name) };
+      if (category === 'mcp') {
+        const server = owner(name) ?? name.slice(5).split('__')[0];
+        if (server === HOST_MCP_SERVER_NAME) continue;
+        if (!servers.has(server)) servers.set(server, { name: server, enabled: classPolicies.mcp && !state.disabledMcpServers.includes(server), tools: [] });
+        const group = servers.get(server);
+        group.tools.push({ ...row, enabled: group.enabled && (group.transport ? true : row.enabled), fullName: name, name: name.slice(server.length + 7) });
+      } else if (category === 'host' && supportsMcp) {
+        const tag = officialToolTag(name);
+        tools.push({ ...row, category: classifyBridgedTool(name), mcpName: catalog.dshToMcp.get(name) ?? preview.dshToMcp.get(name), ...(tag ? { tag } : {}) });
+      }
+    }
+    tools.sort((left, right) => Number(Boolean(right.tag)) - Number(Boolean(left.tag)));
+    for (const server of servers.values()) {
+      if (staticCatalog) server.enabled = !server.disabledReason;
+      else if (!server.enabled && !server.disabledReason) {
+        server.disabledReason = !supportsMcp ? 'driver-unsupported' : planMode ? 'plan-mode'
+          : !classPolicies.mcp ? 'class-off' : 'session-disabled';
+      }
+    }
+    return { catalog, effectiveState: state, classPolicies, tools, mcpServers: [...servers.values()], historyRecallSupported,
+      hasSessionOverrides: !sessionBridgeStateEquals(stored, DEFAULT_SESSION_BRIDGE_STATE) };
+  }
+
+  async inspectCatalog(requestedPresetId) {
+    const presets = this.hostCtx.get('agentPresets');
+    const defaultPresetId = presets?.defaultId || 'standard';
+    const presetId = requestedPresetId?.trim() || defaultPresetId;
+    const result = { presetId, defaultPresetId, bridgeSupported: presetId !== 'minimal', globalEnabled: this.config.enabled,
+      globalBridgeMcp: this.config.bridgeMcpTools !== false, globalBridgeSkills: this.config.bridgeSkills !== false,
+      presets: (await presets?.list?.() ?? []).map(({ id, name }) => ({ id, name: name || id, isDefault: id === defaultPresetId })),
+      tools: [], skills: [], skillGroups: [], mcpServers: [] };
+    if (!result.bridgeSupported) return result;
+    const lease = await presets?.acquireScope?.(presetId);
+    try {
+      if (!lease?.key && (presets?.acquireScope || presetId !== defaultPresetId)) throw new Error('Preset scope unavailable');
+      const service = this.hostCtx.get('tools');
+      const declarations = service?.getAll(lease?.key) ?? [];
+      const schemas = bridgeSchemas(service, { declarations, agent: lease?.key }, this.hostCtx.logger);
+      const { tools, mcpServers, classPolicies, effectiveState } = this.resolveCatalog(schemas, { presetId, staticCatalog: true });
+      const skills = await this.hostCtx.get('skills')?.list?.({ scope: lease?.key }) ?? [];
+      const view = buildSkillGroups(skills.filter(skill => skill.invocation?.modelInvocable !== false), classPolicies, effectiveState);
+      return { ...result, tools, mcpServers, skills: view.skills, skillGroups: view.groups };
+    } finally {
+      if (lease?.[Symbol.asyncDispose]) await lease[Symbol.asyncDispose]();
+      else await lease?.dispose?.();
+    }
+  }
+
+  async handleBridgeCatalogRequest(request) {
+    if (request.method !== 'GET') return Response.json({ error: 'Method not allowed' }, { status: 405 });
+    try {
+      const presetId = new URL(request.url).searchParams.get('presetId');
+      return Response.json(await this.inspectCatalog(presetId), { headers: { 'cache-control': 'no-store' } });
+    } catch (error) {
+      return Response.json({ error: error.message }, { status: 500 });
+    }
+  }
+
   async inspectSessionTools(sessionId) {
-    const parentAgent = this.hostCtx.get?.('agents')?.get?.(sessionId);
+    const parentAgent = this.hostCtx.get('agents')?.get(sessionId);
     const session = parentAgent?.session ?? this.resolveSession(sessionId);
     const presetId = this.resolveAgentPresetId(parentAgent, session);
     const planMode = this.resolvePlanModeActive(parentAgent, session);
     const hostContextSupported = presetId !== 'minimal';
-    if (!parentAgent || presetId === 'minimal') {
-      return { tools: [], presetId, planMode, hostContextSupported, hostContextPreview: '' };
-    }
-    const driverSupportsMcp = this.resolveDriverSupportsMcp(parentAgent);
-    const toolsService = this.resolveToolsService(parentAgent);
-    if (!toolsService) {
-      return { tools: [], presetId, planMode, hostContextSupported, hostContextPreview: '' };
-    }
-
-    const toolStep = captureTools(toolsService, parentAgent, this.hostCtx.logger);
-    const schemas = bridgeSchemas(toolsService, toolStep, this.hostCtx.logger);
-    const catalog = buildBridgedToolCatalog(schemas, {
-      ...this.config,
-      planMode,
-    });
-    const schemaByName = new Map();
-    for (const schema of schemas || []) {
-      if (schema && typeof schema.name === 'string') {
-        schemaByName.set(schema.name, schema);
-      }
-    }
-
-    const sessionState = this.getSessionBridgeState(sessionId, parentAgent.session);
-    const disabledSet = new Set(sessionState.disabledTools);
-    const tools = driverSupportsMcp
-      ? catalog.mcpTools.map((mcpTool) => {
-          const dshName = catalog.mcpToDsh.get(mcpTool.name) || mcpTool.name;
-          const schema = schemaByName.get(dshName);
-          return {
-            name: dshName,
-            mcpName: mcpTool.name,
-            category: classifyBridgedTool(dshName),
-            description: summarizeToolDescription(schema?.description || mcpTool.description),
-            enabled: !disabledSet.has(dshName),
-          };
-        })
-      : [];
-
+    const service = parentAgent && hostContextSupported && this.resolveToolsService(parentAgent);
+    const toolStep = captureTools(service, parentAgent, this.hostCtx.logger);
+    const schemas = bridgeSchemas(service, toolStep, this.hostCtx.logger);
+    const providerId = parentAgent?.model?.current?.()?.provider;
+    const nativeSkills = this.hostCtx.get('externalAgents')?.getDriverByProvider?.(providerId)?.capabilities?.skills === true;
+    const { catalog, ...inspection } = this.resolveCatalog(schemas, { sessionId, session, presetId, planMode, parentAgent,
+      providerId, nativeSkills, supportsMcp: this.resolveDriverSupportsMcp(parentAgent), hasStep: Boolean(toolStep) });
+    const cwd = (session && this.hostCtx.get('workingDirectory')?.get(session)) || parentAgent?.workingDirectory?.current?.() || session?.header?.cwd || process.cwd();
+    const permission = parentAgent?.permission?.current?.() || session?.header?.permission || 'default';
+    const skills = toolStep ? await collectVisibleSkills(this.hostCtx, parentAgent, cwd) : [];
+    const view = buildSkillGroups(skills, inspection.classPolicies, inspection.effectiveState);
     let hostContextPreview = '';
-    try {
-      const activeMcpTools = [];
-      const activeMcpToDsh = new Map();
-      const activeDshToMcp = new Map();
-      for (const mcpTool of catalog.mcpTools) {
-        const dshName = catalog.mcpToDsh.get(mcpTool.name) || mcpTool.name;
-        if (disabledSet.has(dshName)) continue;
-        activeMcpToDsh.set(mcpTool.name, dshName);
-        activeDshToMcp.set(dshName, mcpTool.name);
-        if (driverSupportsMcp) {
-          activeMcpTools.push(mcpTool);
-        }
-      }
-      const cwd =
-        (session && this.hostCtx.get('workingDirectory')?.get(session)) ||
-        (typeof parentAgent.workingDirectory?.current === 'function' && parentAgent.workingDirectory.current()) ||
-        session?.header?.cwd ||
-        process.cwd();
-      const permission =
-        (typeof parentAgent.permission?.current === 'function' && parentAgent.permission.current()) ||
-        session?.header?.permission ||
-        'default';
-      hostContextPreview = await buildDshHostEnvironmentBlock({
-        hostCtx: this.hostCtx,
-        parentAgent,
-        turnContext: {
-          sessionId,
-          agentPresetId: presetId,
-          planMode,
-          cwd,
-          permission,
-        },
-        toolStep,
-        bridgedTools: activeMcpTools,
-        mcpToDsh: activeMcpToDsh,
-        dshToMcp: activeDshToMcp,
-        mcpServerName: HOST_MCP_SERVER_NAME,
-        mcpBridged: driverSupportsMcp && activeMcpTools.length > 0,
-      });
-    } catch {
-      hostContextPreview = '';
+    if (toolStep && this.config.enabled && inspection.effectiveState.enabled && inspection.effectiveState.hostContext) {
+      try {
+        hostContextPreview = await buildDshHostEnvironmentBlock({ hostCtx: this.hostCtx, parentAgent, toolStep,
+          turnContext: { sessionId, agentPresetId: presetId, planMode, cwd, permission },
+          bridgedTools: catalog.mcpTools, mcpToDsh: catalog.mcpToDsh, dshToMcp: catalog.dshToMcp,
+          disabledSkills: inspection.effectiveState.disabledSkills,
+          mcpServerName: HOST_MCP_SERVER_NAME, mcpBridged: catalog.mcpTools.length > 0 });
+      } catch {}
     }
+    return { ...inspection, presetId, planMode, hostContextSupported, hostContextPreview, skills: view.skills, skillGroups: view.groups };
+  }
 
-    return {
-      tools,
-      presetId,
-      planMode,
-      hostContextSupported,
-      hostContextPreview,
-    };
+  async sessionView(sessionId) {
+    const { effectiveState, ...inspection } = await this.inspectSessionTools(sessionId);
+    const { tools, ...state } = effectiveState;
+    return { sessionId, ...state, toolsEnabled: tools, ...inspection, globalEnabled: Boolean(this.config.enabled) };
   }
 
   /**
@@ -506,41 +622,30 @@ export class ExternalHostBridgeService extends Service {
       error.status = 400;
       throw error;
     }
+    const invalid = message => { throw Object.assign(new TypeError(message), { status: 400 }); };
+    if (![...SWITCHES, ...LISTS, 'classOverrides'].some(key => key in patch) && patch.reset !== true) invalid('Missing bridge patch');
+    for (const key of SWITCHES) if (key in patch && typeof patch[key] !== 'boolean') invalid(key + ' must be a boolean');
+    for (const key of LISTS) {
+      if (!(key in patch)) continue;
+      const list = patch[key];
+      if (!Array.isArray(list) || list.length > 512 || list.some(value => typeof value !== 'string')) invalid(key + ' must be an array of strings (max 512 items)');
+    }
+    if ('classOverrides' in patch) {
+      const classes = patch.classOverrides;
+      if (!classes || typeof classes !== 'object' || Array.isArray(classes) ||
+          Object.keys(classes).length !== Object.keys(normalizeSessionClassOverrides(classes)).length) invalid('Invalid classOverrides');
+    }
     const current = this.getSessionBridgeState(normalizedId, session);
-    const next = normalizeSessionBridgeState({
-      enabled: typeof patch.enabled === 'boolean' ? patch.enabled : current.enabled,
-      hostContext: typeof patch.hostContext === 'boolean' ? patch.hostContext : current.hostContext,
-      disabledTools: Array.isArray(patch.disabledTools) ? patch.disabledTools : current.disabledTools,
-    });
+    const next = patch.reset === true ? DEFAULT_SESSION_BRIDGE_STATE : normalizeSessionBridgeState({ ...current, ...patch });
     if (!sessionBridgeStateEquals(current, next)) {
       if (typeof session.append === 'function') {
-        appendPluginRecord(session, HOST_BRIDGE_SESSION_EVENT_TYPE, {
-          enabled: next.enabled,
-          hostContext: next.hostContext,
-          disabledTools: [...next.disabledTools],
-        });
-        const sessionsService = this.hostCtx.get?.('sessions');
-        if (typeof sessionsService?.flush === 'function') {
-          await sessionsService.flush(session);
-        }
+        appendPluginRecord(session, HOST_BRIDGE_SESSION_EVENT_TYPE, patch.reset === true ? { reset: true } : { ...next, classOverrides: next.classOverrides ?? {} });
+        await this.hostCtx.get('sessions')?.flush?.(session);
       } else {
         this.sessionOverridesFallback.set(normalizedId, next);
       }
     }
-    const resolved = this.getSessionBridgeState(normalizedId, session);
-    const inspection = await this.inspectSessionTools(normalizedId);
-    return {
-      sessionId: normalizedId,
-      enabled: resolved.enabled,
-      hostContext: resolved.hostContext,
-      disabledTools: [...resolved.disabledTools],
-      tools: inspection.tools,
-      presetId: inspection.presetId,
-      planMode: inspection.planMode,
-      hostContextSupported: inspection.hostContextSupported,
-      hostContextPreview: inspection.hostContextPreview,
-      globalEnabled: Boolean(this.config.enabled),
-    };
+    return this.sessionView(normalizedId);
   }
 
   /**
@@ -579,23 +684,7 @@ export class ExternalHostBridgeService extends Service {
           { status: 404, headers: { 'cache-control': 'no-store' } },
         );
       }
-      const state = this.getSessionBridgeState(sessionId, session);
-      const inspection = await this.inspectSessionTools(sessionId);
-      return Response.json(
-        {
-          sessionId,
-          enabled: state.enabled,
-          hostContext: state.hostContext,
-          disabledTools: [...state.disabledTools],
-          tools: inspection.tools,
-          presetId: inspection.presetId,
-          planMode: inspection.planMode,
-          hostContextSupported: inspection.hostContextSupported,
-          hostContextPreview: inspection.hostContextPreview,
-          globalEnabled: Boolean(this.config.enabled),
-        },
-        { headers: { 'cache-control': 'no-store' } },
-      );
+      return Response.json(await this.sessionView(sessionId), { headers: { 'cache-control': 'no-store' } });
     }
 
     let body;
@@ -611,36 +700,8 @@ export class ExternalHostBridgeService extends Service {
     if (!sessionId) {
       return Response.json({ error: 'sessionId is required' }, { status: 400 });
     }
-    const hasEnabled = typeof body.enabled === 'boolean';
-    const hasHostContext = typeof body.hostContext === 'boolean';
-    const hasDisabledTools = Array.isArray(body.disabledTools);
-    if (body.disabledTools !== undefined && !hasDisabledTools) {
-      return Response.json(
-        { error: 'disabledTools must be an array of strings (max 512 items)' },
-        { status: 400 },
-      );
-    }
-    if (!hasEnabled && !hasHostContext && !hasDisabledTools) {
-      return Response.json(
-        { error: 'At least one of enabled, hostContext, or disabledTools must be provided' },
-        { status: 400 },
-      );
-    }
-    if (
-      hasDisabledTools &&
-      (body.disabledTools.length > 512 || body.disabledTools.some((item) => typeof item !== 'string'))
-    ) {
-      return Response.json(
-        { error: 'disabledTools must be an array of strings (max 512 items)' },
-        { status: 400 },
-      );
-    }
     try {
-      const result = await this.updateSessionBridgeState(sessionId, {
-        ...(hasEnabled ? { enabled: body.enabled } : {}),
-        ...(hasHostContext ? { hostContext: body.hostContext } : {}),
-        ...(hasDisabledTools ? { disabledTools: body.disabledTools } : {}),
-      });
+      const result = await this.updateSessionBridgeState(sessionId, body);
       return Response.json(result, { headers: { 'cache-control': 'no-store' } });
     } catch (error) {
       const status = typeof error?.status === 'number' ? error.status : 500;
@@ -663,19 +724,46 @@ export class ExternalHostBridgeService extends Service {
     );
   }
 
-  /**
-   * Resolve visible admitted tools for `parentAgent`, filter against bridge policy,
-   * open `dsh_host` MCP server if eligible tools exist, and inject `<dsh-host-environment>`.
-   * @param {any} turnContext
-   */
+  async executeHostBatch(toolsService, input, { onToolBatch, track }) {
+    const agents = input.agent?.ctx?.get?.('agents') ?? this.hostCtx.get?.('agents');
+    const run = () => toolsService.execute(input);
+    let batch;
+    try {
+      const operation = Promise.resolve(agents?.withInitiator ? agents.withInitiator(input.agent, run) : run());
+      batch = await (track ? track(operation) : operation);
+    } catch (error) {
+      if (error instanceof ToolBatchExecutionError) onToolBatch?.(error.partial);
+      throw error;
+    }
+    onToolBatch?.(batch);
+    return batch;
+  }
+
+  async activateVisibleSkills(agent, toolsService, skills, turnContext) {
+    const activated = this.activatedSkills.get(agent) ?? new Set();
+    const pending = skills.filter(skill => !activated.has(skill.name));
+    if (!pending.length) return;
+    const toolStep = captureTools(toolsService, agent, this.hostCtx.logger);
+    if (!toolStep?.declarations.some(entry => entry.name === 'skill')) return;
+    const calls = pending.map(({ name }) => ({
+      id: ToolCallId(`dsh_skill_activate_${randomUUID()}`), name: 'skill', arguments: JSON.stringify({ name }),
+    }));
+    const { signal } = turnContext;
+    signal?.throwIfAborted();
+    turnContext.beforeTool?.({ preparation: true });
+    const batch = await this.executeHostBatch(toolsService, { calls, agent, signal, toolStep }, turnContext);
+    for (const [index, call] of calls.entries()) {
+      const result = batch.results.find(outcome => outcome.callId === call.id)?.result;
+      if (result?.isError === false) activated.add(pending[index].name);
+    }
+    this.activatedSkills.set(agent, activated);
+  }
+
   async prepareTurn(turnContext) {
     if (!this.config.enabled) return undefined;
     const parentAgent = this.hostCtx.get?.('agents')?.get?.(turnContext.sessionId);
     if (!parentAgent) return undefined;
-    const sessionState = this.getSessionBridgeState(turnContext.sessionId, parentAgent.session);
-    if (!sessionState.enabled) {
-      return undefined;
-    }
+    if (!this.isSessionBridgeEnabled(turnContext.sessionId, parentAgent.session)) return undefined;
     const activePresetId =
       turnContext.agentPresetId || this.resolveAgentPresetId(parentAgent, parentAgent.session);
     if (activePresetId === 'minimal') {
@@ -683,30 +771,32 @@ export class ExternalHostBridgeService extends Service {
     }
 
     const toolsService = this.resolveToolsService(parentAgent);
+    const delivery = this.resolveDelivery({
+      sessionId: turnContext.sessionId, session: parentAgent.session, parentAgent, presetId: activePresetId,
+      providerId: turnContext.providerId || turnContext.modelSelection?.provider || parentAgent.model?.current?.()?.provider,
+      planMode: Boolean(turnContext.planMode), supportsMcp: turnContext.capabilities?.mcpServers !== false,
+      nativeSkills: turnContext.capabilities?.skills === true && typeof turnContext.addSkill === 'function',
+    });
+    for (const [name, server] of delivery.servers) {
+      if (server.enabled) turnContext.addMcpServer(name, delivery.entries[name]);
+    }
+    if (delivery.nativeSkills && delivery.classPolicies.skills) {
+      const skills = await collectVisibleSkillDefinitions(this.hostCtx, parentAgent, turnContext.cwd, turnContext.signal, delivery.state.disabledSkills);
+      for (const skill of skills) turnContext.addSkill(skill);
+      if (skills.length && this.config.activateSkillGatedTools !== false && delivery.state.tools && delivery.supportsMcp && !delivery.planMode) {
+        await this.activateVisibleSkills(parentAgent, toolsService, skills, turnContext);
+      }
+    }
+    turnContext.signal?.throwIfAborted();
     // Pin the Agent's selected root. Program-only tools are never direct MCP tools.
     const toolStep = captureTools(toolsService, parentAgent, this.hostCtx.logger);
     const schemas = bridgeSchemas(toolsService, toolStep, this.hostCtx.logger);
     let bridgeHandle;
     try {
-      const mergedExcludeTools = [
-        ...(Array.isArray(this.config.excludeTools) ? this.config.excludeTools : []),
-        ...sessionState.disabledTools,
-      ];
-      const catalog = buildBridgedToolCatalog(schemas, {
-        ...this.config,
-        excludeTools: mergedExcludeTools,
-        planMode: Boolean(turnContext.planMode),
+      const { catalog, effectiveState: sessionState } = this.resolveCatalog(schemas, {
+        delivery, inspect: false, hasStep: Boolean(toolStep),
       });
-      const includeHistoryTool =
-        Boolean(toolStep) &&
-        shouldBridgeTool(SESSION_HISTORY_TOOL_NAME, {
-          ...this.config,
-          excludeTools: mergedExcludeTools,
-          planMode: Boolean(turnContext.planMode),
-        }) && !catalog.mcpToDsh.has(SESSION_HISTORY_TOOL_NAME);
-      if (includeHistoryTool) {
-        catalog.mcpTools.push(SESSION_HISTORY_TOOL_DESCRIPTOR);
-      }
+      const includeHistoryTool = catalog.mcpTools.includes(SESSION_HISTORY_TOOL_DESCRIPTOR);
       const canBridgeMcp =
         Boolean(toolsService) &&
         catalog.mcpTools.length > 0 &&
@@ -718,6 +808,7 @@ export class ExternalHostBridgeService extends Service {
           toolsService,
           toolStep,
           catalog,
+          disabledSkills: sessionState.disabledSkills,
           signal: turnContext.signal,
           onToolBatch: turnContext.onToolBatch,
           beforeTool: turnContext.beforeTool,
@@ -732,6 +823,7 @@ export class ExternalHostBridgeService extends Service {
             parentAgent,
             turnContext,
             toolStep,
+            disabledSkills: sessionState.disabledSkills,
             bridgedTools: catalog.mcpTools,
             mcpToDsh: catalog.mcpToDsh,
             dshToMcp: catalog.dshToMcp,
@@ -790,7 +882,7 @@ export class ExternalHostBridgeService extends Service {
    * Open an ephemeral authenticated local MCP bridge serving `catalog` via `toolsService.execute`.
    * @param {{ parentAgent: any; toolsService: any; toolStep: any; catalog: { mcpTools: any[]; mcpToDsh: Map<string, string> }; signal: AbortSignal }} params
    */
-  async openForCatalog({ parentAgent, toolsService, toolStep, catalog, signal, beforeTool, onToolBatch, track }) {
+  async openForCatalog({ parentAgent, toolsService, toolStep, catalog, disabledSkills, signal, beforeTool, onToolBatch, track }) {
     const bridge = await openLocalMcpBridge({
       serverName: HOST_MCP_SERVER_NAME,
       listTools: () => catalog.mcpTools,
@@ -801,6 +893,9 @@ export class ExternalHostBridgeService extends Service {
           return executeSessionHistoryTool(parentAgent?.session, args);
         }
         const dshToolName = catalog.mcpToDsh.get(mcpToolName);
+        if (dshToolName === 'skill' && disabledSkills?.includes(args?.name)) {
+          return { content: [{ type: 'text', text: 'Skill disabled by bridge policy' }], isError: true };
+        }
         if (!dshToolName) {
           return {
             content: [{ type: 'text', text: `Unknown DSH host tool "${mcpToolName}"` }],
@@ -822,19 +917,7 @@ export class ExternalHostBridgeService extends Service {
           agent: parentAgent,
           ...(toolStep ? { toolStep } : {}),
         };
-        const runBatch = () => toolsService.execute(batchInput);
-        const agentsService = parentAgent?.ctx?.get?.('agents') ?? this.hostCtx.get?.('agents');
-        let batch;
-        try {
-          const operation = Promise.resolve(typeof agentsService?.withInitiator === 'function'
-            ? agentsService.withInitiator(parentAgent, runBatch)
-            : runBatch());
-          batch = await (track ? track(operation) : operation);
-        } catch (error) {
-          if (error instanceof ToolBatchExecutionError) onToolBatch?.(error.partial);
-          throw error;
-        }
-        onToolBatch?.(batch);
+        const batch = await this.executeHostBatch(toolsService, batchInput, { onToolBatch, track });
         const outcome = batch?.results?.[0];
         if (!outcome) {
           return {

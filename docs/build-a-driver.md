@@ -138,7 +138,8 @@ interface ExternalAgentDriver {
     fork?: boolean; // Supports native session/thread fork from a parent externalSessionId (default: false)
     forkAtTurn?: boolean; // Supports truncating native fork at a specific externalTurnId (default: false)
     steer?: boolean; // Supports mid-turn steering via returned `steer(text)` handle
-    mcpServers?: boolean; // Supports mounting DSH `dsh_host` MCP server
+    mcpServers?: boolean; // Per-turn MCP servers, including dsh_host
+    skills?: boolean; // Opt in to native skill definitions independently of MCP
     reasoningEffort?: boolean; // Supports reasoning effort selection
     systemPromptAppend?: boolean; // Supports native system/developer prompt injection
     permissions?: Array<'readOnly' | 'default' | 'full'>; // Default: ['default', 'full']
@@ -198,7 +199,8 @@ interface DriverModelEntry {
 - `forkFromSessionId?: string` — Parent CLI thread/session ID to natively fork from when `capabilities.fork === true` (mutually exclusive with `externalSessionId`).
 - `forkAtTurnId?: string` — Inclusive external turn ID to fork through when `capabilities.forkAtTurn === true` (e.g. Codex `thread/fork` `lastTurnId`).
 - `attachments?: Array<{ path: string; mediaType?: string; name?: string }>` — Images in encounter order. Mixed prompts mark their positions with `[Image N]` (one-based); files are inline path references. Image-only requests can have empty text. Declare image support in the model or driver catalog. Unresolved references and unsupported images fail before dispatch.
-- `mcpServers?: Record<string, { command: string; args: string[]; env?: Record<string, string> }>` — Ephemeral MCP servers contributed by DSH (including `dsh_host`).
+- `mcpServers` — A map of names to `{ command, args, env, cwd? }` (stdio, including `dsh_host`) or `{ transport: 'streamable-http', url, headers }`. Only forward supported transports. Never log headers or environment values.
+- `skills` — Only for `capabilities.skills: true`. Each entry has `name`, `content` and optional metadata including `description`, `whenToUse` and `resourceBase`. Scope generated files to the turn and remove them on all exit paths.
 - `env?: Record<string, string>` — Extra environment variables from TurnContributors.
 - `systemPromptAppend?: string` — Host environment block (e.g. `<dsh-host-environment>`) when `capabilities.systemPromptAppend === true`.
 - `signal: AbortSignal` — Stop this invocation on abort, including user cancellation, disposal or successful host-tool conclusion. A host conclusion stops the driver, not the parent Agent. Host tool contexts still enter the next-step Inbox.

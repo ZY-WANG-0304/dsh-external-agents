@@ -3,6 +3,7 @@
  * Zero `@deepseek-ai/*` imports.
  */
 
+import { createClaudeSkillHome, removeSkillRoot } from '../skill-delivery.mjs';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
@@ -218,6 +219,7 @@ export function createClaudeDriver(options = {}) {
       forkAtTurn: false,
       steer: false,
       mcpServers: true,
+      skills: true,
       reasoningEffort: true,
       systemPromptAppend: true,
       permissions: ['readOnly', 'default', 'full'],
@@ -252,13 +254,16 @@ export function createClaudeDriver(options = {}) {
         return { done };
       }
 
+      let skillHome;
       let mcpConfigFile = null;
       const isPlanMode = Boolean(input.planMode);
       const selectedMcpServers = {};
       if (input.mcpServers && typeof input.mcpServers === 'object') {
         for (const [name, server] of Object.entries(input.mcpServers)) {
           if (isPlanMode && name !== HOST_MCP_SERVER_NAME) continue;
-          selectedMcpServers[name] = server;
+          selectedMcpServers[name] = server.transport === 'streamable-http'
+            ? { type: 'http', url: server.url, headers: server.headers ?? {} }
+            : server;
         }
       }
       const hasMcpServers = Object.keys(selectedMcpServers).length > 0;
@@ -273,6 +278,7 @@ export function createClaudeDriver(options = {}) {
       }
 
       const cleanupMcpFile = () => {
+        removeSkillRoot(skillHome);
         if (!mcpConfigFile) return;
         const fileToRemove = mcpConfigFile;
         mcpConfigFile = null;
@@ -321,11 +327,12 @@ export function createClaudeDriver(options = {}) {
 
       let proc;
       try {
+        if (input.skills?.length) skillHome = createClaudeSkillHome(input.skills, { ...process.env, ...input.env });
         proc = spawnJsonLineProcess({
           binary,
           args,
           cwd: input.cwd,
-          env: input.env,
+          env: skillHome ? { ...input.env, CLAUDE_CONFIG_DIR: skillHome } : input.env,
           signal: input.signal,
           onMessage: async (msg, helpers) => {
             if (typeof msg.session_id === 'string' && msg.session_id) {

@@ -41,7 +41,7 @@ async function withStorageLock(root, signal, action, name = 'publish.sqlite') {
         db.exec('BEGIN IMMEDIATE');
         break;
       } catch (error) {
-        if (error.errcode !== 5 || performance.now() >= deadline) throw error; // SQLITE_BUSY
+        if ((error?.errcode & 0xff) !== 5 || performance.now() >= deadline) throw error; // SQLITE_BUSY
         await delay(20, undefined, { signal });
       }
     }

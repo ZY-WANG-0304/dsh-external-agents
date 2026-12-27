@@ -190,7 +190,7 @@ async function collectPresetAndPluginGuidance(hostCtx, parentAgent, toolStep, br
  * @param {string} cwd
  * @param {AbortSignal} signal
  */
-async function collectVisibleSkills(hostCtx, parentAgent, cwd, signal) {
+export async function collectVisibleSkills(hostCtx, parentAgent, cwd, signal) {
   const presets = hostCtx.get?.('agentPresets');
   const skillRegistry = presets?.serviceFor?.(parentAgent, 'skills') ?? hostCtx.get?.('skills');
   if (!skillRegistry || typeof skillRegistry.list !== 'function') return [];
@@ -201,11 +201,36 @@ async function collectVisibleSkills(hostCtx, parentAgent, cwd, signal) {
       .filter((item) => item && typeof item.name === 'string' && item.invocation?.modelInvocable !== false)
       .map((item) => ({
         name: item.name,
+        source: item.source,
+        provider: item.provider,
         description: typeof item.description === 'string' ? item.description.trim() : '',
       }));
   } catch {
     return [];
   }
+}
+
+export async function collectVisibleSkillDefinitions(hostCtx, agent, cwd, signal, disabledSkills) {
+  const registry = hostCtx.get('agentPresets')?.serviceFor?.(agent, 'skills') ?? hostCtx.get('skills');
+  if (!registry?.get) return [];
+  const visible = await collectVisibleSkills(hostCtx, agent, cwd, signal);
+  const definitions = [];
+  const seen = new Set(disabledSkills);
+  for (const { name } of visible) {
+    signal.throwIfAborted();
+    if (!name || seen.has(name)) continue;
+    seen.add(name);
+    try {
+      const skill = await registry.get(name, { scope: agent, cwd, signal });
+      if (skill?.name !== name || typeof skill.content !== 'string' || skill.invocation?.modelInvocable === false) continue;
+      const { description, content, whenToUse, source, provider, resourceBase } = skill;
+      if (resourceBase?.kind === 'directory' && resourceBase.host && resourceBase.host !== hostCtx.get('toolExecHosts')?.localAlias) continue;
+      definitions.push({ name, description, content, whenToUse, source, provider, resourceBase });
+    } catch {
+      signal.throwIfAborted();
+    }
+  }
+  return definitions;
 }
 
 /**
@@ -253,7 +278,7 @@ export async function buildDshHostEnvironmentBlock(params) {
   } catch {}
 
   const bridgedDshNames = mcpBridged ? new Set(dshToMcp.keys()) : new Set();
-  const [{ personaParts, extraSections, runtime }, skills] = await Promise.all([
+  const [{ personaParts, extraSections, runtime }, visibleSkills] = await Promise.all([
     collectPresetAndPluginGuidance(hostCtx, parentAgent, toolStep, bridgedDshNames, turnContext.signal, turnContext.modelSelection),
     bridgedDshNames.has('skill') || (!mcpBridged && dshToMcp.has('skill'))
       ? collectVisibleSkills(hostCtx, parentAgent, turnContext.cwd, turnContext.signal)
@@ -307,6 +332,7 @@ export async function buildDshHostEnvironmentBlock(params) {
 
   if (runtime) lines.push('', runtime);
 
+  const skills = visibleSkills.filter(skill => !params.disabledSkills?.includes(skill.name));
   if (skills.length > 0) {
     const skillMcpName = dshToMcp.get('skill') || 'skill';
     lines.push(

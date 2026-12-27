@@ -141,9 +141,9 @@ export async function runInvocation(prepare, reprepared = false) {
       onPrepareFailure() { markFailed(); scope.abort(); },
       waitHost: grace.wait,
       track: operation => attempt.track(operation),
-      beforeTool() {
+      beforeTool({ preparation = false } = {}) {
         if (attempt.closed || hostSignal.aborted) throw new Error('External attempt ended');
-        attempt.markStarted();
+        if (!preparation) attempt.markStarted();
         if (!policyMatches()) throw new Error('External execution policy changed; start a new request');
       },
       onToolBatch(batch) {
@@ -284,6 +284,7 @@ export async function runInvocation(prepare, reprepared = false) {
           externalSessionId: mode === 'resume' ? plan.externalSessionId : undefined,
           ...(mode === 'fork' ? { forkFromSessionId: plan.forkFromSessionId, forkAtTurnId: plan.forkAtTurnId } : {}),
           mcpServers: contributions.mcpServers,
+          ...(capabilities.skills ? { skills: contributions.skills ?? [] } : {}),
           env: contributions.env,
           signal: driverSignal,
         },

@@ -514,7 +514,9 @@ function createSessionIndex(ctx, indexSignal) {
       bySession.set(sessionId, entry);
     }
     const imported = event.type === SOURCE_RECORD;
-    if (imported) entry.nativeId = event.data.externalSessionId;
+    if (imported && typeof event.data.externalSessionId === 'string' && event.data.externalSessionId.trim()) {
+      entry.nativeId = event.data.externalSessionId;
+    }
     for (const key of keys) {
       if (imported) entry.imports.add(key);
       entry.keys.add(key);

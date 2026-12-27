@@ -32,6 +32,55 @@ export const DEFAULT_EXCLUDED_TOOLS = Object.freeze([
 
 export const WEB_TOOL_NAMES = Object.freeze(['web_search', 'web_fetch']);
 
+/**
+ * Tools that remain visible in the bridge UI (Settings & session panel) so users can
+ * opt in per preset or per session, but are disabled by default in the baseline policy:
+ *   - web tools (`web_search`, `web_fetch`)
+ *   - orchestration / workflow / worktree isolation tools (`create_worktree`, `team_task_*`, `ralph`, `ralph-loop`, `workflow`)
+ */
+export const DEFAULT_DISABLED_TOOL_PATTERNS = Object.freeze([
+  'web_search',
+  'web_fetch',
+  'create_worktree',
+  'team_task_*',
+  'ralph',
+  'ralph-loop',
+  'workflow',
+]);
+
+export const DEFAULT_DISABLED_TOOLS = Object.freeze([
+  'create_worktree',
+  'ralph',
+  'ralph-loop',
+  'team_task_create',
+  'team_task_get',
+  'team_task_list',
+  'team_task_update',
+  'web_fetch',
+  'web_search',
+  'workflow',
+]);
+
+export function isDefaultDisabledTool(toolName) {
+  if (typeof toolName !== 'string' || !toolName) return false;
+  return matchesAnyToolPattern(toolName, DEFAULT_DISABLED_TOOL_PATTERNS);
+}
+
+export function collectDefaultDisabledTools(toolNames) {
+  if (!Array.isArray(toolNames) || toolNames.length === 0) return [];
+  const seen = new Set();
+  const out = [];
+  for (const name of toolNames) {
+    if (typeof name !== 'string' || !name || seen.has(name)) continue;
+    if (isDefaultDisabledTool(name)) {
+      seen.add(name);
+      out.push(name);
+    }
+  }
+  out.sort();
+  return out;
+}
+
 export const SUBAGENT_TOOL_NAMES = Object.freeze([
   'subagent',
   'subagent_fork',
