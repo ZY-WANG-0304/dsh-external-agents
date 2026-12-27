@@ -1328,78 +1328,19 @@ window.__ModuleLoader__.load({
         );
       };
 
-      const handleToolToggle = (toolName, nextChecked) => {
-        if (itemsDisabled || !sessionBridgeStore || !sessionId) return;
-        if (!toolsEnabled) {
-          if (!nextChecked) return;
-          const nextDisabled = candidateTools
-            .map((tool) => tool.name)
-            .filter((name) => name !== toolName);
-          void sessionBridgeStore.updateSession(
-            sessionId,
-            { tools: true, disabledTools: nextDisabled },
-            currentSessionState,
-          );
-          return;
-        }
-        const nextSet = new Set(disabledTools);
-        if (nextChecked) nextSet.delete(toolName);
-        else nextSet.add(toolName);
-        void sessionBridgeStore.updateSession(
-          sessionId,
-          { disabledTools: Array.from(nextSet) },
-          currentSessionState,
-        );
-      };
-
       const handleToolsMasterToggle = (nextChecked) => {
         if (itemsDisabled || !sessionBridgeStore || !sessionId) return;
-        if (nextChecked) {
-          const allDisabled =
-            candidateTools.length > 0 &&
-            candidateTools.every((tool) => disabledToolSet.has(tool.name));
-          void sessionBridgeStore.updateSession(
-            sessionId,
-            allDisabled ? { tools: true, disabledTools: [] } : { tools: true },
-            currentSessionState,
-          );
-          return;
-        }
-        void sessionBridgeStore.updateSession(
-          sessionId,
-          { tools: false },
-          currentSessionState,
-        );
+        void sessionBridgeStore.updateSession(sessionId, { tools: Boolean(nextChecked) }, currentSessionState);
       };
 
       const handleToolGroupToggle = (groupTools, nextChecked) => {
-        if (itemsDisabled || !sessionBridgeStore || !sessionId) return;
-        const groupNames = new Set(groupTools.map((tool) => tool.name));
-        if (!toolsEnabled) {
-          if (!nextChecked) return;
-          const nextDisabled = candidateTools
-            .map((tool) => tool.name)
-            .filter((name) => !groupNames.has(name));
-          void sessionBridgeStore.updateSession(
-            sessionId,
-            { tools: true, disabledTools: nextDisabled },
-            currentSessionState,
-          );
-          return;
+        if (itemsDisabled || !toolsEnabled || !sessionBridgeStore || !sessionId) return;
+        const nextSet = new Set(disabledTools);
+        for (const tool of groupTools) {
+          if (nextChecked) nextSet.delete(tool.name);
+          else nextSet.add(tool.name);
         }
-        let nextDisabled = disabledTools;
-        if (nextChecked) {
-          nextDisabled = disabledTools.filter((name) => !groupNames.has(name));
-        } else {
-          const nextSet = new Set(disabledTools);
-          for (const name of groupNames) nextSet.add(name);
-          nextDisabled = Array.from(nextSet);
-        }
-        void sessionBridgeStore.updateSession(
-          sessionId,
-          { disabledTools: nextDisabled },
-          currentSessionState,
-        );
+        void sessionBridgeStore.updateSession(sessionId, { disabledTools: Array.from(nextSet) }, currentSessionState);
       };
 
       const trigger = h(
@@ -1768,7 +1709,7 @@ window.__ModuleLoader__.load({
         const groupKey = `skills:${group.id}`;
         const expanded = isSearching ? group.skills.length > 0 : Boolean(expandedGroups[groupKey]);
         const label = group.label;
-        const groupChecked = skillsClassEnabled && group.enabledCount > 0;
+        const selectedCount = group.skills.filter(skill => !disabledSkillSet.has(skill.name)).length;
         skillItems.push(
           h(
             'div',
@@ -1789,8 +1730,8 @@ window.__ModuleLoader__.load({
                   'span',
                   { className: 'dsh-host-bridge-cap-tag', 'data-tone': 'subtle' },
                   translate('menu.class.skillCount', {
-                    enabled: group.enabledCount,
-                    total: group.total,
+                    enabled: selectedCount,
+                    total: group.skills.length,
                   }),
                 ),
               ),
@@ -1817,8 +1758,8 @@ window.__ModuleLoader__.load({
               'span',
               { className: 'dsh-host-bridge-cap-switch', 'data-size': 'xs' },
               h(SwitchControl, {
-                checked: groupChecked,
-                disabled: itemsDisabled || !skillsClassEnabled || group.total === 0,
+                checked: selectedCount > 0,
+                disabled: itemsDisabled || !skillsClassEnabled || group.skills.length === 0,
                 label: translate('menu.item.switchAria', { name: label }),
                 onChange: (next) => handleSkillGroupToggle(group, next),
               }),
@@ -1835,7 +1776,7 @@ window.__ModuleLoader__.load({
               'data-dsh-bridge-skill-list': group.id,
             },
             ...group.skills.map((skill) => {
-              const skillEnabled = skillsClassEnabled && !disabledSkillSet.has(skill.name);
+              const skillEnabled = !disabledSkillSet.has(skill.name);
               return h(
                 'div',
                 {
@@ -1937,8 +1878,8 @@ window.__ModuleLoader__.load({
               'span',
               { className: 'dsh-host-bridge-cap-switch', 'data-size': 'sm' },
               h(SwitchControl, {
-                checked: bridgeActive && skillsClassEnabled && skillList.length > 0,
-                disabled: itemsDisabled || skillList.length === 0 || !supportsSkills,
+                checked: skillsClassEnabled,
+                disabled: itemsDisabled || !supportsSkills,
                 label: translate('menu.item.switchAria', { name: translate('menu.section.skills') }),
                 onChange: (next) => handleClassToggle('skills', next),
               }),
@@ -2086,7 +2027,7 @@ window.__ModuleLoader__.load({
               'span',
               { className: 'dsh-host-bridge-cap-switch', 'data-size': 'xs' },
               h(SwitchControl, {
-                checked: mcpClassEnabled && !disabledMcpSet.has(server.name) && server.enabled,
+                checked: !disabledMcpSet.has(server.name) && (server.enabled || reason === 'class-off'),
                 disabled: switchDisabled,
                 label: translate('menu.item.switchAria', { name: server.name }),
                 onChange: (next) => handleMcpServerToggle(server.name, next),
@@ -2204,12 +2145,8 @@ window.__ModuleLoader__.load({
               'span',
               { className: 'dsh-host-bridge-cap-switch', 'data-size': 'sm' },
               h(SwitchControl, {
-                checked:
-                  bridgeActive &&
-                  mcpClassEnabled &&
-                  supportsMcpServers &&
-                  mcpServers.length > 0,
-                disabled: itemsDisabled || sessionMeta?.planMode || mcpServers.length === 0 || !supportsMcpServers,
+                checked: mcpClassEnabled && supportsMcpServers,
+                disabled: itemsDisabled || sessionMeta?.planMode || !supportsMcpServers,
                 label: translate('menu.item.switchAria', { name: translate('menu.section.mcp') }),
                 onChange: (next) => handleClassToggle('mcp', next),
               }),
@@ -2272,7 +2209,7 @@ window.__ModuleLoader__.load({
           const groupKey = `tools:${group.key}`;
           const expanded = isSearching && !toolsCardHeaderMatch ? true : Boolean(expandedGroups[groupKey]);
           const enabledCount = group.tools.reduce(
-            (count, tool) => count + (toolsEnabled && !disabledToolSet.has(tool.name) ? 1 : 0),
+            (count, tool) => count + (disabledToolSet.has(tool.name) ? 0 : 1),
             0,
           );
           toolCardChildren.push(
@@ -2324,8 +2261,8 @@ window.__ModuleLoader__.load({
                 'span',
                 { className: 'dsh-host-bridge-cap-switch', 'data-size': 'sm' },
                 h(SwitchControl, {
-                  checked: bridgeActive && group.tools.length > 0 && enabledCount > 0,
-                  disabled: itemsDisabled || group.tools.length === 0,
+                  checked: enabledCount > 0,
+                  disabled: itemsDisabled || !toolsEnabled || group.tools.length === 0,
                   label: translate('menu.item.switchAria', { name: title }),
                   onChange: (next) => handleToolGroupToggle(group.tools, next),
                 }),
@@ -2343,9 +2280,9 @@ window.__ModuleLoader__.load({
               },
               ...group.tools.map((tool) =>
                 renderToolRow(tool, {
-                  checked: toolsEnabled && !disabledToolSet.has(tool.name),
-                  disabled: itemsDisabled,
-                  onToggle: (next) => handleToolToggle(tool.name, next),
+                  checked: !disabledToolSet.has(tool.name),
+                  disabled: itemsDisabled || !toolsEnabled,
+                  onToggle: (next) => handleToolGroupToggle([tool], next),
                 }),
               ),
             ),
@@ -2408,8 +2345,8 @@ window.__ModuleLoader__.load({
                 'span',
                 { className: 'dsh-host-bridge-cap-switch', 'data-size': 'sm' },
                 h(SwitchControl, {
-                  checked: bridgeActive && candidateTools.length > 0 && enabledToolsCount > 0,
-                  disabled: itemsDisabled || candidateTools.length === 0,
+                  checked: toolsEnabled && supportsMcpServers,
+                  disabled: itemsDisabled || !supportsMcpServers,
                   label: translate('menu.item.switchAria', { name: translate('menu.section.tools') }),
                   onChange: (next) => handleToolsMasterToggle(next),
                 }),

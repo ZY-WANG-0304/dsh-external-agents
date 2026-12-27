@@ -20,7 +20,7 @@ import { openLocalMcpBridge } from './bridge.mjs';
 import { buildDshHostEnvironmentBlock, collectVisibleSkills, collectVisibleSkillDefinitions } from './host-context.mjs';
 import { classifyTool, normalizeSessionClassOverrides, resolveCapabilityPolicy } from './capability-policy.mjs';
 import { officialToolTag } from './official-tools.mjs';
-import { collectDefaultDisabledTools, matchesAnyToolPattern } from './tool-filter.mjs';
+import { collectDefaultDisabledTools, expandProviderToolRules, matchesAnyToolPattern } from './tool-filter.mjs';
 import {
   DEFAULT_EXCLUDED_TOOLS,
   PLAN_MODE_SAFE_HOST_TOOLS,
@@ -472,7 +472,7 @@ export class ExternalHostBridgeService extends Service {
     const names = candidates.map(entry => entry.name);
     const baseline = defaults?.disabledTools ?? collectDefaultDisabledTools(names);
     state.disabledTools = stored.disabledTools ?? normalizeDisabledTools([
-      ...legacyExcluded, ...baseline.flatMap(pattern => pattern === 'team_task_*' ? names.filter(name => name.startsWith('team_task_')) : [pattern]),
+      ...legacyExcluded, ...expandProviderToolRules(baseline, names),
     ]);
     const managed = [HOST_MCP_SERVER_NAME, ...servers.keys()].sort((left, right) => right.length - left.length);
     const owner = name => managed.find(server => name.startsWith(publicPrefix(server)));

@@ -1523,6 +1523,12 @@ test('M2: pinned provider, live inheritance, session reset and history match std
   };
   assert.deepEqual(await deliver(), ['dsh_session_history', 'probe', 'skill']);
   const patch = standard => registry.updateDriverConfig('alpha', { bridgeByPreset: { standard } });
+  patch({ disabledTools: ['team_task_*', 'team_task_future', '!team_task_future'] });
+  register('team_task_next');
+  patch({ historyRecall: false });
+  assert.deepEqual((await deliver()).filter(name => name.startsWith('team_task_')), ['team_task_future']);
+  patch({ disabledTools: ['team_task_*', 'team_task_future'] });
+  assert.deepEqual((await deliver()).filter(name => name.startsWith('team_task_')), []);
   patch({ disabledTools: [] });
   assert.ok((await deliver()).includes('team_task_future'));
   patch(null);
