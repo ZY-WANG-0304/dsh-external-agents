@@ -49,15 +49,17 @@ Open **Settings → External Agents** to enable a driver, set its executable pat
 
 The running indicator shows the active engine. Completed replies keep their original agent and model when you switch engines. Use **Reply Agent Badge** to move the badge below the reply, above the actions, or into the action bar. You can also hide it or exclude native Harness replies.
 
-By default, the running icon follows the engine selected in the composer. Turn off **Replace the running indicator with the engine icon** in **Settings → External Agents** to keep the original DSH icon. This takes effect immediately and leaves reply badges unchanged. The plugin overlays the icon only when it recognizes the DSH status layout. DSH still controls the status text and elapsed time.
+By default, the running icon follows the active turn, even if you select another engine for the next turn. Turn off **Replace the running indicator with the engine icon** in **Settings → External Agents** to keep the original DSH icon. This takes effect immediately and leaves reply badges unchanged. The plugin overlays the icon only when it recognizes the DSH status layout. DSH still controls the status text and elapsed time.
 
-The reply badge uses the saved `assistant/message.source`. Replies without a recorded source have no badge. If the original provider is unavailable, a generic icon preserves the recorded identity. The default placement is `turn-tail-top`. Other options are `turn-tail`, `assistant-actions`, and `hidden`.
+The reply badge uses the saved `assistant/message.source`. Replies without a recorded source have no badge. If the original provider is unavailable, a generic icon preserves the recorded identity. The default placement is `turn-tail-top`. Other options are `turn-tail`, `assistant-actions-start`, `assistant-actions` (end), and `hidden`.
 
 ## Choose host tools
 
-Open **Harness Bridge** in the composer. Use **View content** to inspect the workspace, skills, and preset guidance. You can disable host context separately from tools, turn off individual tools, or disable the bridge for the session. The next turn uses your choices.
+In **Settings → External Agents → Configure**, choose a preset for the provider. Set defaults for host context, history recall, skills, MCP servers and tools. Switching presets preserves unsaved edits. Save to apply them, or reset a preset and save to remove its overrides.
 
-Drivers without per-turn MCP support can receive host context only. Minimal mode omits bridged tools. In Plan Mode, only read-only tools are available. DSH still applies its approval policy to each tool call.
+Open **Harness Bridge** in the composer to search and customize the current session's capabilities. Only edited fields override inherited defaults. Reset restores inheritance. Changes apply to the next turn, not an ongoing one.
+
+Drivers without per-turn MCP support can still receive host context and independently supported native skills. Minimal mode skips the bridge. Plan Mode omits managed MCP servers and restricts host tools to read-only operations. DSH applies its approval policy to calls through `dsh_host`.
 
 ### PTC mode
 

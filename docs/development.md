@@ -30,6 +30,49 @@ independent Yi driver checkout or unpacked release.
 npm run verify:upgrade
 ```
 
+### Bridge policy (M2)
+
+The RC.5 bridge resolves built-ins, plugin class switches, legacy flat driver
+settings, `bridgeByPreset[presetId]`, then explicit session fields. It uses the
+provider pinned for the turn. Edits do not mutate an already opened MCP catalog.
+Global bridge disablement, Minimal, Plan restrictions, driver capabilities and
+workspace-tool exclusions still apply. An explicit `mcp` or `skills` value can
+override its plugin class default, not the global bridge switch.
+
+`ctx.externalAgents.updateDriverConfig(driverId, { bridgeByPreset: { standard:
+{ tools: false, historyRecall: true } } })` edits only the supplied keys. Set a
+key or a whole preset to `null` to inherit again. `tools: false` also blocks
+new ordinary tools; skill, MCP and history controls are independent. Disabled
+lists replace inherited lists. Older session records predating class switches
+add exclusions instead, so they cannot silently opt into new default-off tools.
+
+`GET /api/dsh-external-agents/host-bridge/catalog?presetId=standard` reads
+scoped registrations under a temporary preset lease. PTC execution still uses
+the selected ToolStep. The catalog reports visible MCP tool namespaces, not raw
+server configuration. Native skill and MCP delivery are outside M2.
+
+`POST /api/dsh-external-agents/host-bridge/session` takes `sessionId` and any
+of `enabled`, `hostContext`, `historyRecall`, `tools`, `disabledTools`,
+`disabledSkills`, `disabledMcpServers`, `classOverrides` (`mcp`, `skills`), or
+`reset: true`. The response uses `toolsEnabled` for the switch and `tools` for
+the catalog. Only the actual history descriptor enables handoff recall hints.
+
+### Native delivery (M3)
+
+Codex uses `skills/extraRoots/set`, Claude Code a temporary `CLAUDE_CONFIG_DIR`,
+and Antigravity a temporary `--gemini-dir`. Only enabled, model-invocable DSH
+skills are contributed. Existing CLI skills remain independent. Drivers without
+native skills retain the `skill` tool when eligible. `activateSkillGatedTools`
+defaults to true: before capturing ordinary tools, use the selected direct
+`skill` binding once per successful skill per Agent. Skip implicit activation
+in Plan, with ordinary tools or MCP disabled, or under a program-only root.
+
+Managed stdio and streamable HTTP servers are delivered directly, not duplicated
+in `dsh_host`. Disabled, OAuth and credential-template entries are omitted.
+Antigravity requires negotiated HTTP support. Plan omits managed servers;
+Minimal skips all bridge contributions. Unmanaged MCP tool namespaces retain
+the host path. Verify delivery at the driver boundary, not by model tool usage.
+
 ### Execution lifecycle fault probes (5C.1–5C.6)
 
 With `DSH_MODULES_DIR` set as above, run these separately from the upgrade gate:
@@ -74,6 +117,16 @@ Other runner diagnostics distinguish rejected RPCs (`EXTERNAL_RPC_ERROR`, origin
 The `control deadline:` tests in `tests/activity-and-bridge.test.mjs` use local subprocesses and a controlled clock, not live model latency.
 
 The `review:` tests also exercise the interval between response receipt and delivery. Codex captures the active startup attempt at line receipt. Replay before submission and events from a discarded attempt cannot enter a later turn via queued callbacks. During admission, buffer at most 4096 notifications or 4 Mi UTF-16 code units of serialized notifications; exceeding either limit fails the attempt. Approval requests are answered separately. A matching admission response releases buffered output in order, subject to thread and turn IDs. An untagged notification arriving after a retry cannot independently prove which attempt originated it.
+
+For Codex resume and fork, reject approvals from known historical turns, including
+IDs seen in replay before submission. Before the start response arrives, a
+request needs a turn ID matching `turn/started` or the latest `inProgress` turn.
+If no start notification identifies the turn, query `thread/turns/list` once per
+attempt. Race that lookup against response **receipt**, not ordered delivery:
+the approval itself may be ahead of delivery in the queue. An unsupported or
+unanswered lookup cannot authorize an ambiguous request. The two-second lookup
+budget does not limit human approval time or turn execution. A start response
+without an ID does not erase the historical IDs.
 
 #### Recovery acceptance (5C.6)
 

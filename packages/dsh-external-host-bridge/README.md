@@ -23,12 +23,21 @@ When an external engine (`Codex`, `Claude Code`, `Antigravity`, or a third-party
   name: 'dsh-external-host-bridge'
   config:
     enabled: true
-    bridgeWebTools: false
+    bridgeWebTools: true
     bridgeMcpTools: true
+    bridgeSkills: true
     bridgeSubagentTools: true
     includeTools: []
     excludeTools: []
 ```
+
+`bridgeWebTools: true` makes web tools eligible for opt-in, not enabled by
+default. Web search/fetch, worktree creation, team tasks, Ralph and workflow
+start disabled. Local coding tools remain excluded even with `includeTools`.
+
+See [bridge policy](../../docs/development.md#bridge-policy-m2) for preset and
+session overrides. The [native delivery policy](../../docs/development.md#native-delivery-m3)
+routes skills and managed servers separately from ordinary `dsh_host` tools.
 
 ## License
 

@@ -200,7 +200,7 @@ export function spawnJsonLineProcess(options) {
     return false;
   };
 
-  const rpc = (method, params) =>
+  const rpc = (method, params, onReceived) =>
     new Promise((resolve, reject) => {
       if (transportClosed) {
         reject(new Error('External CLI process is already closed'));
@@ -208,7 +208,7 @@ export function spawnJsonLineProcess(options) {
       }
       const id = ++sequence;
       const phase = control && Object.hasOwn(control.phases, method) ? control.phases[method] : undefined;
-      const entry = { resolve, reject, method, phase, remaining: control?.timeoutMs };
+      const entry = { resolve, reject, method, phase, remaining: control?.timeoutMs, onReceived };
       pending.set(id, entry);
       if (!writeLine({ jsonrpc: '2.0', id, method, params })) {
         pending.delete(id);
@@ -291,6 +291,9 @@ export function spawnJsonLineProcess(options) {
       entry.received = true;
       clearTimeout(entry.timer);
       entry.timer = undefined;
+      if (entry.onReceived) {
+        try { entry.onReceived(msg); } catch (error) { return fail(error); }
+      }
       const deliver = () => {
         if (!pending.delete(msg.id)) return;
         if (msg.error) entry.reject(Object.assign(new Error(msg.error.message || 'RPC error'), {

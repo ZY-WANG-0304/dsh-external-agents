@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import test from 'node:test';
 import { checkDriverTurn } from '../packages/dsh-hybrid-agent-loop/src/driver-v1.mjs';
-import { importBatches } from '../packages/dsh-external-session-import/import-history.mjs';
+import { importBatches, withImportLock } from '../packages/dsh-external-session-import/import-history.mjs';
 import {
   buildBudgetedHandoff,
   computeHandoffCharBudget,
@@ -20,6 +20,7 @@ import { fileURLToPath } from 'node:url';
 import { acpActivity, createAntigravityDriver } from '../packages/dsh-external-agent-providers/src/drivers/antigravity.mjs';
 import { claudeActivity, createClaudeDriver } from '../packages/dsh-external-agent-providers/src/drivers/claude.mjs';
 import { codexActivity, createCodexDriver } from '../packages/dsh-external-agent-providers/src/drivers/codex.mjs';
+import { createClaudeSkillHome, createAntigravitySkillHome, createSkillRoot, removeSkillRoot } from '../packages/dsh-external-agent-providers/src/skill-delivery.mjs';
 import { requireForkChild } from '../packages/dsh-external-agent-providers/src/drivers/fork.mjs';
 import { createAntigravitySessionImporter } from '../packages/dsh-external-agent-providers/src/importers/antigravity.mjs';
 import { createClaudeSessionImporter } from '../packages/dsh-external-agent-providers/src/importers/claude.mjs';
@@ -423,6 +424,116 @@ test('zero-@deepseek-ai driver modules and runtime-kit have no DSH core imports 
   );
 });
 
+test('native skill delivery materializes selected DSH skills for provider loaders', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-skill-delivery-'));
+  const resourceDir = join(root, 'skill-resources');
+  mkdirSync(resourceDir, { recursive: true });
+  writeFileSync(join(resourceDir, 'reference.txt'), 'linked resource\n');
+  const skills = [
+    {
+      name: 'office',
+      description: 'Office routing "quoted"',
+      content: '# Office\n\nUse office-docx for Word.',
+      resourceBase: { kind: 'directory', path: resourceDir },
+    },
+  ];
+  const prevClaudeConfig = process.env.CLAUDE_CONFIG_DIR;
+  const prevGeminiHome = process.env.GEMINI_HOME;
+  const roots = [];
+  try {
+    const codexRoot = createSkillRoot(skills);
+    roots.push(codexRoot);
+    const codexSkill = readFileSync(join(codexRoot, 'office', 'SKILL.md'), 'utf8');
+    assert.match(codexSkill, /name: "office"/);
+    assert.match(codexSkill, /Use office-docx for Word/);
+    assert.ok(existsSync(join(codexRoot, 'office', 'reference.txt')));
+
+    const fakeClaudeConfig = join(root, 'claude-config');
+    mkdirSync(join(fakeClaudeConfig, 'skills', 'existing-skill'), { recursive: true });
+    writeFileSync(join(fakeClaudeConfig, 'settings.json'), '{"theme":"dark"}\n');
+    writeFileSync(join(fakeClaudeConfig, 'skills', 'existing-skill', 'SKILL.md'), '# Existing\n');
+    process.env.CLAUDE_CONFIG_DIR = fakeClaudeConfig;
+    const claudeHome = createClaudeSkillHome(skills);
+    roots.push(claudeHome);
+    assert.match(readFileSync(join(claudeHome, 'skills', 'office', 'SKILL.md'), 'utf8'), /Use office-docx/);
+    assert.equal(readFileSync(join(claudeHome, 'settings.json'), 'utf8'), '{"theme":"dark"}\n');
+    assert.ok(existsSync(join(claudeHome, 'skills', 'existing-skill', 'SKILL.md')));
+
+    const fakeGeminiHome = join(root, 'gemini-home');
+    mkdirSync(join(fakeGeminiHome, 'config', 'skills', 'existing-skill'), { recursive: true });
+    writeFileSync(join(fakeGeminiHome, 'config', 'config.json'), '{"gateway":{}}\n');
+    writeFileSync(join(fakeGeminiHome, 'config', 'skills', 'existing-skill', 'SKILL.md'), '# Existing\n');
+    process.env.GEMINI_HOME = fakeGeminiHome;
+    const antigravityHome = createAntigravitySkillHome(skills);
+    roots.push(antigravityHome);
+    assert.match(
+      readFileSync(join(antigravityHome, 'config', 'skills', 'office', 'SKILL.md'), 'utf8'),
+      /Use office-docx/,
+    );
+    assert.equal(
+      readFileSync(join(antigravityHome, 'config', 'config.json'), 'utf8'),
+      '{"gateway":{}}\n',
+    );
+    assert.ok(existsSync(join(antigravityHome, 'config', 'skills', 'existing-skill', 'SKILL.md')));
+    for (const [overlay, home, folder] of [[claudeHome, fakeClaudeConfig, 'projects'], [antigravityHome, fakeGeminiHome, 'antigravity-cli']]) {
+      writeFileSync(join(overlay, folder, 'thread'), 'saved');
+      removeSkillRoot(overlay);
+      assert.equal(readFileSync(join(home, folder, 'thread'), 'utf8'), 'saved');
+      assert.equal(existsSync(join(home, 'skills', 'office')), false);
+    }
+
+    // Claude receives the overlaid config home through CLAUDE_CONFIG_DIR.
+    const fakeClaude = join(root, 'fake-claude-skills.mjs');
+    writeFileSync(
+      fakeClaude,
+      `#!${process.execPath}
+import { createInterface } from 'node:readline';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+const rl = createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  const msg = JSON.parse(line);
+  if (msg.type !== 'user') return;
+  const home = process.env.CLAUDE_CONFIG_DIR;
+  const skill = readFileSync(join(home, 'skills', 'office', 'SKILL.md'), 'utf8');
+  console.log(JSON.stringify({ type: 'result', is_error: false, result: JSON.stringify({ home, skill }) }));
+  process.exit(0);
+});
+`,
+    );
+    chmodSync(fakeClaude, 0o755);
+    const claudeDriver = createClaudeDriver({ binaryPath: fakeClaude });
+    let claudeOut = '';
+    await claudeDriver.startTurn(
+      {
+        cwd: root,
+        permission: 'default',
+        planMode: false,
+        prompt: 'use office skill',
+        skills,
+        mcpServers: {},
+        env: {},
+        signal: new AbortController().signal,
+      },
+      {
+        emit(ev) { if (ev.type === 'text_delta') claudeOut += ev.text; },
+        async request() { return { kind: 'approval', allow: true }; },
+      },
+    ).done;
+    const parsed = JSON.parse(claudeOut);
+    assert.match(parsed.skill, /Use office-docx for Word/);
+    assert.match(parsed.home, /dsh-external-agents-claude-skills-/);
+    assert.equal(existsSync(parsed.home), false, 'Claude skill home must be cleaned up');
+  } finally {
+    if (prevClaudeConfig === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = prevClaudeConfig;
+    if (prevGeminiHome === undefined) delete process.env.GEMINI_HOME;
+    else process.env.GEMINI_HOME = prevGeminiHome;
+    for (const path of roots) removeSkillRoot(path);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('Codex, Claude, and Antigravity drivers map permission modes, planMode, systemPromptAppend, and suppress duplicate dsh_host approvals', async () => {
   const tempDir = mkdtempSync(join(tmpdir(), 'dsh-drivers-protocol-'));
   try {
@@ -483,7 +594,10 @@ rl.on('line', (line) => {
         systemPromptAppend: '<dsh-host-environment>test</dsh-host-environment>',
         prompt: 'check host',
         attachments: [{ path: fakeImagePath, mediaType: 'image/png', name: 'shot.png' }],
-        mcpServers: { dsh_host: { command: 'node', args: ['x.mjs'], env: {} } },
+        mcpServers: {
+          dsh_host: { command: 'node', args: ['x.mjs'], env: {} },
+          remote: { transport: 'streamable-http', url: 'https://example.test/mcp', headers: { Authorization: 'Bearer x' } },
+        },
         env: {},
         signal: new AbortController().signal,
       },
@@ -502,6 +616,12 @@ rl.on('line', (line) => {
     assert.ok(claudeDefaultParsed.argv.includes('--append-system-prompt'));
     assert.ok(claudeDefaultParsed.argv.includes('<dsh-host-environment>test</dsh-host-environment>'));
     assert.ok(claudeDefaultParsed.argv.includes('--mcp-config'));
+    const claudeMcpConfig = JSON.parse(claudeDefaultParsed.mcpConfigText);
+    assert.deepEqual(claudeMcpConfig.mcpServers.remote, {
+      type: 'http',
+      url: 'https://example.test/mcp',
+      headers: { Authorization: 'Bearer x' },
+    });
     // Image attachment encoded as Anthropic base64 image block alongside text block
     assert.ok(Array.isArray(claudeDefaultParsed.userContent));
     assert.equal(claudeDefaultParsed.userContent[0].type, 'image');
@@ -660,11 +780,19 @@ rl.on('line', (line) => {
       fakeCodex,
       `#!${process.execPath}
 import { createInterface } from 'node:readline';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 const rl = createInterface({ input: process.stdin });
 const captured = {};
 rl.on('line', (line) => {
   const msg = JSON.parse(line);
   if (msg.method === 'initialize') {
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} }));
+  } else if (msg.method === 'skills/extraRoots/set') {
+    captured.skillRoots = msg.params.extraRoots;
+    try {
+      captured.skillContent = readFileSync(join(msg.params.extraRoots[0], 'office', 'SKILL.md'), 'utf8');
+    } catch {}
     console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} }));
   } else if (msg.method === 'thread/start') {
     captured.threadStart = msg.params;
@@ -716,6 +844,7 @@ rl.on('line', (line) => {
           dsh_host: { command: 'node', args: ['x.mjs'], env: {} },
           third_party: { command: 'node', args: ['other.mjs'], env: {} },
         },
+        skills: [{ name: 'office', description: 'Office routing', content: '# Office\n\nUse office-docx.' }],
         env: {},
         signal: new AbortController().signal,
       },
@@ -730,6 +859,9 @@ rl.on('line', (line) => {
     const codexPlanCaptured = JSON.parse(codexPlanOut);
     assert.deepEqual(codexUsage, { inputTokens: 32, outputTokens: 12, cacheReadTokens: 6 });
     assert.equal(codexPlanCaptured.threadStart.sandbox, 'read-only');
+    assert.equal(codexPlanCaptured.skillRoots.length, 1);
+    assert.match(codexPlanCaptured.skillContent, /Use office-docx/);
+    assert.equal(existsSync(codexPlanCaptured.skillRoots[0]), false);
     assert.match(codexPlanCaptured.threadStart.developerInstructions, /<dsh-host-environment>codex<\/dsh-host-environment>/);
     assert.equal(codexPlanCaptured.turnStart.collaborationMode?.mode, 'plan');
     assert.equal(codexPlanCaptured.turnStart.collaborationMode?.settings?.model, 'gpt-5.4');
@@ -779,7 +911,10 @@ rl.on('line', (line) => {
         planMode: false,
         systemPromptAppend: '<dsh-host-environment>codex</dsh-host-environment>',
         prompt: 'normal run',
-        mcpServers: { dsh_host: { command: 'node', args: ['x.mjs'], env: {} } },
+        mcpServers: {
+          dsh_host: { command: 'node', args: ['x.mjs'], env: {} },
+          remote: { transport: 'streamable-http', url: 'https://example.test/mcp', headers: { Authorization: 'Bearer x' } },
+        },
         env: {},
         signal: new AbortController().signal,
       },
@@ -790,6 +925,10 @@ rl.on('line', (line) => {
     ).done;
     const codexNormalCaptured = JSON.parse(codexNormalOut);
     assert.equal(codexNormalCaptured.threadStart.sandbox, 'workspace-write');
+    assert.deepEqual(codexNormalCaptured.threadStart.config['mcp_servers.remote'], {
+      url: 'https://example.test/mcp',
+      http_headers: { Authorization: 'Bearer x' },
+    });
     assert.equal(codexNormalCaptured.elicitResult?.action, 'accept');
     assert.deepEqual(codexNormalApprovals.map(req => req.toolName), ['codex_command']);
     assert.match(codexNormalApprovals[0].detail, /Working directory: \/workspace\nReason: clean up\n.*additionalPermissions/);
@@ -849,8 +988,14 @@ rl.on('line', (line) => {
       fakeAgy,
       `#!${process.execPath}
 import { createInterface } from 'node:readline';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 const rl = createInterface({ input: process.stdin });
-const captured = { modesSet: [] };
+const captured = { modesSet: [], argv: process.argv.slice(2) };
+const geminiIdx = captured.argv.indexOf('--gemini-dir');
+if (geminiIdx >= 0) {
+  try { captured.skill = readFileSync(join(captured.argv[geminiIdx + 1], 'config', 'skills', 'office', 'SKILL.md'), 'utf8'); } catch {}
+}
 const legacyMode = process.env.FAKE_AGY_LEGACY === '1';
 rl.on('line', (line) => {
   const msg = JSON.parse(line);
@@ -858,6 +1003,7 @@ rl.on('line', (line) => {
     const caps = legacyMode
       ? { loadSession: true, promptCapabilities: { image: false } }
       : { loadSession: true, promptCapabilities: { image: true }, _meta: { antigravity: { systemPrompt: { append: true } } } };
+    if (!legacyMode) caps.mcpCapabilities = { http: true };
     if (process.env.FAKE_AGY_NO_LOAD) caps.loadSession = false;
     console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: caps } }));
   } else if (msg.method === 'session/new') {
@@ -921,8 +1067,12 @@ rl.on('line', (line) => {
     chmodSync(fakeAgy, 0o755);
 
     const agyDriver = createAntigravityDriver({ binaryPath: fakeAgy });
+    const setupEvents = [];
     await assert.rejects(agyDriver.startTurn({ cwd: tempDir, prompt: 'probe', externalSessionId: 'old',
-      env: { FAKE_AGY_NO_LOAD: '1' } }, { emit() {} }).done, { code: 'EXTERNAL_RESUME_UNAVAILABLE' });
+      mcpServers: { demo: { transport: 'streamable-http', url: 'http://localhost/demo' } },
+      env: { FAKE_AGY_NO_LOAD: '1', FAKE_AGY_LEGACY: '1' } }, { emit: event => setupEvents.push(event) }).done,
+    { code: 'EXTERNAL_RESUME_UNAVAILABLE' });
+    assert.deepEqual(setupEvents.map(event => [event.type, event.phase]), [['notice', 'preparation']]);
     let agyPlanOut = '';
     const agyUsage = [];
     await checkDriverTurn(agyDriver,
@@ -937,7 +1087,8 @@ rl.on('line', (line) => {
           dsh_host: { command: 'node', args: ['x.mjs'], env: {} },
           third_party: { command: 'node', args: ['other.mjs'], env: {} },
         },
-        env: {},
+        skills: [{ name: 'office', description: 'Office routing', content: '# Office\n\nUse office-docx.' }],
+        env: { GEMINI_HOME: join(tempDir, 'gemini') },
         signal: new AbortController().signal,
       },
       {
@@ -949,6 +1100,8 @@ rl.on('line', (line) => {
       },
     );
     const agyPlanCaptured = JSON.parse(agyPlanOut);
+    assert.match(agyPlanCaptured.skill, /Use office-docx/);
+    assert.equal(existsSync(agyPlanCaptured.argv[agyPlanCaptured.argv.indexOf('--gemini-dir') + 1]), false);
     assert.deepEqual(agyUsage, [{ contextWindow: 1000000 }, { inputTokens: 2265, outputTokens: 2, cacheReadTokens: 11867, cacheWriteTokens: 3 }]);
     assert.deepEqual(agyPlanCaptured.modesSet, ['plan']);
     // Native `_meta.antigravity.systemPrompt.append` carried on `session/new`, NOT duplicated in prompt text
@@ -1104,7 +1257,10 @@ rl.on('line', (line) => {
         permission: 'readOnly',
         planMode: false,
         prompt: 'readOnly with agy',
-        mcpServers: { dsh_host: { command: 'node', args: ['x.mjs'], env: {} } },
+        mcpServers: {
+          dsh_host: { command: 'node', args: ['x.mjs'], env: {} },
+          remote: { transport: 'streamable-http', url: 'https://example.test/mcp', headers: { Authorization: 'Bearer x' } },
+        },
         env: {},
         signal: new AbortController().signal,
       },
@@ -1115,7 +1271,16 @@ rl.on('line', (line) => {
     ).done;
     const agyReadOnlyCaptured = JSON.parse(agyReadOnlyOut);
     assert.deepEqual(agyReadOnlyCaptured.modesSet, ['default']);
-    assert.equal(agyReadOnlyCaptured.sessionNew.mcpServers.length, 1);
+    assert.equal(agyReadOnlyCaptured.sessionNew.mcpServers.length, 2);
+    assert.deepEqual(
+      agyReadOnlyCaptured.sessionNew.mcpServers.find((server) => server.name === 'remote'),
+      {
+        name: 'remote',
+        type: 'http',
+        url: 'https://example.test/mcp',
+        headers: [{ name: 'Authorization', value: 'Bearer x' }],
+      },
+    );
     assert.equal(agyReadOnlyCaptured.permOutcome.outcome, 'selected');
     assert.equal(agyReadOnlyCaptured.spoofOutcome.outcome, 'selected');
     assert.deepEqual(agyReadOnlyApprovals, [
@@ -1248,6 +1413,176 @@ for (const createDriver of [createCodexDriver, createAntigravityDriver]) {
     assert.deepEqual(events, []);
   });
 }
+
+async function checkCodexResume(t, mode) {
+  const cwd = mkdtempSync(join(tmpdir(), 'codex-replay-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const binaryPath = join(cwd, 'app-server.mjs');
+  writeFileSync(binaryPath, `#!/usr/bin/env node
+import { createInterface } from 'node:readline';
+const emit = msg => process.stdout.write(JSON.stringify(msg) + '\\n');
+const delta = (threadId, turnId, text) => emit({ method: 'item/agentMessage/delta', params: { threadId, turnId, itemId: 'm', delta: text } });
+const end = turnId => emit({ method: 'turn/completed', params: { threadId: 'thread', turn: { id: turnId, status: 'completed' } } });
+let startId;
+createInterface({ input: process.stdin }).on('line', line => {
+  if (!line.trim()) return;
+  const { id, method, result } = JSON.parse(line);
+  if (method === 'initialize') emit({ id, result: {} });
+  if (method === 'thread/resume' || method === 'thread/fork') {
+    delta('thread', 'old', 'replayed');
+    end('old');
+    emit({ id, result: { thread: { id: 'thread', turns: [{ id: 'history' }] } } });
+  }
+  if (method === 'thread/turns/list') {
+    if (${mode === 'silent'}) return;
+    if (${mode === 'unsupported'}) emit({ id, error: { code: -32601, message: 'unsupported' } });
+    else if (${mode === 'start reply first'}) emit({ id: startId, result: { turn: { id: 'current' } } });
+    else emit({ id, result: { data: [{ id: 'current', status: 'inProgress' }] } });
+  }
+  if (method === 'turn/start') {
+    emit({ id: 'unknown', method: 'item/commandExecution/requestApproval', params: { threadId: 'thread', turnId: 'unseen' } });
+    emit({ method: 'turn/started', params: { threadId: 'thread', turn: { id: 'late-replay' } } });
+    end('late-replay');
+    delta('thread', 'current', 'early');
+    startId = id;
+    for (const turnId of ['history', 'old']) {
+      emit({ id: 'stale-' + turnId, method: 'item/commandExecution/requestApproval', params: { threadId: 'thread', turnId } });
+    }
+    if (${mode === 'announced'}) {
+      emit({ method: 'turn/started', params: { threadId: 'thread', turn: { id: 'current' } } });
+      end('unrelated');
+      emit({ id: 'other-turn', method: 'item/commandExecution/requestApproval', params: { threadId: 'thread', turnId: 'other' } });
+    }
+    emit({ id: 'early-approval', method: 'item/commandExecution/requestApproval', params: { threadId: 'thread', turnId: 'current' } });
+  }
+  if (id === 'early-approval') {
+    setTimeout(() => {
+      if (${mode !== 'start reply first'}) emit({ id: startId, result: { turn: { id: 'current' } } });
+      if ((result?.decision === 'accept') !== ${!['unsupported', 'silent'].includes(mode)}) delta('thread', 'current', 'approval failed');
+      delta('thread', 'old', 'stale');
+      emit({ id: 'obsolete', method: 'item/commandExecution/requestApproval', params: { turnId: 'old' } });
+      delta('other', 'current', 'foreign');
+      emit({ method: 'thread/tokenUsage/updated', params: { threadId: 'other', tokenUsage: { last: { inputTokens: 1, outputTokens: 1 } } } });
+      delta('thread', 'current', 'live');
+      end('current');
+    }, 20);
+  }
+});
+`);
+  chmodSync(binaryPath, 0o755);
+  const events = [];
+  const approvals = [];
+  const driver = createCodexDriver({ binaryPath });
+  await driver.startTurn({
+    cwd, signal: AbortSignal.timeout(4000),
+    prompt: 'continue',
+    ...(mode === 'fork' ? { forkFromSessionId: 'parent' } : { externalSessionId: 'thread' }),
+    permission: 'default',
+    planMode: false,
+  }, {
+    emit: event => events.push(event),
+    request: (req) => {
+      approvals.push(req.rawInput.turnId);
+      return { allow: true };
+    },
+  }).done;
+  assert.deepEqual(approvals, ['unsupported', 'silent'].includes(mode) ? [] : ['current']);
+  assert.deepEqual(events.filter(event => event.type === 'text_delta').map(event => event.text), ['early', 'live']);
+  assert.ok(!events.some(event => event.type === 'usage'));
+}
+
+for (const mode of ['announced', 'summary', 'unsupported', 'start reply first', 'silent', 'fork']) {
+  test('Codex checks early approval ownership via ' + mode, { timeout: 8000 }, (t) =>
+    checkCodexResume(t, mode),
+  );
+}
+
+test('import lock retries extended SQLITE_BUSY only, without repeating the import', async t => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const root = mkdtempSync(join(tmpdir(), 'import-lock-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const original = DatabaseSync.prototype.exec;
+  let failure = 261;
+  t.mock.method(DatabaseSync.prototype, 'exec', function (sql) {
+    if (sql === 'BEGIN IMMEDIATE' && failure) {
+      const errcode = failure;
+      failure = 0;
+      throw Object.assign(new Error('lock failure'), { errcode });
+    }
+    return original.call(this, sql);
+  });
+  let imports = 0;
+  const run = () => withImportLock({ rootPath: root }, 'ab', t.signal, () => ++imports);
+  assert.equal(await run(), 1);
+  failure = 266;
+  await assert.rejects(run(), { errcode: 266 });
+  assert.equal(imports, 1);
+});
+
+test('importBatches handles historyLength === events.length without trailing suffix', () => {
+  const events = [{ type: 'turn/start', n: 1 }, { type: 'turn/end', n: 2 }];
+  const batches = [...importBatches(events, events.length, new AbortController().signal)];
+  assert.deepEqual(batches, [events]);
+});
+
+test('Codex rejects approvals before submission and filters replay when admission omits the turn ID', { timeout: 8000 }, async (t) => {
+  const cwd = mkdtempSync(join(tmpdir(), 'codex-p1-reg-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const binaryPath = join(cwd, 'app-server.mjs');
+  writeFileSync(binaryPath, `#!/usr/bin/env node
+import { createInterface } from 'node:readline';
+const emit = msg => process.stdout.write(JSON.stringify(msg) + '\\n');
+const rejected = [];
+createInterface({ input: process.stdin }).on('line', line => {
+  if (!line.trim()) return;
+  const { id, method, result } = JSON.parse(line);
+  if (result?.decision === 'decline' && (id === 'pre-start-no-turnid' || id === 'replayed-after-null-turnid')) {
+    rejected.push(id);
+  }
+  if (method === 'initialize') emit({ id, result: {} });
+  if (method === 'thread/resume') {
+    emit({ id: 'pre-start-no-turnid', method: 'item/commandExecution/requestApproval', params: { threadId: 'thread', command: 'echo pre-start' } });
+    emit({ id, result: { thread: { id: 'thread', turns: [{ id: 'old-history' }] } } });
+  }
+  if (method === 'turn/start') {
+    emit({ id, result: { turn: {} } });
+    setTimeout(() => {
+      emit({ method: 'item/agentMessage/delta', params: { threadId: 'thread', turnId: 'old-history', itemId: 'm-old', delta: 'leaked' } });
+      emit({ id: 'replayed-after-null-turnid', method: 'item/commandExecution/requestApproval', params: { threadId: 'thread', turnId: 'old-history', command: 'echo stale' } });
+      emit({ method: 'item/agentMessage/delta', params: { threadId: 'thread', turnId: 'live-turn', itemId: 'm-live', delta: 'clean' } });
+      setTimeout(() => {
+        if (rejected.length === 2) {
+          emit({ method: 'item/agentMessage/delta', params: { threadId: 'thread', turnId: 'live-turn', itemId: 'm-ok', delta: ':rejected-both' } });
+        }
+        emit({ method: 'turn/completed', params: { threadId: 'thread', turn: { id: 'live-turn', status: 'completed' } } });
+      }, 20);
+    }, 20);
+  }
+});
+`);
+  chmodSync(binaryPath, 0o755);
+  const events = [];
+  const approvals = [];
+  const driver = createCodexDriver({ binaryPath });
+  await driver.startTurn({
+    cwd, signal: AbortSignal.timeout(4000),
+    prompt: 'continue',
+    externalSessionId: 'thread',
+    permission: 'default',
+    planMode: false,
+  }, {
+    emit: event => events.push(event),
+    request: (req) => {
+      approvals.push(req.rawInput);
+      return { allow: true };
+    },
+  }).done;
+  assert.deepEqual(approvals, []);
+  assert.deepEqual(
+    events.filter(event => event.type === 'text_delta').map(event => event.text),
+    ['clean', ':rejected-both'],
+  );
+});
 
 test('review: Codex isolates replay, failed admission and foreign items', async t => {
   const { done, events } = mappingProbe(t, createCodexDriver, (message, send, reply) => {
@@ -2486,6 +2821,23 @@ test('settings.section & settings.section.icon render connected providers and po
     assert.equal(showNativeSwitch.props['aria-checked'], true);
 
     fetchCalls.length = 0;
+    await placementSelect.props.onChange({ target: { value: 'assistant-actions-start' } });
+    const placementStartCall = fetchCalls.find((c) => c.url === '/api/dsh-external-agents/config');
+    assert.ok(placementStartCall);
+    assert.deepEqual(JSON.parse(placementStartCall.init.body), { display: { replyBadgePlacement: 'assistant-actions-start' } });
+
+    injected.driversStore.setDisplay({ replyBadgePlacement: 'assistant-actions-start', showNativeReplyBadge: false });
+    const startPreviewTree = sectionSlot.Comp({ ...injected, close: () => { settingsClosed = true; }, t: (k) => k });
+    const previewActions = findNodes(startPreviewTree, (n) => n.props?.className === 'dsh-ext-settings-preview-actions');
+    assert.equal(previewActions.length, 2);
+    const extActionChildren = previewActions[0].children.filter(Boolean);
+    assert.equal(extActionChildren[0].props.className, 'dsh-ext-settings-preview-inline-icon');
+    assert.equal(extActionChildren[1].props.className, 'dsh-ext-settings-preview-dot');
+    const nativeActionChildren = previewActions[1].children.filter(Boolean);
+    assert.equal(nativeActionChildren[0].props.className, 'dsh-ext-settings-preview-dot');
+    injected.driversStore.setDisplay({ replyBadgePlacement: 'turn-tail-top', showNativeReplyBadge: true });
+
+    fetchCalls.length = 0;
     await placementSelect.props.onChange({ target: { value: 'assistant-actions' } });
     const placementCall = fetchCalls.find((c) => c.url === '/api/dsh-external-agents/config');
     assert.ok(placementCall);
@@ -2564,10 +2916,120 @@ test('dsh-external-host-bridge client opens popover menu with details and toggle
     enabled: true,
     hostContext: true,
     disabledTools: [],
+    disabledSkills: [],
+    disabledMcpServers: [],
+    classOverrides: {},
   };
   const candidateTools = [
-    { name: 'skill', mcpName: 'skill', category: 'skill', description: 'Load a Harness skill' },
-    { name: 'schedule_create', mcpName: 'schedule_create', category: 'schedule', description: 'Create a scheduled task' },
+    { name: 'schedule_create', mcpName: 'schedule_create', category: 'schedule', tag: 'schedule', description: 'Create a scheduled task' },
+    { name: 'team_task_create', mcpName: 'team_task_create', category: 'subagent', tag: 'team', description: 'Create a team task' },
+    { name: 'team_task_list', mcpName: 'team_task_list', category: 'subagent', tag: 'team', description: 'List team tasks' },
+    { name: 'taskboard_list', mcpName: 'taskboard_list', category: 'other', description: 'List taskboard items' },
+  ];
+  const classPoliciesFor = () => ({
+    mcp: sessionStateOnServer.classOverrides?.mcp !== false,
+    skills: sessionStateOnServer.classOverrides?.skills !== false,
+  });
+  const skillsFor = () => {
+    const enabled = (name) =>
+      classPoliciesFor().skills && !sessionStateOnServer.disabledSkills.includes(name);
+    return [
+      {
+        name: 'dsh-doc',
+        description: 'Read DSH documentation',
+        provider: 'dsh-agent-preset',
+        source: 'custom',
+        enabled: enabled('dsh-doc'),
+      },
+      {
+        name: 'office',
+        description: 'Route Office document work',
+        provider: 'dsh-office',
+        source: 'bundled',
+        enabled: enabled('office'),
+      },
+      {
+        name: 'office-docx',
+        description: 'Work with Word documents',
+        provider: 'dsh-office',
+        source: 'bundled',
+        enabled: enabled('office-docx'),
+      },
+      {
+        name: 'office-pptx',
+        description: 'Work with PowerPoint presentations',
+        provider: 'dsh-office',
+        source: 'bundled',
+        enabled: enabled('office-pptx'),
+      },
+      {
+        name: 'project-skill',
+        description: 'Project-local skill',
+        provider: 'filesystem',
+        source: 'project-dsh',
+        enabled: enabled('project-skill'),
+      },
+    ];
+  };
+  const skillGroupsFor = () => [
+    {
+      id: 'provider:dsh-agent-preset',
+      label: 'dsh-agent-preset',
+      kind: 'provider',
+      total: 1,
+      enabledCount: skillsFor().filter((skill) => skill.provider === 'dsh-agent-preset' && skill.enabled).length,
+      skills: skillsFor().filter((skill) => skill.provider === 'dsh-agent-preset'),
+    },
+    {
+      id: 'provider:dsh-office',
+      label: 'dsh-office',
+      kind: 'provider',
+      total: 3,
+      enabledCount: skillsFor().filter((skill) => skill.provider === 'dsh-office' && skill.enabled).length,
+      skills: skillsFor().filter((skill) => skill.provider === 'dsh-office'),
+    },
+    {
+      id: 'provider:filesystem',
+      label: 'filesystem',
+      kind: 'provider',
+      total: 1,
+      enabledCount: skillsFor().filter((skill) => skill.provider === 'filesystem' && skill.enabled).length,
+      skills: skillsFor().filter((skill) => skill.provider === 'filesystem'),
+    },
+  ];
+  const mcpServersFor = () => [
+    {
+      name: 'demo',
+      transport: 'stdio',
+      enabled:
+        classPoliciesFor().mcp && !sessionStateOnServer.disabledMcpServers.includes('demo'),
+      disabledReason: classPoliciesFor().mcp
+        ? sessionStateOnServer.disabledMcpServers.includes('demo')
+          ? 'session-disabled'
+          : null
+        : 'class-off',
+      configured: true,
+      status: 'connected',
+      toolCount: 1,
+      tools: [
+        {
+          name: 'ping',
+          fullName: 'mcp__demo__ping',
+          description: 'Ping a demo MCP server',
+        },
+      ],
+      credentialManaged: false,
+    },
+    {
+      name: 'remote',
+      transport: 'streamable-http',
+      enabled: false,
+      disabledReason: 'credential-managed',
+      configured: true,
+      status: 'waiting-credentials',
+      tools: [],
+      credentialManaged: true,
+    },
   ];
 
   const fakeReact = {
@@ -2640,7 +3102,7 @@ test('dsh-external-host-bridge client opens popover menu with details and toggle
                   providerId: 'local-codex',
                   displayName: 'Codex',
                   shortLabel: 'Codex',
-                  capabilities: { mcpServers: true, systemPromptAppend: true },
+                  capabilities: { mcpServers: true, skills: true, systemPromptAppend: true },
                 },
               ],
             }),
@@ -2658,6 +3120,16 @@ test('dsh-external-host-bridge client opens popover menu with details and toggle
               disabledTools: Array.isArray(body.disabledTools)
                 ? body.disabledTools
                 : sessionStateOnServer.disabledTools,
+              disabledSkills: Array.isArray(body.disabledSkills)
+                ? body.disabledSkills
+                : sessionStateOnServer.disabledSkills,
+              disabledMcpServers: Array.isArray(body.disabledMcpServers)
+                ? body.disabledMcpServers
+                : sessionStateOnServer.disabledMcpServers,
+              classOverrides:
+                body.classOverrides && typeof body.classOverrides === 'object' && !Array.isArray(body.classOverrides)
+                  ? body.classOverrides
+                  : sessionStateOnServer.classOverrides,
             };
             sessionsSnapshot = {
               byId: {
@@ -2678,8 +3150,14 @@ test('dsh-external-host-bridge client opens popover menu with details and toggle
                 ...sessionStateOnServer,
                 tools: candidateTools.map((tool) => ({
                   ...tool,
-                  enabled: !sessionStateOnServer.disabledTools.includes(tool.name),
+                  enabled:
+                    sessionStateOnServer.classOverrides?.[tool.classId] !== false &&
+                    !sessionStateOnServer.disabledTools.includes(tool.name),
                 })),
+                skills: skillsFor(),
+                skillGroups: skillGroupsFor(),
+                mcpServers: mcpServersFor(),
+                classPolicies: classPoliciesFor(),
                 hostContextPreview: '<dsh-host-environment>\nHost runtime: preset=standard\n</dsh-host-environment>',
                 globalEnabled: true,
               }),
@@ -2692,8 +3170,14 @@ test('dsh-external-host-bridge client opens popover menu with details and toggle
               ...sessionStateOnServer,
               tools: candidateTools.map((tool) => ({
                 ...tool,
-                enabled: !sessionStateOnServer.disabledTools.includes(tool.name),
+                enabled:
+                  sessionStateOnServer.classOverrides?.[tool.classId] !== false &&
+                  !sessionStateOnServer.disabledTools.includes(tool.name),
               })),
+              skills: skillsFor(),
+              skillGroups: skillGroupsFor(),
+              mcpServers: mcpServersFor(),
+              classPolicies: classPoliciesFor(),
               hostContextPreview: '<dsh-host-environment>\nHost runtime: preset=standard\n</dsh-host-environment>',
               globalEnabled: true,
             }),
@@ -2778,13 +3262,30 @@ test('dsh-external-host-bridge client opens popover menu with details and toggle
     assert.ok(popover, 'clicking trigger should open popover menu');
 
     // Host context card is separated from Bridged tools and can expand to show live content preview
-    const previewToggle = findNodes(
+    const hostContextHead = findNodes(
       popover,
+      (n) => n.props?.['data-dsh-bridge-section'] === 'host-context',
+    )[0];
+    assert.ok(hostContextHead, 'should render the Host context section');
+    assert.equal(
+      findNodes(popover, (n) => n.props?.['data-dsh-bridge-cap'] === 'hostContext').length,
+      0,
+      'Host context options should be collapsed by default',
+    );
+    const hostContextSectionToggle = findNodes(
+      hostContextHead,
+      (n) => n.props?.['data-dsh-bridge-section-toggle'] === 'host-context',
+    )[0];
+    assert.ok(hostContextSectionToggle, 'Host context must expose a disclosure toggle');
+    hostContextSectionToggle.props.onClick();
+    tree = render();
+    const previewToggle = findNodes(
+      tree,
       (n) => n.props?.['data-dsh-bridge-context-preview-toggle'] === 'true',
     )[0];
     assert.ok(previewToggle, 'Host context card must offer a View content toggle');
     assert.equal(
-      findNodes(popover, (n) => n.props?.['data-dsh-bridge-context-preview'] === 'true').length,
+      findNodes(tree, (n) => n.props?.['data-dsh-bridge-context-preview'] === 'true').length,
       0,
     );
     previewToggle.props.onClick();
@@ -2796,21 +3297,352 @@ test('dsh-external-host-bridge client opens popover menu with details and toggle
     assert.ok(previewBlock, 'clicking View content must expand Host context preview');
     assert.match(String(previewBlock.children?.[0] || ''), /<dsh-host-environment>/);
 
-    // Capability list uses trailing Switch controls; toggling one tool off posts disabledTools
-    const skillRow = findNodes(popover, (n) => n.props?.['data-dsh-bridge-tool'] === 'skill')[0];
-    assert.ok(skillRow, 'should list discovered bridgeable tool "skill"');
-    const skillSwitch = findNodes(skillRow, (n) => n.props?.role === 'switch')[0];
-    assert.ok(skillSwitch, 'tool row must render a trailing Switch control');
-    assert.equal(skillSwitch.props.checked, true);
+    // Session history recall sits alongside Host info injection under Host context
+    // with its own independent switch, keeping `dsh_session_history` out of the tool list.
+    const historyRecallRow = findNodes(
+      tree,
+      (n) => n.props?.['data-dsh-bridge-cap'] === 'historyRecall',
+    )[0];
+    assert.ok(historyRecallRow, 'Host context card must expose an independent Session history recall row');
+    const historyRecallSwitch = findNodes(historyRecallRow, (n) => n.props?.role === 'switch')[0];
+    assert.equal(historyRecallSwitch.props.checked, true);
     fetchCalls.length = 0;
-    skillSwitch.props.onChange(false);
+    historyRecallSwitch.props.onChange(false);
+    await new Promise((r) => setTimeout(r, 10));
+    const historyRecallPostCall = fetchCalls.find(
+      (c) => c.init?.method === 'POST' && c.url.includes('/host-bridge/session'),
+    );
+    assert.ok(historyRecallPostCall, 'toggling historyRecall off must POST historyRecall');
+    assert.deepEqual(JSON.parse(historyRecallPostCall.init.body), {
+      sessionId: 'session-1',
+      historyRecall: false,
+    });
+    // Re-enable historyRecall so subsequent assertions see clean defaults.
+    tree = render();
+    const historyRecallRowAfter = findNodes(
+      tree,
+      (n) => n.props?.['data-dsh-bridge-cap'] === 'historyRecall',
+    )[0];
+    findNodes(historyRecallRowAfter, (n) => n.props?.role === 'switch')[0].props.onChange(true);
+    await new Promise((r) => setTimeout(r, 10));
+    tree = render();
+
+    // MCP section switch controls provider-native MCP delivery for this session.
+    const mcpHead = findNodes(popover, (n) => n.props?.['data-dsh-bridge-section'] === 'mcp')[0];
+    assert.ok(mcpHead, 'should render the MCP section');
+    const mcpClassSwitch = findNodes(mcpHead, (n) => n.props?.role === 'switch')[0];
+    assert.ok(mcpClassSwitch, 'MCP section must render a switch');
+    assert.equal(mcpClassSwitch.props.checked, true);
+    fetchCalls.length = 0;
+    mcpClassSwitch.props.onChange(false);
+    await new Promise((r) => setTimeout(r, 10));
+    const mcpPostCall = fetchCalls.find((c) => c.init?.method === 'POST' && c.url.includes('/host-bridge/session'));
+    assert.ok(mcpPostCall, 'toggling MCP off must POST classOverrides');
+    assert.deepEqual(JSON.parse(mcpPostCall.init.body), {
+      sessionId: 'session-1',
+      classOverrides: { mcp: false },
+    });
+    tree = render();
+    const mcpHeadAfter = findNodes(tree, (n) => n.props?.['data-dsh-bridge-section'] === 'mcp')[0];
+    assert.equal(findNodes(mcpHeadAfter, (n) => n.props?.role === 'switch')[0].props.checked, false);
+    // Turn MCP back on for the server-level switch test below.
+    findNodes(mcpHeadAfter, (n) => n.props?.role === 'switch')[0].props.onChange(true);
+    await new Promise((r) => setTimeout(r, 10));
+    tree = render();
+
+    // Skills are grouped by DSH provider; per-skill switches are provider-native.
+    const skillsHead = findNodes(tree, (n) => n.props?.['data-dsh-bridge-section'] === 'skills')[0];
+    assert.ok(skillsHead, 'should render the Skills section before MCP');
+    assert.equal(findNodes(skillsHead, (n) => n.props?.role === 'switch')[0].props.checked, true);
+    assert.equal(
+      findNodes(tree, (n) => n.props?.['data-dsh-bridge-skill-group'] === 'provider:dsh-office').length,
+      0,
+      'Skills section should be collapsed by default',
+    );
+    const skillsSectionToggle = findNodes(
+      skillsHead,
+      (n) => n.props?.['data-dsh-bridge-section-toggle'] === 'skills',
+    )[0];
+    assert.ok(skillsSectionToggle, 'Skills section must expose a disclosure toggle');
+    skillsSectionToggle.props.onClick();
+    tree = render();
+    const officeGroup = findNodes(
+      tree,
+      (n) => n.props?.['data-dsh-bridge-skill-group'] === 'provider:dsh-office',
+    )[0];
+    assert.ok(officeGroup, 'skills must be grouped by provider');
+    assert.ok(
+      findNodes(tree, (n) => n.props?.['data-dsh-bridge-skill-group'] === 'provider:filesystem').length > 0,
+      'the shared filesystem provider must be its own provider group',
+    );
+    assert.equal(
+      findNodes(tree, (n) => n.props?.['data-dsh-bridge-skill-group'] === 'source:project-dsh').length,
+      0,
+      'sources must not create a second grouping axis',
+    );
+    const filesystemGroup = findNodes(
+      tree,
+      (n) => n.props?.['data-dsh-bridge-skill-group'] === 'provider:filesystem',
+    )[0];
+    assert.ok(
+      findNodes(filesystemGroup, (n) => n.props?.role === 'switch').length > 0,
+      'every provider group keeps its overall switch, including single-skill groups',
+    );
+    const officeDisclosure = findNodes(
+      officeGroup,
+      (n) => n.props?.['data-dsh-bridge-group-toggle'] === 'true',
+    )[0];
+    assert.ok(officeDisclosure, 'provider group must offer a per-skill disclosure');
+    officeDisclosure.props.onClick();
+    tree = render();
+    const perSkillRow = findNodes(tree, (n) => n.props?.['data-dsh-bridge-skill'] === 'office')[0];
+    assert.ok(perSkillRow, 'expanded provider group must list individual skills');
+    const perSkillSwitch = findNodes(perSkillRow, (n) => n.props?.role === 'switch')[0];
+    assert.equal(perSkillSwitch.props.checked, true);
+    fetchCalls.length = 0;
+    perSkillSwitch.props.onChange(false);
+    await new Promise((r) => setTimeout(r, 10));
+    const skillPostCall = fetchCalls.find((c) => c.init?.method === 'POST' && c.url.includes('/host-bridge/session'));
+    assert.ok(skillPostCall, 'toggling a skill off must POST disabledSkills');
+    assert.deepEqual(JSON.parse(skillPostCall.init.body), {
+      sessionId: 'session-1',
+      disabledSkills: ['office'],
+    });
+
+    // MCP is server-native: the server row has a switch, and credential-managed
+    // servers are surfaced as unavailable instead of being proxied silently.
+    tree = render();
+    assert.equal(
+      findNodes(tree, (n) => n.props?.['data-dsh-bridge-mcp-server'] === 'demo').length,
+      0,
+      'MCP section should be collapsed by default',
+    );
+    const mcpHeadBeforeExpand = findNodes(tree, (n) => n.props?.['data-dsh-bridge-section'] === 'mcp')[0];
+    const mcpSectionToggle = findNodes(
+      mcpHeadBeforeExpand,
+      (n) => n.props?.['data-dsh-bridge-section-toggle'] === 'mcp',
+    )[0];
+    assert.ok(mcpSectionToggle, 'MCP section must expose a disclosure toggle');
+    mcpSectionToggle.props.onClick();
+    tree = render();
+    const demoServer = findNodes(
+      tree,
+      (n) => n.props?.['data-dsh-bridge-mcp-server'] === 'demo',
+    )[0];
+    assert.ok(demoServer, 'MCP server must be listed by name');
+    assert.equal(findNodes(demoServer, (n) => n.props?.role === 'switch')[0].props.checked, true);
+    assert.ok(
+      findNodes(tree, (n) => n.props?.['data-dsh-bridge-mcp-server'] === 'remote').length > 0,
+      'credential-managed MCP servers must remain visible as unavailable',
+    );
+    // A server can expand to list its interfaces without gaining per-tool switches.
+    const mcpExpansion = findNodes(
+      demoServer,
+      (n) => n.props?.['data-dsh-bridge-mcp-toggle'] === 'true',
+    )[0];
+    assert.ok(mcpExpansion, 'MCP server must expose an interface list disclosure');
+    mcpExpansion.props.onClick();
+    tree = render();
+    const mcpToolRow = findNodes(
+      tree,
+      (n) => n.props?.['data-dsh-bridge-mcp-tool'] === 'demo:ping',
+    )[0];
+    assert.ok(mcpToolRow, 'expanded MCP server must list its interfaces');
+    assert.equal(findNodes(mcpToolRow, (n) => n.props?.role === 'switch').length, 0);
+    tree = render();
+    const demoServerAfterExpand = findNodes(
+      tree,
+      (n) => n.props?.['data-dsh-bridge-mcp-server'] === 'demo',
+    )[0];
+    fetchCalls.length = 0;
+    findNodes(demoServerAfterExpand, (n) => n.props?.role === 'switch')[0].props.onChange(false);
+    await new Promise((r) => setTimeout(r, 10));
+    const serverPostCall = fetchCalls.find((c) => c.init?.method === 'POST' && c.url.includes('/host-bridge/session'));
+    assert.ok(serverPostCall, 'toggling an MCP server off must POST disabledMcpServers');
+    assert.deepEqual(JSON.parse(serverPostCall.init.body), {
+      sessionId: 'session-1',
+      disabledMcpServers: ['demo'],
+    });
+
+    // Official and user-plugin tools are grouped under a collapsible Tools section, collapsed by default.
+    tree = render();
+    assert.equal(
+      findNodes(tree, (n) => n.props?.['data-dsh-bridge-tool'] === 'team_task_create').length,
+      0,
+    );
+    assert.equal(
+      findNodes(tree, (n) => n.props?.['data-dsh-bridge-section'] === 'official-tools').length,
+      0,
+      'Tools section should be collapsed by default',
+    );
+    const toolsSectionHead = findNodes(
+      tree,
+      (n) => n.props?.['data-dsh-bridge-section'] === 'tools',
+    )[0];
+    assert.ok(toolsSectionHead, 'should render the top-level Tools section');
+    const toolsSectionToggle = findNodes(
+      toolsSectionHead,
+      (n) => n.props?.['data-dsh-bridge-section-toggle'] === 'tools',
+    )[0];
+    assert.ok(toolsSectionToggle, 'Tools section must expose a disclosure toggle');
+    toolsSectionToggle.props.onClick();
+    tree = render();
+    const officialSection = findNodes(
+      tree,
+      (n) => n.props?.['data-dsh-bridge-section'] === 'official-tools',
+    )[0];
+    const userSection = findNodes(
+      tree,
+      (n) => n.props?.['data-dsh-bridge-section'] === 'user-tools',
+    )[0];
+    assert.ok(officialSection, 'official tools must be a top-level section');
+    assert.ok(userSection, 'user plugin tools must be a top-level section');
+    assert.ok(
+      findNodes(tree, (n) => n.props?.['data-dsh-bridge-tools-search'] === 'true').length > 0,
+      'Tools must expose a search box',
+    );
+    // Global search filters Skills, MCP servers/interfaces, tools, and host context
+    // and auto-expands matching sections.
+    const searchInput = findNodes(
+      tree,
+      (n) => n.props?.['data-dsh-bridge-tools-search'] === 'true',
+    )[0];
+    searchInput.props.onChange({ target: { value: 'ping' } });
+    tree = render();
+    assert.ok(
+      findNodes(tree, (n) => n.props?.['data-dsh-bridge-mcp-tool'] === 'demo:ping').length > 0,
+      'Global search should surface matching MCP interfaces',
+    );
+    assert.equal(
+      findNodes(tree, (n) => n.props?.['data-dsh-bridge-section'] === 'skills').length,
+      0,
+      'Global search should hide unrelated sections',
+    );
+    searchInput.props.onChange({ target: { value: '' } });
+    tree = render();
+    const officialToggle = findNodes(
+      officialSection,
+      (n) => n.props?.['data-dsh-bridge-tools-toggle'] === 'official',
+    )[0];
+    assert.ok(officialToggle, 'official tools must expose a disclosure toggle');
+    assert.equal(officialToggle.props['aria-expanded'], 'false');
+    officialToggle.props.onClick();
+    tree = render();
+    const toolRow = findNodes(tree, (n) => n.props?.['data-dsh-bridge-tool'] === 'team_task_create')[0];
+    assert.ok(toolRow, 'expanded official tools must list host tools');
+    assert.ok(
+      findNodes(toolRow, (n) => n.props?.['data-dsh-bridge-tool-tag'] === 'team').length > 0,
+      'official preinstalled tools should show their official tag on the row',
+    );
+    const toolSwitch = findNodes(toolRow, (n) => n.props?.role === 'switch')[0];
+    assert.equal(toolSwitch.props.checked, true);
+    fetchCalls.length = 0;
+    toolSwitch.props.onChange(false);
     await new Promise((r) => setTimeout(r, 10));
     const toolPostCall = fetchCalls.find((c) => c.init?.method === 'POST' && c.url.includes('/host-bridge/session'));
     assert.ok(toolPostCall, 'toggling a tool off must POST disabledTools');
     assert.deepEqual(JSON.parse(toolPostCall.init.body), {
       sessionId: 'session-1',
-      disabledTools: ['skill'],
+      disabledTools: ['team_task_create'],
     });
+    assert.equal(
+      findNodes(tree, (n) => n.props?.['data-dsh-bridge-tool'] === 'schedule_create').length,
+      1,
+    );
+
+    tree = render();
+    const userSectionAfter = findNodes(
+      tree,
+      (n) => n.props?.['data-dsh-bridge-section'] === 'user-tools',
+    )[0];
+    const userToggle = findNodes(
+      userSectionAfter,
+      (n) => n.props?.['data-dsh-bridge-tools-toggle'] === 'user',
+    )[0];
+    assert.ok(userToggle, 'user plugin tools must expose a disclosure toggle');
+    userToggle.props.onClick();
+    tree = render();
+    const userToolRow = findNodes(
+      tree,
+      (n) => n.props?.['data-dsh-bridge-tool'] === 'taskboard_list',
+    )[0];
+    assert.ok(userToolRow, 'user-installed plugin tools must still be listed');
+    assert.equal(
+      findNodes(userToolRow, (n) => n.props?.['data-dsh-bridge-tool-tag']).length,
+      0,
+      'user-installed plugin tools must not receive an official tag',
+    );
+
+    // Each top-level tools section has its own overall switch.
+    const officialSectionAfter = findNodes(
+      tree,
+      (n) => n.props?.['data-dsh-bridge-section'] === 'official-tools',
+    )[0];
+    const officialMasterSwitch = findNodes(
+      officialSectionAfter,
+      (n) => n.props?.role === 'switch',
+    )[0];
+    assert.ok(officialMasterSwitch, 'official tools must expose a section switch');
+    assert.equal(officialMasterSwitch.props.checked, true);
+    fetchCalls.length = 0;
+    officialMasterSwitch.props.onChange(false);
+    await new Promise((r) => setTimeout(r, 10));
+    const officialOffCall = fetchCalls.find(
+      (c) => c.init?.method === 'POST' && c.url.includes('/host-bridge/session'),
+    );
+    assert.ok(officialOffCall, 'toggling official tools off must POST disabledTools');
+    assert.deepEqual(
+      JSON.parse(officialOffCall.init.body).disabledTools.sort(),
+      ['schedule_create', 'team_task_create', 'team_task_list'].sort(),
+    );
+    tree = render();
+
+    // Reset button in the header clears all per-session overrides back to provider defaults.
+    const resetBtn = findNodes(
+      tree,
+      (n) => n.props?.['data-dsh-bridge-reset'] === 'true',
+    )[0];
+    assert.ok(resetBtn, 'header must expose a Reset button');
+    assert.equal(resetBtn.props.disabled, false, 'Reset button should enable when session has overrides');
+    fetchCalls.length = 0;
+    resetBtn.props.onClick();
+    await new Promise((r) => setTimeout(r, 10));
+    const resetPostCall = fetchCalls.find(
+      (c) => c.init?.method === 'POST' && c.url.includes('/host-bridge/session'),
+    );
+    assert.ok(resetPostCall, 'clicking Reset must POST reset: true');
+    assert.deepEqual(JSON.parse(resetPostCall.init.body), {
+      sessionId: 'session-1',
+      reset: true,
+    });
+    tree = render();
+    const officialSectionTurnOn = findNodes(
+      tree,
+      (n) => n.props?.['data-dsh-bridge-section'] === 'official-tools',
+    )[0];
+    fetchCalls.length = 0;
+    findNodes(officialSectionTurnOn, (n) => n.props?.role === 'switch')[0].props.onChange(true);
+    await new Promise((r) => setTimeout(r, 10));
+    const officialOnCall = fetchCalls.find(
+      (c) => c.init?.method === 'POST' && c.url.includes('/host-bridge/session'),
+    );
+    assert.ok(officialOnCall, 'toggling official tools on must clear their exclusions');
+    assert.deepEqual(JSON.parse(officialOnCall.init.body).disabledTools, []);
+
+    tree = render();
+    const userSectionForSwitch = findNodes(
+      tree,
+      (n) => n.props?.['data-dsh-bridge-section'] === 'user-tools',
+    )[0];
+    fetchCalls.length = 0;
+    findNodes(userSectionForSwitch, (n) => n.props?.role === 'switch')[0].props.onChange(false);
+    await new Promise((r) => setTimeout(r, 10));
+    const userOffCall = fetchCalls.find(
+      (c) => c.init?.method === 'POST' && c.url.includes('/host-bridge/session'),
+    );
+    assert.ok(userOffCall, 'toggling user plugin tools off must POST disabledTools');
+    assert.deepEqual(JSON.parse(userOffCall.init.body).disabledTools, ['taskboard_list']);
+
     tree = render();
     const partialTrigger = findNodes(tree, (n) => n.props?.['data-dsh-host-bridge-hint'] === 'true')[0];
     assert.equal(partialTrigger.props['data-bridge-mode'], 'partial');
@@ -3109,7 +3941,17 @@ test('message Agent badge uses durable message routes and keeps historical attri
   assert.equal(render(1, 10), null, 'turnTail hides when placement is assistant-actions');
   assert.equal(renderTop(1, 10), null, 'turnTail top hides when placement is assistant-actions');
   assert.equal(renderAction('reply-1').props['data-dsh-message-agent'], 'codex');
+  assert.equal(renderAction('reply-1').props['data-placement'], 'end');
   assert.equal(renderAction('reply-3').props['data-dsh-message-agent'], 'native');
+  props.driversStore.setDisplay({ replyBadgePlacement: 'assistant-actions-start', showNativeReplyBadge: true });
+  assert.equal(render(1, 10), null, 'turnTail hides when placement is assistant-actions-start');
+  assert.equal(renderTop(1, 10), null, 'turnTail top hides when placement is assistant-actions-start');
+  assert.equal(renderAction('reply-1').props['data-dsh-message-agent'], 'codex');
+  assert.equal(renderAction('reply-1').props['data-placement'], 'start');
+  assert.equal(renderAction('reply-3').props['data-dsh-message-agent'], 'native');
+  props.driversStore.setDisplay({ replyBadgePlacement: 'assistant-actions-start', showNativeReplyBadge: false });
+  assert.equal(renderAction('reply-1').props['data-dsh-message-agent'], 'codex');
+  assert.equal(renderAction('reply-3'), null, 'native action-start badge hides when showNativeReplyBadge is false');
   props.driversStore.setDisplay({ replyBadgePlacement: 'hidden', showNativeReplyBadge: true });
   assert.equal(render(1, 10), null);
   assert.equal(renderTop(1, 10), null);
@@ -3293,13 +4135,35 @@ test('registry display persistence reloads across restarts and survives driver c
     assert.ok(ctx1.emitted.some((e) => e.event === 'external-agent/driver-changed' && e.payload?.action === 'display-updated'));
 
     // Subsequent provider config update and driver reorder must preserve persisted display settings
-    svc1.updateDriverConfig('codex', { enabled: false });
+    svc1.updateDriverConfig('codex', {
+      enabled: false,
+      bridgeHostContext: false,
+      bridgeHistoryRecall: false,
+      bridgeMcp: false,
+      bridgeSkills: false,
+      bridgeTools: false,
+      bridgeDisabledSkills: ['dsh-doc', 'dsh-doc'],
+      bridgeDisabledMcpServers: ['demo-mcp'],
+      bridgeDisabledTools: ['plugin_manager'],
+    });
+    assert.deepEqual(svc1.getBridgeDefaults('local-codex'), {
+      hostContext: false,
+      historyRecall: false,
+      mcp: false,
+      skills: false,
+      tools: false,
+      disabledSkills: ['dsh-doc'],
+      disabledMcpServers: ['demo-mcp'],
+      disabledTools: ['plugin_manager'],
+    });
     svc1.moveDriver('claude', 'codex', 'before');
     assert.equal(existsSync(orderPath), true);
 
     // Fresh service instance reloads both display settings and provider overrides from disk
     const ctx2 = makeCtx();
     const svc2 = new ExternalAgentsService(ctx2);
+    svc2.registerDriver(makeDriver('codex', 'local-codex'), { discoverOnStart: false });
+    svc2.registerDriver(makeDriver('claude', 'local-claude'), { discoverOnStart: false });
     assert.deepEqual(svc2.getDisplaySettings(), {
       replyBadgePlacement: 'assistant-actions',
       showNativeReplyBadge: false,
@@ -3307,7 +4171,99 @@ test('registry display persistence reloads across restarts and survives driver c
     });
     assert.deepEqual(svc2.getHandoffSettings(), { maxTokens: 32000 });
     assert.equal(svc2.getProviderOverrides().codex?.enabled, false);
+    assert.deepEqual(svc2.getBridgeDefaults('local-codex'), {
+      hostContext: false,
+      historyRecall: false,
+      mcp: false,
+      skills: false,
+      tools: false,
+      disabledSkills: ['dsh-doc'],
+      disabledMcpServers: ['demo-mcp'],
+      disabledTools: ['plugin_manager'],
+    });
+    assert.deepEqual(
+      svc2.listDrivers().find((driver) => driver.providerId === 'local-codex')?.bridgeDefaults,
+      {
+        hostContext: false,
+        historyRecall: false,
+        mcp: false,
+        skills: false,
+        tools: false,
+        disabledSkills: ['dsh-doc'],
+        disabledMcpServers: ['demo-mcp'],
+        disabledTools: ['plugin_manager'],
+      },
+    );
+    svc2.updateDriverConfig('codex', { reset: true });
+    assert.deepEqual(svc2.getBridgeDefaults('local-codex'), {
+      hostContext: true,
+      historyRecall: true,
+      mcp: true,
+      skills: true,
+      tools: true,
+      disabledSkills: [],
+      disabledMcpServers: [],
+      disabledTools: [
+        'create_worktree',
+        'ralph',
+        'ralph-loop',
+        'team_task_*',
+        'team_task_create',
+        'team_task_get',
+        'team_task_list',
+        'team_task_update',
+        'web_fetch',
+        'web_search',
+        'workflow',
+      ],
+    });
+    assert.equal(svc2.getProviderOverrides().codex, undefined);
     assert.deepEqual(svc2.driverOrder.slice(0, 2), ['claude', 'codex']);
+
+    // Verify assistant-actions-start persists and reloads across restarts
+    svc2.updateDisplaySettings({ replyBadgePlacement: 'assistant-actions-start' });
+    const svc3 = new ExternalAgentsService(makeCtx());
+    assert.equal(svc3.getDisplaySettings().replyBadgePlacement, 'assistant-actions-start');
+
+    // Verify HTTP config route rejects invalid replyBadgePlacement with 400 and accepts assistant-actions-start
+    const routes = new Map();
+    const baseRouteCtx = makeCtx();
+    const routeCtx = {
+      ...baseRouteCtx,
+      inject(deps, cb) {
+        if (Array.isArray(deps) && deps.includes('connection')) {
+          cb({
+            connection: {
+              fetch: {
+                register(def) {
+                  routes.set(def.path, def);
+                },
+              },
+            },
+          });
+        }
+      },
+    };
+    const svcRoute = new ExternalAgentsService(routeCtx);
+    const initSym = Object.getOwnPropertySymbols(Object.getPrototypeOf(svcRoute)).find((s) => String(s).includes('init'));
+    assert.ok(initSym, 'Service.init symbol should exist on ExternalAgentsService prototype');
+    await svcRoute[initSym]();
+    const configRoute = routes.get('/api/dsh-external-agents/config');
+    assert.ok(configRoute, 'config route should be registered');
+    const badResp = await configRoute.fetch({
+      method: 'POST',
+      json: async () => ({ display: { replyBadgePlacement: 'not-a-valid-placement' } }),
+    });
+    assert.equal(badResp.status, 400);
+    const badBody = await badResp.json();
+    assert.match(badBody.error, /assistant-actions-start/);
+    const okResp = await configRoute.fetch({
+      method: 'POST',
+      json: async () => ({ display: { replyBadgePlacement: 'assistant-actions-start' } }),
+    });
+    assert.equal(okResp.status, 200);
+    const okBody = await okResp.json();
+    assert.equal(okBody.display.replyBadgePlacement, 'assistant-actions-start');
   } finally {
     if (prevConfigPath === undefined) delete process.env.DSH_EXTERNAL_AGENTS_CONFIG_PATH;
     else process.env.DSH_EXTERNAL_AGENTS_CONFIG_PATH = prevConfigPath;
@@ -3315,6 +4271,720 @@ test('registry display persistence reloads across restarts and survives driver c
   }
 });
 
+
+test('settings page renders granular Bridge defaults cards and persists per-item overrides', async () => {
+  const clientSource = readFileSync(
+    new URL('../packages/dsh-external-agent-providers/src/client.js', import.meta.url),
+    'utf8',
+  );
+  const prevWindow = globalThis.window;
+  const fetchCalls = [];
+  const mockDrivers = [
+    {
+      id: 'codex',
+      providerId: 'local-codex',
+      displayName: 'Codex',
+      enabled: true,
+      available: true,
+      supportsBinaryPathOverride: true,
+      capabilities: { mcpServers: true, skills: true },
+      models: ['gpt-5'],
+      bridgeDefaults: {
+        hostContext: true,
+        historyRecall: true,
+        mcp: true,
+        skills: true,
+        tools: true,
+        disabledSkills: [],
+        disabledMcpServers: [],
+        disabledTools: ['team_task_*', 'web_search'],
+      },
+    },
+  ];
+  const mockCatalog = {
+    globalEnabled: true,
+    skills: [{ name: 'dsh-doc', description: 'Docs', provider: 'filesystem', source: 'custom' }],
+    skillGroups: [
+      {
+        id: 'provider:filesystem',
+        label: 'filesystem',
+        skills: [{ name: 'dsh-doc', description: 'Docs', provider: 'filesystem', source: 'custom' }],
+      },
+    ],
+    mcpServers: [{ name: 'demo-mcp', transport: 'stdio', enabled: true, status: 'connected', tools: [] }],
+    tools: [{ name: 'plugin_manager', description: 'Manage plugins', tag: 'plugin' }, { name: 'team_task_future' }, { name: 'web_search' }],
+  };
+  let loadedMod = null;
+  globalThis.window = {
+    __ModuleLoader__: { load(mod) { loadedMod = mod; } },
+    fetch: async (url, init) => {
+      fetchCalls.push({ url: String(url), init });
+      if (String(url).includes('/host-bridge/catalog')) {
+        return { ok: true, status: 200, json: async () => mockCatalog };
+      }
+      return { ok: true, status: 200, json: async () => ({ drivers: mockDrivers }) };
+    },
+  };
+  try {
+    new Function(clientSource)();
+    const stateSlots = new Map();
+    const makeReact = () => {
+      let curKey = 'root';
+      let hookIdx = 0;
+      const React = {
+        Fragment: Symbol.for('react.fragment'),
+        createElement(type, props, ...children) {
+          return { type, props: props || {}, children: children.flat(Infinity) };
+        },
+        useState(init) {
+          const k = `${curKey}:${hookIdx++}`;
+          if (!stateSlots.has(k)) stateSlots.set(k, typeof init === 'function' ? init() : init);
+          return [stateSlots.get(k), (val) => stateSlots.set(k, typeof val === 'function' ? val(stateSlots.get(k)) : val)];
+        },
+        useRef(init) {
+          const k = `${curKey}:ref:${hookIdx++}`;
+          if (!stateSlots.has(k)) stateSlots.set(k, { current: init });
+          return stateSlots.get(k);
+        },
+        useMemo(fn) { return fn(); },
+        useEffect() {},
+        useSyncExternalStore(_sub, getSnap) { return getSnap(); },
+        _render(node, prefix = 'r') {
+          if (!node || typeof node !== 'object') return node;
+          if (typeof node.type === 'function') {
+            const prevK = curKey;
+            const prevI = hookIdx;
+            curKey = `${prefix}:${node.props?.key ?? node.type.name}`;
+            hookIdx = 0;
+            const rendered = node.type(node.props || {});
+            curKey = prevK;
+            hookIdx = prevI;
+            return React._render(rendered, `${prefix}/c`);
+          }
+          return { ...node, children: (node.children || []).map((c, i) => React._render(c, `${prefix}.${i}`)) };
+        },
+      };
+      return React;
+    };
+    const React = makeReact();
+    const mod = loadedMod.factory((id) => (id === 'react' ? React : {}));
+    let sectionSlot = null;
+    mod.apply({
+      slots: {
+        inject: (_n, cb) => cb(),
+        register: (meta, Comp) => { if (meta.name === 'settings.section') sectionSlot = { meta, Comp }; },
+      },
+      locale: { register() {}, bind: () => (k) => k },
+      sessions: { binding: () => null },
+      modelDirectories: { directoryFor: () => ({ store: null }) },
+      effect() {},
+      on() {},
+    });
+    const injected = sectionSlot.meta.inject();
+    await injected.driversStore.refresh();
+    await injected.bridgeCatalogStore.refresh();
+
+    const findNodes = (node, pred, acc = []) => {
+      if (!node || typeof node !== 'object') return acc;
+      if (pred(node)) acc.push(node);
+      for (const c of node.children || []) findNodes(c, pred, acc);
+      return acc;
+    };
+
+    const render = () => React._render(React.createElement(sectionSlot.Comp, { ...injected, t: (k) => k }));
+    let tree = render();
+    const cfgBtn = findNodes(tree, (n) => n.type === 'button' && n.children?.includes('settings.configure'))[0];
+    assert.ok(cfgBtn);
+    cfgBtn.props.onClick();
+    tree = render();
+
+    const bridgeCards = findNodes(tree, (n) => Boolean(n.props?.['data-dsh-bridge-card']));
+    assert.deepEqual(
+      bridgeCards.map((c) => c.props['data-dsh-bridge-card']),
+      ['host-context', 'skills', 'mcp', 'tools'],
+    );
+
+    const search = value => {
+      findNodes(tree, node => node.props?.['data-dsh-settings-bridge-search'] === 'codex')[0].props.onChange({ target: { value } });
+      tree = render();
+    };
+    const toggle = name => findNodes(tree, node => node.props?.['data-dsh-settings-tool-toggle'] === name)[0];
+    search('team_task_future');
+    assert.equal(toggle('team_task_future').props['aria-checked'], false);
+    search('web_search');
+    toggle('web_search').props.onClick();
+    tree = render();
+    toggle('web_search').props.onClick();
+    tree = render();
+    search('');
+    // Expand Host context and toggle history recall off, then Save
+    const hostCtxCard = bridgeCards[0];
+    const hostDisclosure = findNodes(hostCtxCard, (n) => n.props?.className === 'dsh-ext-bridge-disclosure')[0];
+    hostDisclosure.props.onClick();
+    tree = render();
+    const historySwitch = findNodes(tree, (n) => n.props?.['data-dsh-settings-bridge-toggle'] === 'history-recall')[0];
+    assert.ok(historySwitch);
+    historySwitch.props.onClick();
+    tree = render();
+
+    fetchCalls.length = 0;
+    const providerCard = findNodes(tree, (n) => n.props?.['data-dsh-external-provider'] === 'codex')[0];
+    assert.ok(providerCard);
+    const saveBtn = findNodes(providerCard, (n) => n.type === 'button' && n.children?.includes('settings.save'))[0];
+    assert.ok(saveBtn);
+    await saveBtn.props.onClick();
+    const saveCall = fetchCalls.find((c) => c.url === '/api/dsh-external-agents/config');
+    assert.ok(saveCall);
+    const payload = JSON.parse(saveCall.init.body);
+    assert.equal(payload.driverId, 'codex');
+    assert.ok(payload.bridgeByPreset && payload.bridgeByPreset.standard);
+    assert.equal('hostContext' in payload.bridgeByPreset.standard, false, 'unchanged hostContext must not be sent in sparse diff');
+    assert.equal('mcp' in payload.bridgeByPreset.standard, false, 'unchanged mcp must not be sent in sparse diff');
+    assert.equal('skills' in payload.bridgeByPreset.standard, false, 'unchanged skills must not be sent in sparse diff');
+    assert.equal(payload.bridgeByPreset.standard.historyRecall, false);
+    assert.equal('disabledSkills' in payload.bridgeByPreset.standard, false);
+    assert.equal('disabledMcpServers' in payload.bridgeByPreset.standard, false);
+    assert.equal('disabledTools' in payload.bridgeByPreset.standard, false);
+  } finally {
+    if (prevWindow === undefined) delete globalThis.window;
+    else globalThis.window = prevWindow;
+  }
+});
+
+test('settings page switches Agent presets, renders minimal notice, preserves unsaved edits across switches, and saves bridgeByPreset', async () => {
+  const presets = [
+    { id: 'standard', name: 'Standard', isDefault: true },
+    { id: 'research', name: 'Research', isDefault: false },
+    { id: 'minimal', name: 'Minimal', isDefault: false },
+  ];
+  const catalogsByPreset = {
+    standard: {
+      globalEnabled: true,
+      presetId: 'standard',
+      defaultPresetId: 'standard',
+      presets,
+      bridgeSupported: true,
+      skills: [{ name: 'dsh-doc', description: 'DSH docs', source: 'bundled' }],
+      skillGroups: [{ id: 'bundled', label: 'Bundled', skills: [{ name: 'dsh-doc', description: 'DSH docs', source: 'bundled' }] }],
+      mcpServers: [{ name: 'demo-mcp', transport: 'stdio', enabled: true, status: 'connected', tools: [{ name: 'assets', description: 'Assets' }] }],
+      tools: [{ name: 'plugin_manager', description: 'Manage plugins', tag: 'Official' }],
+    },
+    research: {
+      globalEnabled: true,
+      presetId: 'research',
+      defaultPresetId: 'standard',
+      presets,
+      bridgeSupported: true,
+      skills: [{ name: 'digdig', description: 'Web search', source: 'plugin' }],
+      skillGroups: [{ id: 'plugin', label: 'Plugin', skills: [{ name: 'digdig', description: 'Web search', source: 'plugin' }] }],
+      mcpServers: [],
+      tools: [{ name: 'arxiv_search', description: 'Search arXiv', tag: 'Official' }],
+    },
+    minimal: {
+      globalEnabled: true,
+      presetId: 'minimal',
+      defaultPresetId: 'standard',
+      presets,
+      bridgeSupported: false,
+      skills: [],
+      skillGroups: [],
+      mcpServers: [],
+      tools: [],
+    },
+  };
+
+  const fetchCalls = [];
+  const prevWindow = globalThis.window;
+  globalThis.window = {
+    location: { origin: 'http://127.0.0.1:52830', pathname: '/' },
+    fetch: async (url, init) => {
+      fetchCalls.push({ url, init });
+      if (url.includes('/api/dsh-external-agents/host-bridge/catalog')) {
+        const parsed = new URL(url, 'http://127.0.0.1:52830');
+        const pid = parsed.searchParams.get('presetId') || 'standard';
+        return { ok: true, json: async () => catalogsByPreset[pid] || catalogsByPreset.standard };
+      }
+      if (url === '/api/dsh-external-agents/drivers') {
+        return {
+          ok: true,
+          json: async () => ({
+            drivers: [
+              {
+                id: 'codex',
+                providerId: 'local-codex',
+                displayName: 'Codex',
+                enabled: true,
+                available: true,
+                models: ['gpt-5'],
+                capabilities: { mcpServers: true, skills: true },
+                bridgeDefaults: {
+                  hostContext: true,
+                  historyRecall: true,
+                  mcp: true,
+                  skills: true,
+                  tools: true,
+                  disabledSkills: [],
+                  disabledMcpServers: [],
+                  disabledTools: [],
+                  byPreset: {},
+                },
+              },
+            ],
+          }),
+        };
+      }
+      if (url === '/api/dsh-external-agents/config') {
+        return { ok: true, json: async () => ({ ok: true }) };
+      }
+      return { ok: true, json: async () => ({}) };
+    },
+  };
+
+  try {
+    const clientSrc = readFileSync(
+      new URL('../packages/dsh-external-agent-providers/src/client.js', import.meta.url),
+      'utf8',
+    );
+    let loadedMod = null;
+    globalThis.window.__ModuleLoader__ = {
+      load(mod) { loadedMod = mod; },
+    };
+    new Function(clientSrc)();
+    assert.ok(loadedMod);
+
+    const stateSlots = new Map();
+    const effectDeps = new Map();
+    let curKey = 'root';
+    let hookIdx = 0;
+    const pendingEffects = [];
+    const ReactMock = {
+      Fragment: Symbol('Fragment'),
+      createElement: (type, props, ...children) => ({ type, props: props || {}, children: children.flat(Infinity).filter((c) => c !== null && c !== undefined && c !== false) }),
+      useId: () => 'uid-1',
+      useState: (init) => {
+        const k = `${curKey}:s:${hookIdx++}`;
+        if (!stateSlots.has(k)) stateSlots.set(k, typeof init === 'function' ? init() : init);
+        return [stateSlots.get(k), (v) => { stateSlots.set(k, typeof v === 'function' ? v(stateSlots.get(k)) : v); }];
+      },
+      useRef: (init) => {
+        const k = `${curKey}:r:${hookIdx++}`;
+        if (!stateSlots.has(k)) stateSlots.set(k, { current: init });
+        return stateSlots.get(k);
+      },
+      useMemo: (fn) => fn(),
+      useEffect: (fn, deps) => {
+        const k = `${curKey}:e:${hookIdx++}`;
+        const prev = effectDeps.get(k);
+        const changed = !prev || !Array.isArray(deps) || deps.length !== prev.length || deps.some((d, i) => !Object.is(d, prev[i]));
+        if (changed) {
+          effectDeps.set(k, Array.isArray(deps) ? deps.slice() : null);
+          pendingEffects.push(fn);
+        }
+      },
+      useSyncExternalStore: (_sub, getSnap) => getSnap(),
+    };
+    const mod = loadedMod.factory((id) => (id === 'react' ? ReactMock : {}));
+    let sectionSlot = null;
+    mod.apply({
+      slots: {
+        inject: (_n, cb) => cb(),
+        register: (meta, Comp) => { if (meta.name === 'settings.section') sectionSlot = { meta, Comp }; },
+      },
+      locale: { register() {}, bind: () => (k) => k },
+      sessions: { binding: () => null },
+      modelDirectories: { directoryFor: () => ({ store: null }) },
+      effect() {},
+      on() {},
+    });
+    const injected = sectionSlot.meta.inject();
+    await injected.driversStore.refresh();
+    await injected.bridgeCatalogStore.refresh();
+
+    const renderTree = (node, prefix = 'r') => {
+      if (!node || typeof node !== 'object') return node;
+      if (typeof node.type === 'function') {
+        const prevK = curKey;
+        const prevI = hookIdx;
+        curKey = `${prefix}:${node.props?.key ?? node.type.name}`;
+        hookIdx = 0;
+        const out = node.type(node.props || {});
+        curKey = prevK;
+        hookIdx = prevI;
+        return renderTree(out, `${prefix}/${node.props?.key ?? node.type.name}`);
+      }
+      return { ...node, children: (node.children || []).map((c, idx) => renderTree(c, `${prefix}.${idx}`)) };
+    };
+    const findNodes = (node, pred, acc = []) => {
+      if (!node || typeof node !== 'object') return acc;
+      if (pred(node)) acc.push(node);
+      for (const ch of node.children || []) findNodes(ch, pred, acc);
+      return acc;
+    };
+    const flushRender = async () => {
+      pendingEffects.length = 0;
+      const tree = renderTree(ReactMock.createElement(sectionSlot.Comp, { ...injected, t: (k) => k }));
+      const pending = pendingEffects.splice(0);
+      for (const eff of pending) eff();
+      await new Promise((r) => setTimeout(r, 5));
+      return tree;
+    };
+
+    let tree = await flushRender();
+    tree = await flushRender();
+    // Expand Codex provider card
+    const cfgBtn = findNodes(tree, (n) => n.type === 'button' && n.children?.includes('settings.configure'))[0];
+    assert.ok(cfgBtn);
+    cfgBtn.props.onClick();
+    tree = await flushRender();
+    tree = await flushRender();
+
+    // Verify preset switcher tabs rendered with standard selected
+    const presetTabs = findNodes(tree, (n) => Boolean(n.props?.['data-dsh-settings-bridge-preset']));
+    assert.deepEqual(presetTabs.map((t) => t.props['data-dsh-settings-bridge-preset']), ['standard', 'research', 'minimal']);
+    assert.equal(presetTabs[0].props['data-active'], 'true');
+
+    // Toggle Skills off in standard preset
+    const skillsToggle = findNodes(tree, (n) => n.props?.['data-dsh-settings-bridge-toggle'] === 'skills')[0];
+    assert.ok(skillsToggle);
+    skillsToggle.props.onClick();
+    tree = await flushRender();
+
+    // Bridge reset button should become enabled and reset current preset back to plugin defaults
+    const resetBridgeBtn = findNodes(tree, (n) => n.props?.['data-dsh-settings-bridge-reset'] === 'codex')[0];
+    assert.ok(resetBridgeBtn);
+    assert.equal(resetBridgeBtn.props.disabled, false);
+    resetBridgeBtn.props.onClick();
+    tree = await flushRender();
+    const providerCardAfterStdReset = findNodes(tree, (n) => n.props?.['data-dsh-external-provider'] === 'codex')[0];
+    const saveBtnAfterStdReset = findNodes(providerCardAfterStdReset, (n) => n.type === 'button' && n.children?.includes('settings.save'))[0];
+    assert.equal(saveBtnAfterStdReset.props.disabled, true, 'resetting unsaved edit without saved override must clear dirty');
+
+    // Toggle Skills off again so we still verify multi-preset save below
+    const skillsToggleAgain = findNodes(tree, (n) => n.props?.['data-dsh-settings-bridge-toggle'] === 'skills')[0];
+    skillsToggleAgain.props.onClick();
+    tree = await flushRender();
+
+    // Switch to research preset -> fetches ?presetId=research
+    const researchTab = findNodes(tree, (n) => n.props?.['data-dsh-settings-bridge-preset'] === 'research')[0];
+    researchTab.props.onClick();
+    tree = await flushRender();
+    tree = await flushRender();
+    assert.ok(fetchCalls.some((c) => c.url.includes('presetId=research')));
+
+    // Toggle MCP off in research preset
+    const mcpToggle = findNodes(tree, (n) => n.props?.['data-dsh-settings-bridge-toggle'] === 'mcp')[0];
+    assert.ok(mcpToggle);
+    mcpToggle.props.onClick();
+    tree = await flushRender();
+
+    // Switch to minimal preset -> shows read-only unsupported notice, no 4 cards
+    const minimalTab = findNodes(tree, (n) => n.props?.['data-dsh-settings-bridge-preset'] === 'minimal')[0];
+    minimalTab.props.onClick();
+    tree = await flushRender();
+    tree = await flushRender();
+    assert.ok(findNodes(tree, (n) => n.props?.['data-dsh-settings-bridge-minimal'] === 'true').length === 1);
+    assert.equal(findNodes(tree, (n) => Boolean(n.props?.['data-dsh-bridge-card'])).length, 0);
+
+    // Save should persist BOTH standard and research unsaved drafts without losing edits across switches
+    fetchCalls.length = 0;
+    const providerCard = findNodes(tree, (n) => n.props?.['data-dsh-external-provider'] === 'codex')[0];
+    assert.ok(providerCard);
+    const saveBtn = findNodes(providerCard, (n) => n.type === 'button' && n.children?.includes('settings.save'))[0];
+    assert.ok(saveBtn);
+    await saveBtn.props.onClick();
+    const saveCall = fetchCalls.find((c) => c.url === '/api/dsh-external-agents/config');
+    assert.ok(saveCall);
+    const payload = JSON.parse(saveCall.init.body);
+    assert.equal(payload.bridgeByPreset.standard.skills, false);
+    assert.equal('mcp' in payload.bridgeByPreset.standard, false, 'untouched mcp must not be sent in sparse diff');
+    assert.deepEqual(payload.bridgeByPreset.research, { mcp: false });
+
+    // Switch back to research, click Reset defaults, and save -> sends bridgeByPreset.research = null
+    const researchTabAgain = findNodes(tree, (n) => n.props?.['data-dsh-settings-bridge-preset'] === 'research')[0];
+    researchTabAgain.props.onClick();
+    tree = await flushRender();
+    const resetPresetBtn = findNodes(tree, (n) => n.props?.['data-dsh-settings-bridge-reset'] === 'codex')[0];
+    assert.ok(resetPresetBtn);
+    assert.equal(resetPresetBtn.props.disabled, false);
+    resetPresetBtn.props.onClick();
+    tree = await flushRender();
+    const providerCardAfterReset = findNodes(tree, (n) => n.props?.['data-dsh-external-provider'] === 'codex')[0];
+    const saveBtnAfterReset = findNodes(providerCardAfterReset, (n) => n.type === 'button' && n.children?.includes('settings.save'))[0];
+    assert.equal(saveBtnAfterReset.props.disabled, false, 'standard preset still has unsaved skills=false in mock without server persistence');
+  } finally {
+    if (prevWindow === undefined) delete globalThis.window;
+    else globalThis.window = prevWindow;
+  }
+});
+
+function bridgeClientStore(name, window) {
+  const source = readFileSync(new URL(`../packages/dsh-external-${name}/src/client.js`, import.meta.url), 'utf8');
+  const section = (start, end) => source.slice(source.indexOf(start), source.indexOf(end, source.indexOf(start)));
+  const body = name === 'host-bridge'
+    ? section('const SESSION_BRIDGE_API_PATH', 'const DICTIONARIES') + section('function createSessionBridgeStore', 'function BridgeIcon') + ';return createSessionBridgeStore()'
+    : section('const EMPTY_BRIDGE_CATALOG', 'function BridgeChevronIcon') + ';return createBridgeCatalogStore()';
+  return Function('window', 'resolveApiUrl', 'BRIDGE_CATALOG_API_PATH', body)(window, path => path, '/catalog');
+}
+
+test('MR-03: reads cannot supersede saves or coalesce across provider changes', async () => {
+  const write = Promise.withResolvers();
+  const reply = enabled => ({ ok: true, json: async () => ({ enabled }) });
+  const window = { fetch: async (_, { method }) => method === 'POST' ? write.promise : reply(true) };
+  const store = bridgeClientStore('host-bridge', window);
+  const saving = store.updateSession('one', { enabled: false }, { enabled: true });
+  await store.loadSession('one');
+  write.resolve(reply(false));
+  await saving;
+  assert.equal(store.getSnapshot().bySessionId.one.enabled, false);
+  const first = Promise.withResolvers();
+  let reads = 0;
+  window.fetch = async () => ++reads === 1 ? first.promise : reply(false);
+  const old = store.loadSession('two', 'alpha');
+  const latest = store.loadSession('two', 'beta');
+  first.resolve(reply(true));
+  await Promise.all([old, latest]);
+  assert.equal(store.getSnapshot().bySessionId.two.enabled, false);
+});
+
+test('MR-05: failed catalog reads settle per preset and allow retry', async () => {
+  const window = { fetch: async () => ({ ok: false, status: 503 }) };
+  const store = bridgeClientStore('agent-providers', window);
+  const entry = () => store.getSnapshot().byPreset.chat;
+  await store.refresh('chat');
+  assert.equal(entry().loading, false);
+  assert.ok(entry().error);
+  window.fetch = async () => { throw new Error('offline'); };
+  await store.refresh('chat');
+  assert.ok(!entry().loaded && entry().error);
+  window.fetch = async () => ({ ok: true, json: async () => ({ presetId: 'chat' }) });
+  await store.refresh('chat');
+  assert.ok(entry().loaded && !entry().error);
+});
+
+test('MR-04 settings page: Reset preset with saved override then edit before Save clears old explicit class overrides under global bridgeSkills=false', async () => {
+  const presets = [
+    { id: 'standard', name: 'Standard', description: '', isDefault: true, bridgeSupported: true },
+    { id: 'research', name: 'Research', description: '', isDefault: false, bridgeSupported: true },
+  ];
+  const catalogPayload = {
+    globalEnabled: true,
+    globalBridgeMcp: true,
+    globalBridgeSkills: false,
+    presetId: 'research',
+    defaultPresetId: 'standard',
+    presets,
+    bridgeSupported: true,
+    skills: [{ id: 's1', name: 's1', groupId: 'g1', groupTitle: 'G1', count: 1 }],
+    skillGroups: [{ id: 'g1', title: 'G1', count: 1 }],
+    mcpServers: [{ name: 'm1', toolCount: 1 }],
+    tools: [{ name: 't1', description: 'T1' }],
+  };
+  let mockDriver = {
+    id: 'codex',
+    providerId: 'local-codex',
+    displayName: 'Codex',
+    enabled: true,
+    available: true,
+    models: ['gpt-5'],
+    capabilities: { mcpServers: true, skills: true },
+    bridgeDefaults: {
+      hostContext: false,
+      historyRecall: false,
+      mcp: true,
+      skills: true,
+      tools: true,
+      disabledSkills: [],
+      disabledMcpServers: [],
+      disabledTools: [],
+      byPreset: {
+        research: {
+          hostContext: true,
+          historyRecall: false,
+          mcp: false,
+          skills: true,
+          tools: true,
+          disabledSkills: [],
+          disabledMcpServers: [],
+          disabledTools: [],
+        },
+      },
+    },
+    bridgeExplicitClassOverrides: {
+      byPreset: {
+        research: { mcp: false },
+      },
+    },
+  };
+
+  const fetchCalls = [];
+  const prevWindow = globalThis.window;
+  globalThis.window = {
+    location: { origin: 'http://127.0.0.1:52830', pathname: '/' },
+    fetch: async (url, init) => {
+      fetchCalls.push({ url, init });
+      if (url.includes('/api/dsh-external-agents/host-bridge/catalog')) {
+        return { ok: true, json: async () => catalogPayload };
+      }
+      if (url === '/api/dsh-external-agents/drivers') {
+        return { ok: true, json: async () => ({ drivers: [mockDriver] }) };
+      }
+      if (url === '/api/dsh-external-agents/config') {
+        return { ok: true, json: async () => ({ ok: true }) };
+      }
+      return { ok: true, json: async () => ({}) };
+    },
+  };
+
+  try {
+    const clientSrc = readFileSync(
+      new URL('../packages/dsh-external-agent-providers/src/client.js', import.meta.url),
+      'utf8',
+    );
+    let loadedMod = null;
+    globalThis.window.__ModuleLoader__ = { load(mod) { loadedMod = mod; } };
+    new Function(clientSrc)();
+    assert.ok(loadedMod);
+
+    const stateSlots = new Map();
+    const effectDeps = new Map();
+    let curKey = 'root';
+    let hookIdx = 0;
+    const pendingEffects = [];
+    const ReactMock = {
+      Fragment: Symbol('Fragment'),
+      createElement: (type, props, ...children) => ({ type, props: props || {}, children: children.flat(Infinity).filter((c) => c !== null && c !== undefined && c !== false) }),
+      useId: () => 'uid-reset-edit',
+      useState: (init) => {
+        const k = `${curKey}:s:${hookIdx++}`;
+        if (!stateSlots.has(k)) stateSlots.set(k, typeof init === 'function' ? init() : init);
+        return [stateSlots.get(k), (v) => { stateSlots.set(k, typeof v === 'function' ? v(stateSlots.get(k)) : v); }];
+      },
+      useRef: (init) => {
+        const k = `${curKey}:r:${hookIdx++}`;
+        if (!stateSlots.has(k)) stateSlots.set(k, { current: init });
+        return stateSlots.get(k);
+      },
+      useMemo: (fn) => fn(),
+      useCallback: (fn) => fn,
+      useEffect: (fn, deps) => {
+        const k = `${curKey}:e:${hookIdx++}`;
+        const prev = effectDeps.get(k);
+        const changed = !prev || !deps || prev.length !== deps.length || deps.some((d, i) => !Object.is(d, prev[i]));
+        if (changed) {
+          effectDeps.set(k, deps ? [...deps] : undefined);
+          pendingEffects.push(fn);
+        }
+      },
+      useSyncExternalStore: (_sub, getSnap) => getSnap(),
+    };
+    const renderNode = (node, pathKey = 'root') => {
+      if (node === null || node === undefined || typeof node !== 'object') return node;
+      if (Array.isArray(node)) return node.map((c, i) => renderNode(c, `${pathKey}[${i}]`));
+      if (typeof node.type === 'function') {
+        const prevKey = curKey;
+        const prevIdx = hookIdx;
+        curKey = `${pathKey}:${node.type.name || 'Fn'}`;
+        hookIdx = 0;
+        let out;
+        try {
+          out = node.type({ ...(node.props || {}), children: node.children });
+        } finally {
+          curKey = prevKey;
+          hookIdx = prevIdx;
+        }
+        return renderNode(out, `${pathKey}>${node.type.name || 'Fn'}`);
+      }
+      return { ...node, children: (node.children || []).map((c, i) => renderNode(c, `${pathKey}.${i}`)) };
+    };
+    const findNodes = (node, pred, acc = []) => {
+      if (!node || typeof node !== 'object') return acc;
+      if (Array.isArray(node)) { for (const c of node) findNodes(c, pred, acc); return acc; }
+      if (pred(node)) acc.push(node);
+      for (const c of node.children || []) findNodes(c, pred, acc);
+      return acc;
+    };
+    const mod = loadedMod.factory((id) => (id === 'react' ? ReactMock : {}));
+    let sectionSlot = null;
+    mod.apply({
+      slots: {
+        inject: (_n, cb) => cb(),
+        register: (meta, Comp) => { if (meta.name === 'settings.section') sectionSlot = { meta, Comp }; },
+      },
+      locale: { register() {}, bind: () => (k) => k },
+      sessions: { binding: () => null },
+      modelDirectories: { directoryFor: () => ({ store: null }) },
+      effect() {},
+      on() {},
+    });
+    const injected = sectionSlot.meta.inject();
+    await injected.driversStore.refresh();
+    await injected.bridgeCatalogStore.refresh();
+    const flushRender = async () => {
+      pendingEffects.length = 0;
+      const tree = renderNode(ReactMock.createElement(sectionSlot.Comp, { ...injected, t: (k) => k }));
+      const effects = pendingEffects.splice(0);
+      for (const fn of effects) fn();
+      await new Promise((r) => setTimeout(r, 10));
+      return renderNode(ReactMock.createElement(sectionSlot.Comp, { ...injected, t: (k) => k }));
+    };
+
+    let tree = await flushRender();
+    tree = await flushRender();
+    const cfgBtn = findNodes(tree, (n) => n.type === 'button' && n.children?.includes('settings.configure'))[0];
+    assert.ok(cfgBtn);
+    cfgBtn.props.onClick();
+    tree = await flushRender();
+    tree = await flushRender();
+
+    // Switch to research preset (has saved { mcp: false, historyRecall: false } while global skills=false)
+    const researchTab = findNodes(tree, (n) => n.props?.['data-dsh-settings-bridge-preset'] === 'research')[0];
+    researchTab.props.onClick();
+    tree = await flushRender();
+    tree = await flushRender();
+
+    // Click Reset defaults (clears old override)
+    const resetBtn = findNodes(tree, (n) => n.props?.['data-dsh-settings-bridge-reset'] === 'codex')[0];
+    assert.equal(resetBtn.props.disabled, false);
+    resetBtn.props.onClick();
+    tree = await flushRender();
+
+    const host = findNodes(tree, node => node.props?.['data-dsh-settings-bridge-toggle'] === 'host-context')[0];
+    assert.equal(host.props['aria-checked'], false);
+    // Without saving, toggle Skills ON (differs from global bridgeSkills=false)
+    const skillsToggle = findNodes(tree, (n) => n.props?.['data-dsh-settings-bridge-toggle'] === 'skills')[0];
+    skillsToggle.props.onClick();
+    tree = await flushRender();
+
+    // Save -> must send skills: true and explicitly null-clear old mcp/historyRecall instead of persisting mcp: true
+    fetchCalls.length = 0;
+    const card = findNodes(tree, (n) => n.props?.['data-dsh-external-provider'] === 'codex')[0];
+    const saveBtn = findNodes(card, (n) => n.type === 'button' && n.children?.includes('settings.save'))[0];
+    await saveBtn.props.onClick();
+    const saveCall = fetchCalls.find((c) => c.url === '/api/dsh-external-agents/config');
+    assert.ok(saveCall);
+    const payload = JSON.parse(saveCall.init.body);
+    assert.equal(payload.bridgeByPreset.research.skills, true);
+    assert.equal(payload.bridgeByPreset.research.hostContext, null);
+    assert.equal(payload.bridgeByPreset.research.mcp, null, 'old mcp override must be cleared with null, not written back as true');
+    assert.equal(payload.bridgeByPreset.research.historyRecall, null, 'old historyRecall override must be cleared with null');
+
+    // Pure Reset preset (no edits after reset) -> sends bridgeByPreset.research = null
+    const resetBtn2 = findNodes(tree, (n) => n.props?.['data-dsh-settings-bridge-reset'] === 'codex')[0];
+    resetBtn2.props.onClick();
+    tree = await flushRender();
+    fetchCalls.length = 0;
+    const card2 = findNodes(tree, (n) => n.props?.['data-dsh-external-provider'] === 'codex')[0];
+    const saveBtn2 = findNodes(card2, (n) => n.type === 'button' && n.children?.includes('settings.save'))[0];
+    await saveBtn2.props.onClick();
+    const saveCall2 = fetchCalls.find((c) => c.url === '/api/dsh-external-agents/config');
+    assert.ok(saveCall2);
+    const payload2 = JSON.parse(saveCall2.init.body);
+    assert.equal(payload2.bridgeByPreset.research, null);
+  } finally {
+    if (prevWindow === undefined) delete globalThis.window;
+    else globalThis.window = prevWindow;
+  }
+});
 
 test('unregistered historical Agent providers never silently become Harness', () => {
   const source = readFileSync(new URL('../packages/dsh-external-agent-providers/src/client.js', import.meta.url), 'utf8');
@@ -3665,6 +5335,8 @@ rl.on('line', (line) => {
   calls.push({ method: msg.method, params: msg.params });
   if (msg.method === 'initialize') {
     process.stdout.write(JSON.stringify({ id: msg.id, result: {} }) + '\\n');
+  } else if (msg.method === 'skills/extraRoots/set') {
+    process.stdout.write(JSON.stringify({ id: msg.id, error: { code: -32601, message: 'unsupported' } }) + '\\n');
   } else if (msg.method === 'thread/fork') {
     process.stdout.write(JSON.stringify({ id: msg.id, result: { thread: { id: 'codex-forked-99' } } }) + '\\n');
   } else if (msg.method === 'thread/resume') {
@@ -3684,8 +5356,11 @@ rl.on('line', (line) => {
     assert.equal(codexDriver.capabilities.fork, true);
     assert.equal(codexDriver.capabilities.forkAtTurn, true);
     for (const externalSessionId of ['missing', 'denied']) {
-      await assert.rejects(codexDriver.startTurn({ cwd: root, externalSessionId, prompt: 'probe' }, { emit() {} }).done,
+      const notices = [];
+      await assert.rejects(codexDriver.startTurn({ cwd: root, externalSessionId, prompt: 'probe',
+        skills: [{ name: 'guide', content: 'Test guide', description: 'Guide' }] }, { emit: event => notices.push(event) }).done,
         error => externalSessionId === 'missing' ? error.code === 'EXTERNAL_RESUME_UNAVAILABLE' : error.message === 'permission denied');
+      assert.deepEqual(notices.map(event => [event.type, event.phase]), [['notice', 'preparation']]);
     }
     const codexEvents = [];
     await codexDriver.startTurn(

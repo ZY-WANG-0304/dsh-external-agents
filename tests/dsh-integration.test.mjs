@@ -33,7 +33,7 @@ import { Context } from '@deepseek-ai/cordis';
 import AgentRegistry from '@deepseek-ai/dsh-agent';
 import LlmRuntime, { LlmAdapter, createUserMessage } from '@deepseek-ai/dsh-llm';
 import SandboxPolicyService, { setSandboxMode } from '@deepseek-ai/dsh-sandbox-policy';
-import SessionStore from '@deepseek-ai/dsh-session-store';
+import SessionStore, { appendPluginRecord } from '@deepseek-ai/dsh-session-store';
 import { SessionId } from '@deepseek-ai/dsh-session';
 import * as JsonlPersistence from '@deepseek-ai/dsh-session-persistence-jsonl';
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
@@ -128,6 +128,7 @@ function createMockDriver({
           permission: input.permission,
           session: input.externalSessionId,
           mcpServers: input.mcpServers,
+          skills: input.skills,
           env: input.env,
           signal: input.signal,
           sink,
@@ -1317,6 +1318,237 @@ async function queryMcpStdio(serverConfig, call) {
     child.kill();
   }
 }
+
+async function bridgeFixture(t, activate) {
+  const root = mkdtempSync(join(tmpdir(), 'bridge-policy-'));
+  const { ctx } = await bootTestHarness(root, join(root, 'sessions'));
+  t.after(async () => { await ctx.fiber.dispose(); rmSync(root, { recursive: true, force: true }); });
+  const registry = ctx.externalAgents;
+  registry.configFilePath = join(root, 'external-agents.json');
+  for (const id of ['alpha', 'beta']) {
+    registry.registerDriver(createMockDriver({ id, providerId: `local-${id}`, displayName: id }));
+  }
+  const register = name => ctx.tools.register({ name, description: name, parameters: { type: 'object', properties: {} },
+    output: { schema: { type: 'string' }, render: (_, text) => [{ type: 'text', text }] },
+    execute: async () => { if (name === 'skill') activate?.(); return 'ok'; } });
+  for (const name of ['bash', 'web_fetch', 'team_task_future', 'probe', 'skill', 'mcp__demo__ping']) register(name);
+  return { ctx, registry, root, register, bridge: ctx.externalHostBridge };
+}
+
+test('MR-01: skill preparation allows a safe fresh retry without reactivation', async t => {
+  let activations = 0;
+  const { ctx, registry, bridge, root } = await bridgeFixture(t, () => activations++);
+  ctx.provide('skills', { list: () => [{ name: 'guide' }], get: name => ({ name, content: 'guide' }) });
+  const attempts = [];
+  registry.registerDriver(createMockDriver({ id: 'recover', providerId: 'recover', displayName: 'Recover',
+    capabilities: { skills: true }, async onTurn({ session, output, bind, skills }) {
+      attempts.push([session, skills.length]);
+      if (session) throw Object.assign(new Error('gone'), { code: 'EXTERNAL_RESUME_UNAVAILABLE' });
+      bind('thread');
+      output('assistant', 'ok');
+    } }));
+  const sessionId = 'recover';
+  const { agent } = await ctx.agents.create({ sessionId, meta: { cwd: root }, agentOptions: routeSelection('recover') });
+  for (const skills of [false, true]) {
+    await bridge.updateSessionBridgeState(sessionId, { classOverrides: { skills } });
+    agent.followup(userTextMessage('run'));
+    await agent.whenIdle();
+  }
+  assert.deepEqual(attempts, [[undefined, 0], ['thread', 1], [undefined, 1]]);
+  assert.equal(activations, 1);
+  assert.equal(agent.session.snapshotEvents().at(-1).data.reason.kind, 'completed');
+});
+
+test('M3: native skills and managed servers reach the driver once, respecting session policy and credential boundaries', async t => {
+  let activations = 0;
+  const { ctx, registry, bridge, root } = await bridgeFixture(t, () => activations++);
+  const reads = [], runs = [];
+  ctx.provide('skills', {
+    list: () => [{ name: 'guide' }, { name: 'off' }, { name: 'private', invocation: { modelInvocable: false } }],
+    get(name, lookup) { reads.push(name); assert.equal(lookup.cwd, root); return { name, content: 'native-body' }; },
+  });
+  ctx.provide('mcpManager', { entries: () => ({
+    demo: { transport: 'stdio', command: 'demo', args: ['--local'], cwd: root },
+    remote: { transport: 'streamable-http', url: 'https://example.test/mcp', headers: { Region: 'local' } },
+    managed: { transport: 'streamable-http', url: 'https://example.test', headers: { Key: '${secret}' } },
+    stopped: { transport: 'stdio', command: 'stopped', enabled: false },
+    dsh_host: { transport: 'stdio', command: 'reserved' },
+  }) });
+  registry.registerDriver(createMockDriver({ id: 'native-delivery', providerId: 'native-delivery', displayName: 'Delivery',
+    capabilities: { skills: true }, async onTurn({ skills, mcpServers, output }) {
+      const { tools } = await queryMcpStdio(mcpServers.dsh_host);
+      runs.push({ skills, mcpServers, names: tools.map(tool => tool.name) });
+      output('assistant', 'ok');
+    } }));
+  const sessionId = 'native-delivery';
+  const { agent } = await ctx.agents.create({ sessionId, meta: { cwd: root }, agentOptions: routeSelection('native-delivery') });
+  await bridge.updateSessionBridgeState(sessionId, { disabledSkills: ['off'], hostContext: false });
+  agent.followup(userTextMessage('deliver'));
+  await agent.whenIdle();
+  const reason = agent.session.snapshotEvents().at(-1).data.reason;
+  assert.equal(reason.kind, 'completed', JSON.stringify(reason));
+  assert.deepEqual(reads, ['guide']);
+  assert.equal(runs[0].skills[0].content, 'native-body');
+  assert.deepEqual(Object.keys(runs[0].mcpServers).sort(), ['demo', 'dsh_host', 'remote']);
+  assert.equal(runs[0].mcpServers.demo.cwd, root);
+  assert.deepEqual(runs[0].mcpServers.remote.headers, { Region: 'local' });
+  assert.deepEqual(runs[0].names.sort(), ['dsh_session_history', 'probe']);
+  agent.followup(userTextMessage('repeat'));
+  await agent.whenIdle();
+  assert.equal(runs[1].skills[0].name, 'guide');
+  assert.equal(activations, 1);
+  await bridge.updateSessionBridgeState(sessionId, { classOverrides: { skills: false }, disabledMcpServers: ['demo'] });
+  agent.followup(userTextMessage('disable'));
+  await agent.whenIdle();
+  assert.deepEqual(reads, ['guide', 'guide']);
+  assert.deepEqual(runs[2].skills, []);
+  assert.deepEqual(Object.keys(runs[2].mcpServers).sort(), ['dsh_host', 'remote']);
+  assert.deepEqual(runs[2].names.sort(), ['dsh_session_history', 'probe']);
+});
+
+test('M3: Plan and skills-only drivers receive definitions without activation or managed MCP', async t => {
+  let activations = 0;
+  const { ctx, bridge, root } = await bridgeFixture(t, () => activations++);
+  ctx.provide('skills', { list: () => [{ name: 'guide' }], get: name => ({ name, content: 'guide' }) });
+  ctx.provide('mcpManager', { entries: () => ({ demo: { transport: 'stdio', command: 'demo' } }) });
+  const sessionId = 'skills-only';
+  await ctx.agents.create({ sessionId, meta: { cwd: root }, agentOptions: routeSelection('local-alpha') });
+  await bridge.updateSessionBridgeState(sessionId, { hostContext: false });
+  for (const planMode of [true, false]) {
+    const skills = [], servers = [];
+    const close = await bridge.prepareTurn({ sessionId, cwd: root, planMode, providerId: 'local-alpha',
+      capabilities: { skills: true, mcpServers: planMode }, signal: new AbortController().signal,
+      addSkill: skill => skills.push(skill.name), addMcpServer: name => servers.push(name) });
+    await close?.();
+    assert.deepEqual(skills, ['guide']);
+    assert.deepEqual(servers, planMode ? ['dsh_host'] : []);
+    assert.equal(activations, 0);
+  }
+});
+
+test('M4: Settings eligibility stays separate from session MCP policy and server restrictions', async t => {
+  const { ctx, bridge, root } = await bridgeFixture(t);
+  ctx.provide('mcpManager', { entries: () => ({ demo: { transport: 'stdio', command: 'demo' },
+    off: { transport: 'stdio', command: 'off', enabled: false } }) });
+  bridge.config.bridgeMcpTools = false;
+  const catalog = await bridge.inspectCatalog('standard');
+  assert.deepEqual(catalog.mcpServers.map(server => server.enabled), [true, false]);
+  const sessionId = 'mcp-display';
+  await ctx.agents.create({ sessionId, meta: { cwd: root }, agentOptions: routeSelection('local-alpha') });
+  const reasons = view => view.mcpServers.map(server => server.disabledReason);
+  assert.deepEqual(reasons(await bridge.sessionView(sessionId)), ['class-off', 'server-disabled']);
+  const view = await bridge.updateSessionBridgeState(sessionId, { classOverrides: { mcp: true }, disabledMcpServers: ['demo'] });
+  assert.deepEqual(reasons(view), ['session-disabled', 'server-disabled']);
+});
+
+test('M2: provider legacy defaults and sparse preset edits survive disk reads and reset', async t => {
+  const { registry } = await bridgeFixture(t);
+  writeFileSync(registry.configFilePath, JSON.stringify({ providers: { alpha: { bridgeMcp: false, bridgeDisabledSkills: ['old'] } } }));
+  const update = standard => registry.updateDriverConfig('alpha', { bridgeByPreset: { standard } });
+  const current = () => registry.getBridgeDefaults('local-alpha', 'standard');
+  update({ mcp: true, tools: false });
+  update({ disabledTools: [] });
+  assert.deepEqual(current().disabledTools, []);
+  assert.deepEqual(current().disabledSkills, ['old']);
+  assert.equal(current().tools, false);
+  assert.equal(current().mcp, true);
+  assert.equal(registry.getBridgeDefaults('local-alpha', 'other').mcp, false);
+  assert.equal(registry.getBridgeDefaults('local-beta', 'standard').tools, true);
+  update({ mcp: null });
+  assert.equal(current().mcp, false);
+  assert.equal(current().tools, false);
+  update(null);
+  assert.equal(current().tools, true);
+  assert.equal(JSON.parse(readFileSync(registry.configFilePath)).providers.alpha.bridgeByPreset, undefined);
+});
+
+test('M2: scoped RC.5 catalog separates classes, never leaks global fallback and releases on failure', async t => {
+  const { ctx, bridge } = await bridgeFixture(t);
+  const key = {};
+  let released = 0;
+  ctx.provide('agentPresets', { defaultId: 'standard', list: () => [{ id: 'standard' }],
+    acquireScope: async id => { assert.equal(id, 'standard'); return { key, [Symbol.asyncDispose]() { released++; } }; } });
+  ctx.provide('skills', { list: ({ scope }) => { assert.equal(scope, key); return [{ name: 'docs', provider: 'demo' }]; } });
+  const catalog = await bridge.inspectCatalog('standard');
+  assert.equal(catalog.skillGroups[0].label, 'demo');
+  assert.deepEqual(catalog.mcpServers.map(server => server.name), ['demo']);
+  assert.ok(catalog.tools.some(tool => tool.name === 'web_fetch' && !tool.enabled));
+  assert.ok(!catalog.tools.some(tool => ['bash', 'skill', 'mcp__demo__ping'].includes(tool.name)));
+  assert.equal((await bridge.inspectCatalog('minimal')).bridgeSupported, false);
+  t.mock.method(ctx.tools, 'getAll', scope => { assert.equal(scope, key); throw new Error('scope lost'); });
+  await assert.rejects(bridge.inspectCatalog('standard'), /scope lost/);
+  assert.equal(released, 2);
+});
+
+test('M2: session API validates classes and disabled skills stay out of guidance and invocation', async t => {
+  const { ctx, bridge, root } = await bridgeFixture(t);
+  ctx.provide('skills', { list: () => [{ name: 'hidden-doc' }, { name: 'visible-doc' }] });
+  const sessionId = 'skill-policy';
+  const handle = await ctx.agents.create({ sessionId, meta: { cwd: root }, agentOptions: routeSelection('local-alpha') });
+  const post = patch => bridge.handleSessionBridgeRequest(new Request('http://localhost/session', {
+    method: 'POST', body: JSON.stringify({ sessionId, ...patch }),
+  }));
+  assert.equal((await post({ classOverrides: { workspace: true } })).status, 400);
+  assert.equal((await post({ disabledSkills: [123] })).status, 400);
+  const view = await (await post({ disabledSkills: ['hidden-doc'] })).json();
+  assert.equal(view.skills.find(skill => skill.name === 'hidden-doc').enabled, false);
+  let config, prompt;
+  const close = await bridge.prepareTurn({ sessionId, providerId: 'local-alpha', signal: new AbortController().signal,
+    prependPrompt(text) { prompt = text; }, addMcpServer(name, server) { config = server; } });
+  try {
+    assert.match(prompt, /visible-doc/);
+    assert.doesNotMatch(prompt, /hidden-doc/);
+    const { callResult } = await queryMcpStdio(config, { name: 'skill', args: { name: 'hidden-doc' } });
+    assert.equal(callResult.isError, true);
+    assert.match(callResult.content[0].text, /disabled by bridge policy/);
+  } finally { close?.(); await handle.dispose(); }
+});
+
+test('M2: pinned provider, live inheritance, session reset and history match stdio delivery', async t => {
+  const { ctx, registry, bridge, root, register } = await bridgeFixture(t);
+  const sessionId = 'm2-policy';
+  const handle = await ctx.agents.create({ sessionId, meta: { cwd: root }, agentOptions: routeSelection('local-beta') });
+  bridge.config.bridgeMcpTools = false;
+  bridge.config.includeTools = ['bash'];
+  const deliver = async (providerId = 'local-alpha', planMode = false) => {
+    let config, available;
+    const close = await bridge.prepareTurn({ providerId, sessionId, agentPresetId: 'standard', planMode,
+      signal: new AbortController().signal, prependPrompt() {}, addMcpServer(name, value, flags) { config = value; available = flags.historyToolAvailable; } });
+    try {
+      if (!config) return [];
+      const names = (await queryMcpStdio(config)).tools.map(tool => tool.name);
+      assert.equal(names.includes('dsh_session_history'), available);
+      return names.sort();
+    } finally { close?.(); }
+  };
+  assert.deepEqual(await deliver(), ['dsh_session_history', 'probe', 'skill']);
+  const patch = standard => registry.updateDriverConfig('alpha', { bridgeByPreset: { standard } });
+  patch({ disabledTools: [] });
+  assert.ok((await deliver()).includes('team_task_future'));
+  patch(null);
+  assert.ok(!(await deliver()).includes('team_task_future'));
+  patch({ tools: false, mcp: true });
+  register('dynamic');
+  assert.deepEqual(await deliver(), ['dsh_session_history', 'mcp__demo__ping', 'skill']);
+  await bridge.updateSessionBridgeState(sessionId, { classOverrides: { skills: false }, disabledMcpServers: ['demo'] });
+  patch({ historyRecall: false });
+  assert.deepEqual(await deliver(), []);
+  await bridge.updateSessionBridgeState(sessionId, { tools: true, disabledTools: [], historyRecall: true });
+  assert.ok((await deliver()).includes('web_fetch'));
+  assert.deepEqual(await deliver('local-alpha', true), ['dsh_session_history']);
+  const reset = await bridge.updateSessionBridgeState(sessionId, { reset: true });
+  assert.equal(reset.hasSessionOverrides, false);
+  assert.deepEqual(await deliver(), ['mcp__demo__ping', 'skill']);
+  appendPluginRecord(handle.agent.session, 'plugin:dsh-external-host-bridge/session', {
+    enabled: true, hostContext: true, disabledTools: ['dsh_session_history'],
+  });
+  await bridge.updateSessionBridgeState(sessionId, { hostContext: false });
+  await handle.dispose();
+  const resumed = await ctx.agents.resume({ resumeSessionId: sessionId });
+  assert.deepEqual(await deliver('local-beta'), ['dynamic', 'probe', 'skill']);
+  assert.equal((await bridge.sessionView(sessionId)).hostContext, false);
+  await resumed.dispose();
+});
 
 for (const enabled of [false, true]) {
   test(`semantic delivery: history hint matches actual MCP catalog (enabled=${enabled})`, async t => {

@@ -785,12 +785,17 @@ test('external attempt: close sink before draining live ACK', async t => {
   assert.equal(agent.inbox.hasPending, false);
 });
 
-for (const failure of ['missing', 'unknown', 'started', 'wrong-code', 'bound']) {
+for (const failure of ['missing', 'unknown', 'started', 'wrong-code', 'bound', 'preparation', 'retry', 'identified']) {
   test('semantic continuity: resume failure ' + failure, async t => {
     const calls = [];
     const { ctx, agent } = await harness(t, (input, sink) => {
       calls.push(input);
       if (calls.length === 2) {
+        if (failure === 'retry') sink.emit({ type: 'notice', text: 'API retry' });
+        if (['preparation', 'started', 'identified'].includes(failure)) {
+          sink.emit({ type: 'notice', phase: 'preparation', text: 'Unsupported capability',
+            ...(failure === 'identified' ? { turnId: 'active' } : {}) });
+        }
         if (failure === 'started') sink.emit({ type: 'text_delta', text: 'partial' });
         if (failure === 'bound') sink.emit({ type: 'session_bound', sessionId: 'old' });
         const error = new Error('missing thread');
@@ -814,7 +819,7 @@ for (const failure of ['missing', 'unknown', 'started', 'wrong-code', 'bound']) 
     assert.equal(calls[1].externalSessionId, 'old');
     const facts = input => input.prompt.match(/Alpha71|Python|Z86|Beta39|Rust|Q24/g);
     assert.deepEqual(facts(calls[1]), ['Beta39', 'Rust', 'Q24']);
-    if (failure !== 'missing') {
+    if (failure !== 'missing' && failure !== 'preparation') {
       assert.equal(calls.length, 2);
       assert.equal(agent.session.snapshotEvents().at(-1).data.reason.kind, 'error');
       return;
@@ -830,7 +835,7 @@ for (const failure of ['missing', 'unknown', 'started', 'wrong-code', 'bound']) 
   });
 }
 
-for (const mode of ['unknown', 'tool', 'approval', 'usage', 'safe']) {
+for (const mode of ['unknown', 'tool', 'approval', 'usage', 'safe', 'preparation']) {
   test('external attempt: fork failure ' + mode, async t => {
     let stale;
     const calls = [];
@@ -841,6 +846,7 @@ for (const mode of ['unknown', 'tool', 'approval', 'usage', 'safe']) {
         if (mode === 'tool') sink.emit({ type: 'activity', id: 'one', kind: 'tool', activityStatus: 'completed' });
         if (mode === 'approval') void sink.request({ kind: 'approval' });
         if (mode === 'usage') sink.emit({ type: 'usage', inputTokens: 99 });
+        if (mode === 'preparation' || mode === 'usage') sink.emit({ type: 'notice', phase: 'preparation', text: 'Setup' });
         const error = new Error('fork failed');
         if (mode !== 'unknown') error.code = 'EXTERNAL_FORK_UNAVAILABLE';
         return { done: Promise.reject(error) };
@@ -857,10 +863,11 @@ for (const mode of ['unknown', 'tool', 'approval', 'usage', 'safe']) {
     child.agent.followup(user('BRANCH'));
     await child.agent.whenIdle();
     const events = child.agent.session.snapshotEvents();
-    assert.equal(calls.length, mode === 'safe' ? 3 : 2);
-    assert.equal(events.at(-1).data.reason.kind, mode === 'safe' ? 'completed' : 'error');
+    const safe = mode === 'safe' || mode === 'preparation';
+    assert.equal(calls.length, safe ? 3 : 2);
+    assert.equal(events.at(-1).data.reason.kind, safe ? 'completed' : 'error');
     assert.doesNotMatch(JSON.stringify(events), /stale-output/);
-    if (mode === 'safe') assert.equal(calls.at(-1).prompt.match(/BRANCH/g).length, 1);
+    if (safe) assert.equal(calls.at(-1).prompt.match(/BRANCH/g).length, 1);
     await child.dispose();
   });
 }

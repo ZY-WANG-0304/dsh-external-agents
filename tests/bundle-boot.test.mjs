@@ -355,6 +355,8 @@ test('DSH app-boot loads dsh-external-agents over @deepseek-ai/dsh-base without 
         execute: async ({ msg }) => ({ reply: `pong:${msg}` }),
       });
 
+      const catalog = await ctx.externalHostBridge.inspectCatalog('standard');
+      assert.ok(catalog.tools.some(tool => tool.name === 'boot_host_ping'));
       // 1. Real `standard` preset session
       const parentHandle = await ctx.agents.create({
         sessionId: SessionId('bundle-parent-1'),
@@ -738,6 +740,11 @@ test('DSH web-app bridges PTC tools and imports provider history through the bun
 
       const agent = ctx.agents.get(created.sessionId);
       assert.equal(ctx.get('agentPresets')?.composedPreset(agent.ctx), 'ptc');
+      for (const preset of ['standard', 'ptc']) {
+        const catalog = await ctx.externalHostBridge.inspectCatalog(preset);
+        assert.ok(catalog.tools.some(tool => tool.name === 'schedule_list'), preset);
+        assert.ok(!catalog.tools.some(tool => tool.name === 'run_code' || tool.name === 'bash'));
+      }
 
       agent.ctx.tools.register({
         name: 'boot_host_ping',

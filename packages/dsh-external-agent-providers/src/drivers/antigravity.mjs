@@ -3,6 +3,7 @@
  * Zero `@deepseek-ai/*` imports.
  */
 
+import { createAntigravitySkillHome, removeSkillRoot, spawnWithSkillRoot } from '../skill-delivery.mjs';
 import { isDeepStrictEqual } from 'node:util';
 import { requireForkChild } from './fork.mjs';
 import { execFile } from 'node:child_process';
@@ -217,6 +218,7 @@ export function createAntigravityDriver(options = {}) {
       forkAtTurn: false,
       steer: false,
       mcpServers: true,
+      skills: true,
       reasoningEffort: true,
       systemPromptAppend: true,
       permissions: ['readOnly', 'default', 'full'],
@@ -248,7 +250,8 @@ export function createAntigravityDriver(options = {}) {
       let loadingHistory = false;
       const isPlanMode = Boolean(input.planMode);
 
-      const proc = spawnJsonLineProcess({
+      const skillRoot = input.skills?.length ? createAntigravitySkillHome(input.skills, { ...process.env, ...input.env }) : null;
+      const proc = spawnWithSkillRoot(spawnJsonLineProcess, {
         orderedResponses: ['session/load', 'session/fork', 'session/prompt'],
         control: {
           driver: 'Antigravity', timeoutMs: 30_000,
@@ -258,7 +261,7 @@ export function createAntigravityDriver(options = {}) {
           },
         },
         binary,
-        args: ['acp'],
+        args: skillRoot ? ['acp', '--gemini-dir', skillRoot] : ['acp'],
         cwd: input.cwd,
         env: input.env,
         signal: input.signal,
@@ -323,7 +326,7 @@ export function createAntigravityDriver(options = {}) {
           const activity = acpActivity(update);
           if (activity) sink.emit({ type: 'activity', activity });
         },
-      });
+      }, skillRoot);
 
       const bootTurn = (async () => {
         const info = await proc.rpc('initialize', {
@@ -335,15 +338,16 @@ export function createAntigravityDriver(options = {}) {
         if (input.mcpServers && typeof input.mcpServers === 'object') {
           for (const [name, server] of Object.entries(input.mcpServers)) {
             if (isPlanMode && name !== HOST_MCP_SERVER_NAME) continue;
-            mcpServers.push({
-              name,
-              command: server.command,
-              args: server.args || [],
-              env: Object.entries(server.env || {}).map(([envName, value]) => ({
-                name: envName,
-                value: String(value),
-              })),
-            });
+            if (server.transport === 'streamable-http') {
+              if (info?.agentCapabilities?.mcpCapabilities?.http === true) {
+                mcpServers.push({ name, type: 'http', url: server.url,
+                  headers: Object.entries(server.headers ?? {}).map(([name, value]) => ({ name, value })) });
+              } else sink.emit({ type: 'notice', phase: 'preparation', text: 'Antigravity did not negotiate HTTP MCP support.' });
+              continue;
+            }
+            mcpServers.push({ name, command: server.command, args: server.args ?? [],
+              env: Object.entries(server.env ?? {}).map(([name, value]) => ({ name, value: String(value) })),
+              ...(server.cwd ? { cwd: server.cwd } : {}) });
           }
         }
         const systemPromptAppend =
@@ -486,7 +490,7 @@ export function createAntigravityDriver(options = {}) {
         proc.complete();
       })();
 
-      const done = Promise.all([bootTurn, proc.done]).then(() => undefined);
+      const done = Promise.all([bootTurn, proc.done]).then(() => undefined).finally(() => removeSkillRoot(skillRoot));
       bootTurn.catch((err) => proc.fail(err));
 
       return { done };

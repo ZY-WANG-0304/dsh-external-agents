@@ -138,7 +138,8 @@ interface ExternalAgentDriver {
     fork?: boolean; // Supports native session/thread fork from a parent externalSessionId (default: false)
     forkAtTurn?: boolean; // Supports truncating native fork at a specific externalTurnId (default: false)
     steer?: boolean; // Supports mid-turn steering via returned `steer(text)` handle
-    mcpServers?: boolean; // Supports mounting DSH `dsh_host` MCP server
+    mcpServers?: boolean; // Per-turn MCP servers, including dsh_host
+    skills?: boolean; // Opt in to native skill definitions independently of MCP
     reasoningEffort?: boolean; // Supports reasoning effort selection
     systemPromptAppend?: boolean; // Supports native system/developer prompt injection
     permissions?: Array<'readOnly' | 'default' | 'full'>; // Default: ['default', 'full']
@@ -198,7 +199,8 @@ interface DriverModelEntry {
 - `forkFromSessionId?: string` — Parent CLI thread/session ID to natively fork from when `capabilities.fork === true` (mutually exclusive with `externalSessionId`).
 - `forkAtTurnId?: string` — Inclusive external turn ID to fork through when `capabilities.forkAtTurn === true` (e.g. Codex `thread/fork` `lastTurnId`).
 - `attachments?: Array<{ path: string; mediaType?: string; name?: string }>` — Images in encounter order. Mixed prompts mark their positions with `[Image N]` (one-based); files are inline path references. Image-only requests can have empty text. Declare image support in the model or driver catalog. Unresolved references and unsupported images fail before dispatch.
-- `mcpServers?: Record<string, { command: string; args: string[]; env?: Record<string, string> }>` — Ephemeral MCP servers contributed by DSH (including `dsh_host`).
+- `mcpServers` — A map of names to `{ command, args, env, cwd? }` (stdio, including `dsh_host`) or `{ transport: 'streamable-http', url, headers }`. Only forward supported transports. Never log headers or environment values.
+- `skills` — Only for `capabilities.skills: true`. Each entry has `name`, `content` and optional metadata including `description`, `whenToUse` and `resourceBase`. Scope generated files to the turn and remove them on all exit paths.
 - `env?: Record<string, string>` — Extra environment variables from TurnContributors.
 - `systemPromptAppend?: string` — Host environment block (e.g. `<dsh-host-environment>`) when `capabilities.systemPromptAppend === true`.
 - `signal: AbortSignal` — Stop this invocation on abort, including user cancellation, disposal or successful host-tool conclusion. A host conclusion stops the driver, not the parent Agent. Host tool contexts still enter the next-step Inbox.
@@ -274,7 +276,8 @@ alone does not establish that a call targets the authenticated host bridge.
 
 If the CLI explicitly cannot restore a thread **before** submitting the user
 request, reject with `error.code = 'EXTERNAL_RESUME_UNAVAILABLE'`. This is a
-promise that no work began. Emit no events (including `session_bound`) first.
+promise that no work began. Emit no events (including `session_bound`) first
+except for preparation notices as described below.
 The runtime may try once on a fresh thread with the visible DSH history, not
 just the incremental update. Never silently create an empty thread with only
 the incremental prompt. Timeout, permission denial, ambiguous disconnect and
@@ -286,6 +289,12 @@ including ambiguous CLI exits, never authorize resubmission. Tool dispatch,
 approval, live delivery, a turn ID or output preclude fallback. An eligible
 fallback gets a fresh sink, signal and contributor scope; the current request
 is excluded from its history. Never submit it on the parent thread.
+
+For both paths, a pre-submission capability diagnostic may use
+`{ type: 'notice', phase: 'preparation', text }` without a turn ID. It remains
+visible but does not count as execution or erase prior execution evidence.
+Unmarked notices, including API retries, still block fallback. Never mark a
+notice as preparation if submission may have occurred.
 
 Session/turn binding events identify the thread, not successful delivery.
 The host retains the last confirmed sequence until completion. Unconfirmed
@@ -313,7 +322,7 @@ Emit structured events as the CLI streams output:
 | `reasoning_delta` | `{ type: 'reasoning_delta', text: string }` | Stream reasoning / thought text. |
 | `activity` | `{ type: 'activity', id: string, kind: 'tool' \| 'command' \| 'file' \| 'search' \| 'mcp' \| 'other', toolName?: string, activityStatus: 'running' \| 'completed' \| 'failed' \| 'declined' \| 'interrupted', detail?: string, arguments?: unknown, isError?: boolean }` | Render native DSH tool/activity cards. |
 | `usage` | `{ type: 'usage', inputTokens?: number, outputTokens?: number, cacheReadTokens?: number, cacheWriteTokens?: number, contextWindow?: number }` | Report cumulative counters for this invocation, not deltas. Input excludes both cache buckets. Omit unknown counters. The latest value per counter is settled once. A positive window size alone updates request context without reporting token consumption. |
-| `notice` | `{ type: 'notice', text: string }` | Show a progress notice. |
+| `notice` | `{ type: 'notice', text: string, phase?: 'preparation' }` | Show a progress notice. |
 
 Session, turn and activity IDs must be nonblank strings. Invalid IDs are ignored.
 Activity IDs must be unique within an invocation. The first terminal event

@@ -35,7 +35,7 @@ export function assertValidDriver(driver) {
   if (!capabilities || typeof capabilities !== 'object' || Array.isArray(capabilities)) {
     throw new TypeError('externalAgents.registerDriver: capabilities must be an object');
   }
-  for (const key of ['resume', 'fork', 'forkAtTurn', 'steer', 'mcpServers', 'reasoningEffort', 'systemPromptAppend']) {
+  for (const key of ['resume', 'fork', 'forkAtTurn', 'steer', 'mcpServers', 'skills', 'reasoningEffort', 'systemPromptAppend']) {
     if (capabilities[key] !== undefined && typeof capabilities[key] !== 'boolean') {
       throw new TypeError(`externalAgents.registerDriver: capabilities.${key} must be boolean`);
     }

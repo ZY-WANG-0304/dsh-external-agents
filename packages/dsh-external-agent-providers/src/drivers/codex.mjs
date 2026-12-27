@@ -3,6 +3,7 @@
  * Zero `@deepseek-ai/*` imports.
  */
 
+import { createSkillRoot, removeSkillRoot, spawnWithSkillRoot } from '../skill-delivery.mjs';
 import { spawn } from 'node:child_process';
 import { requireForkChild } from './fork.mjs';
 import { readFileSync } from 'node:fs';
@@ -225,6 +226,7 @@ export function createCodexDriver(options = {}) {
       forkAtTurn: true,
       steer: true,
       mcpServers: true,
+      skills: true,
       reasoningEffort: true,
       systemPromptAppend: true,
       permissions: ['readOnly', 'default', 'full'],
@@ -285,9 +287,33 @@ export function createCodexDriver(options = {}) {
           },
         });
       };
+      const inherited = Boolean(input.externalSessionId || input.forkFromSessionId);
+      const replayed = new Set();
       let attempt;
-      const matches = params => (!params.threadId || params.threadId === activeThreadId) &&
-        (!params.turnId || params.turnId === activeTurnId) && (!params.turn?.id || params.turn.id === activeTurnId);
+      const ownsRequest = async (owner, turnId, helpers) => {
+        if (owner.completed.has(turnId)) return false;
+        if (owner.reply) return !owner.reply.error && (!turnId || turnId === owner.reply.result?.turn?.id);
+        if (!turnId) return !inherited;
+        if (owner.announced) return turnId === owner.announced;
+        if (!inherited) return true;
+        if (!owner.summary) {
+          let timer;
+          owner.summary = Promise.race([
+            helpers.rpc('thread/turns/list', { threadId: activeThreadId, limit: 1 })
+              .then(page => page?.data?.[0], () => null),
+            owner.receipt.promise,
+            new Promise(resolve => { timer = setTimeout(resolve, 2000); }),
+          ]).finally(() => clearTimeout(timer));
+        }
+        const latest = await owner.summary;
+        if (owner.reply) return !owner.reply.error && turnId === owner.reply.result?.turn?.id;
+        return latest?.status === 'inProgress' && latest.id === turnId;
+      };
+      const matches = params => {
+        const turnId = params.turnId ?? params.turn?.id;
+        const expected = activeTurnId || attempt?.announced;
+        return (!params.threadId || params.threadId === activeThreadId) && (!expected || !turnId || turnId === expected);
+      };
       const deliver = ({ method, params = {} }) => {
         if (!attempt || input.signal?.aborted || !matches(params)) return;
         const activity = codexActivity(method, params);
@@ -317,13 +343,14 @@ export function createCodexDriver(options = {}) {
         }
       };
 
-      const proc = spawnJsonLineProcess({
+      const skillRoot = input.skills?.length ? createSkillRoot(input.skills) : null;
+      const proc = spawnWithSkillRoot(spawnJsonLineProcess, {
         orderedResponses: ['turn/start'],
         captureMessageContext: () => attempt,
         control: {
           driver: 'Codex', timeoutMs: 30_000,
           phases: {
-            initialize: 'initialize', 'thread/start': 'session', 'thread/resume': 'session',
+            initialize: 'initialize', 'skills/extraRoots/set': 'configuration', 'thread/start': 'session', 'thread/resume': 'session',
             'thread/fork': 'session', 'turn/start': 'admission',
           },
         },
@@ -334,10 +361,17 @@ export function createCodexDriver(options = {}) {
         signal: input.signal,
         onMessage: async (msg, helpers, owner) => {
           const params = msg.params || {};
-          const foreign = !owner || owner !== attempt || (params.threadId && params.threadId !== activeThreadId) ||
+          const turnId = params.turnId ?? params.turn?.id;
+          if (!owner && inherited && turnId && msg.id === undefined && (!params.threadId ||
+            params.threadId === (activeThreadId || input.externalSessionId || input.forkFromSessionId))) replayed.add(turnId);
+          let foreign = !owner || owner !== attempt || (params.threadId && params.threadId !== activeThreadId) ||
+            replayed.has(turnId) || (params.turnId && params.turn?.id && params.turnId !== params.turn.id) ||
             (!owner.early && !matches(params));
 
           if (msg.id !== undefined && msg.method) {
+            if (!foreign && ['mcpServer/elicitation/request', 'item/commandExecution/requestApproval', 'item/fileChange/requestApproval'].includes(msg.method)) {
+              foreign = !await ownsRequest(owner, turnId, helpers) || input.signal?.aborted || owner !== attempt;
+            }
             let result;
             if (msg.method === 'mcpServer/elicitation/request') {
               if (!foreign) owner.executing = true;
@@ -395,7 +429,15 @@ export function createCodexDriver(options = {}) {
           }
 
           if (foreign) return;
-          if (!owner.early) return deliver(msg);
+          if (!owner.early) {
+            if (!activeTurnId && turnId && msg.method === 'turn/started') owner.announced = turnId;
+            return deliver(msg);
+          }
+          if (turnId && msg.method === 'turn/started') owner.announced = turnId;
+          if (turnId && msg.method === 'turn/completed') {
+            owner.completed.add(turnId);
+            if (owner.announced === turnId) owner.announced = undefined;
+          }
           if (msg.method === 'turn/started' || msg.method === 'turn/completed' || codexActivity(msg.method, params)) {
             owner.executing = true;
           }
@@ -405,7 +447,7 @@ export function createCodexDriver(options = {}) {
           }
           owner.early.push(msg);
         },
-      });
+      }, skillRoot);
 
       const bootTurn = (async () => {
         await proc.rpc('initialize', {
@@ -414,11 +456,21 @@ export function createCodexDriver(options = {}) {
         });
         proc.writeLine({ method: 'initialized' });
 
+        if (skillRoot) {
+          try {
+            await proc.rpc('skills/extraRoots/set', { extraRoots: [skillRoot] });
+          } catch (error) {
+            if (error.rpcCode !== -32601) throw error;
+            sink.emit({ type: 'notice', phase: 'preparation', text: 'This Codex version does not support extra skill roots.' });
+          }
+        }
         const mcpConfig = {};
         if (input.mcpServers && typeof input.mcpServers === 'object') {
           for (const [name, server] of Object.entries(input.mcpServers)) {
             if (isPlanMode && name !== HOST_MCP_SERVER_NAME) continue;
-            mcpConfig[`mcp_servers.${name}`] = server;
+            mcpConfig[`mcp_servers.${name}`] = server.transport === 'streamable-http'
+              ? { url: server.url, http_headers: server.headers ?? {} }
+              : server;
           }
         }
         const instructionParts = [];
@@ -466,6 +518,9 @@ export function createCodexDriver(options = {}) {
         activeThreadId = input.forkFromSessionId
           ? requireForkChild(input.forkFromSessionId, thread?.thread?.id)
           : thread.thread.id;
+        if (inherited) {
+          for (const turn of thread.thread.turns ?? []) if (turn?.id) replayed.add(turn.id);
+        }
         sink.emit({ type: 'session_bound', sessionId: activeThreadId });
         const baseTurnParams = {
           threadId: activeThreadId,
@@ -474,8 +529,12 @@ export function createCodexDriver(options = {}) {
         };
         const resolvedModel = input.model || thread?.model || thread?.thread?.model;
         const start = params => {
-          attempt = { early: [], size: 0, executing: false };
-          return proc.rpc('turn/start', params);
+          const owner = { early: [], size: 0, executing: false, completed: new Set(), receipt: Promise.withResolvers() };
+          attempt = owner;
+          return proc.rpc('turn/start', params, reply => {
+            owner.reply = reply;
+            owner.receipt.resolve();
+          });
         };
         let started;
         if ((isPlanMode || input.externalSessionId || input.forkFromSessionId) && resolvedModel) {
@@ -501,6 +560,7 @@ export function createCodexDriver(options = {}) {
           started = await start(baseTurnParams);
         }
         activeTurnId = started?.turn?.id ?? null;
+        if (replayed.has(activeTurnId)) throw new Error('Codex admitted a historical turn');
         if (activeTurnId) {
           sink.emit({ type: 'turn_bound', turnId: activeTurnId });
         }
@@ -509,7 +569,7 @@ export function createCodexDriver(options = {}) {
         for (const notification of early) deliver(notification);
       })();
 
-      const done = Promise.all([bootTurn, proc.done]).then(() => undefined);
+      const done = Promise.all([bootTurn, proc.done]).then(() => undefined).finally(() => removeSkillRoot(skillRoot));
       bootTurn.catch((err) => proc.fail(err));
 
       return {
