@@ -878,7 +878,14 @@ test('DSH web-app bridges PTC tools and imports provider history through the bun
       assert.equal(failed.data.code, 'empty-session');
       const body = { source, sessionId: summary.id };
       const repository = ctx.get('workspaceRegistry');
-      const named = await repository.create(workspaceDir, 'My Harness title');
+      const firstWorkspace = await repository.create(workspaceDir, 'My Harness title');
+      const secondWorkspace = await repository.create(emptyDir, 'My Harness title');
+      await repository.environments.setResources(secondWorkspace.defaultEnvironmentId, [{ kind: 'dir', path: workspaceDir }]);
+      // Select the workspace that a path-only lookup would miss.
+      const byPath = await repository.resolveByPath(workspaceDir);
+      const named = byPath.id === firstWorkspace.id ? secondWorkspace : firstWorkspace;
+      const destinations = await importApi('workspaces');
+      assert.equal(destinations.data.workspaces.find(w => w.id === named.id).path, realpathSync(workspaceDir));
       const scoped = { source, key: 'scoped-workspace-test', workspaceId: named.id };
       let scopedPage;
       do {
@@ -908,6 +915,7 @@ test('DSH web-app bridges PTC tools and imports provider history through the bun
       assert.deepEqual((await importApi('import', null, { ...body, workspaceId: named.id })).data,
         { sessionId: importedId, existing: true, attached: false });
       assert.equal(named.sessionIds.includes(importedId), true);
+      assert.equal(byPath.sessionIds.includes(importedId), false);
       assert.equal((await importApi('import', null, { source, projectId:'empty', key:scanParams.key })).status, 400);
       assert.equal((await importApi('import', null, { ...body, projectId:'empty', key:scanParams.key })).status, 400);
       assert.ok(!await repository.resolveByPath(emptyDir));

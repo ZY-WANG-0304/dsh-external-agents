@@ -12,10 +12,10 @@
 
 [![npm version](https://img.shields.io/npm/v/dsh-external-agents?color=4d6bfe&label=npm)](https://www.npmjs.com/package/dsh-external-agents)
 [![license](https://img.shields.io/github/license/ZY-WANG-0304/dsh-external-agents?color=22c55e)](./LICENSE)
-[![DSH](https://img.shields.io/badge/DeepSeek%20Harness-0.3.x-111827)](https://github.com/deepseek-ai/deepseek-harness#run-from-npm)
+[![DSH](https://img.shields.io/badge/DeepSeek%20Harness-0.4.x-111827)](https://github.com/deepseek-ai/deepseek-harness#run-from-npm)
 [![Node.js](https://img.shields.io/badge/node-%3E%3D22-339933)](https://nodejs.org/)
 
-[功能演示](#功能演示) · [快速开始](#快速开始) · [版本对应与安装](#版本对应与安装) · [搭配 T3 Inbox](#搭配-t3-inbox) · [使用指南](./docs/usage.md) · [开发驱动](./docs/build-a-driver.md)
+[功能演示](#功能演示) · [快速开始](#快速开始) · [搭配 T3 Inbox](#搭配-t3-inbox) · [使用指南](./docs/usage.md) · [开发驱动](./docs/build-a-driver.md)
 
 </div>
 
@@ -44,6 +44,10 @@
 <p align="center">
   <img src="./docs/images/host-bridge-approval.png" alt="Codex 调用 DSH 插件管理器时显示的审批卡片" width="820" />
 </p>
+
+## 0.4.0-alpha.1（开发中）
+
+适配 DSH 0.4.0-rc.1 的统一 Agent 工厂与请求结束事件。会话导入从工作区默认环境读取主目录。
 
 ## 0.3.0-rc.1 新功能
 
@@ -75,7 +79,7 @@
 
 ## 快速开始
 
-`main` 分支面向 DSH 0.3.x。使用 DSH 0.2.x 请看 [`release/0.2.x` 分支](https://github.com/ZY-WANG-0304/dsh-external-agents/tree/release/0.2.x)。
+当前分支面向 DSH 0.4.x，尚未发布。`main` 分支面向 DSH 0.3.x。使用 DSH 0.2.x 请看 [`release/0.2.x` 分支](https://github.com/ZY-WANG-0304/dsh-external-agents/tree/release/0.2.x)。
 
 当前分支支持原生会话分叉。切换引擎或无法原生分叉时，插件按预算传递上下文（默认上限 16,000 tokens，可在「外部智能体」设置中调整）。启用历史工具后，智能体还可以按需查阅更早的对话。
 
@@ -91,6 +95,7 @@ DeepSeek Harness 每个 `0.x` 次版本系列都对应一条独立的 `dsh-exter
 
 | DeepSeek Harness 版本 | 插件系列 | npm dist-tag | 对应分支 | 安装标识 |
 | --- | --- | --- | --- | --- |
+| `0.4.x` (`>=0.4.0-rc.1 <0.5.0-0`) | `0.4.0-alpha.1` | — | `release/0.4.x` | [本地开发版](./docs/development.md) |
 | `0.3.x`（`>=0.3.0-rc.1 <0.4.0`，已验证 `0.3.0-rc.5`） | `0.3.x`（当前：`0.3.0-rc.1`） | `next` | `main`（`release/0.3.x`） | `dsh-external-agents@next` 或 `dsh-external-agents@0.3.0-rc.1` |
 | `0.2.x`（`>=0.2.2-rc.3 <0.3.0`） | `0.2.x`（当前：`0.2.2`） | `latest` | [`release/0.2.x`](https://github.com/ZY-WANG-0304/dsh-external-agents/tree/release/0.2.x) | `dsh-external-agents@latest` 或 `dsh-external-agents@0.2.2` |
 

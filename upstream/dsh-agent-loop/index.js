@@ -611,6 +611,10 @@ var ReactLoopAgent = class {
 	inject(input) {
 		this.send(input, "next-step", false);
 	}
+	wake() {
+		if (!this.inbox.hasPending || this.lifetimeSignal.aborted) return;
+		this.wakeDriver(this.phase.kind !== "idle" && this.phase.abort.signal.aborted);
+	}
 	cancel(cause, options = {}) {
 		try {
 			if (!options.keepInbox) this.inbox.clear();
@@ -884,7 +888,9 @@ var ReactLoopAgent = class {
 				this.dispatch.emit("agent/assistant-stream", { frame });
 			});
 			let started = false;
+			let action;
 			try {
+				const startTime = Date.now();
 				const stream = preparedCall?.stream(request) ?? this.loopCtx.llm.stream(request);
 				signal.throwIfAborted();
 				live.start();
@@ -893,9 +899,29 @@ var ReactLoopAgent = class {
 					signal.throwIfAborted();
 					live.push(chunk);
 				}
+				const endTime = Math.max(startTime, Date.now());
+				signal.throwIfAborted();
+				const finish = live.finish;
+				if (finish.kind === "error" || finish.kind === "aborted") live.settle("assistant/attempt", () => this.session.append("assistant/attempt", {
+					turn,
+					step,
+					stream: live.stream
+				}).seq);
+				action = await this.dispatch.waterfall("agent/request-finish", {
+					turn,
+					step,
+					attemptId: live.attemptId,
+					config,
+					reason: finish,
+					...live.usage === void 0 ? {} : { usage: live.usage },
+					startTime,
+					endTime,
+					retryPolicy: preparedCall?.retryPolicy,
+					signal
+				}, () => Promise.resolve(void 0));
 				signal.throwIfAborted();
 			} catch (error) {
-				if (!started) throw error;
+				if (!started || live.ended) throw error;
 				try {
 					if (signal.aborted) {
 						const content = live.interruptedBlocks();
@@ -930,25 +956,19 @@ var ReactLoopAgent = class {
 				throw error;
 			}
 			try {
-				const finish = live.finish;
-				if (finish.kind === "error" || finish.kind === "aborted") {
-					live.settle("assistant/attempt", () => this.session.append("assistant/attempt", {
+				if (action?.kind === "retry") {
+					if (!live.ended) live.settle("assistant/attempt", () => this.session.append("assistant/attempt", {
 						turn,
 						step,
 						stream: live.stream
 					}).seq);
-					const action = await this.dispatch.waterfall("agent/request-error", {
-						turn,
-						step,
-						provider: request.provider,
-						failure: finish.failure,
-						retryPolicy: preparedCall?.retryPolicy,
-						signal
-					}, () => Promise.resolve(void 0));
 					signal.throwIfAborted();
-					if (action?.kind !== "retry") throw LlmError.fromFailure(finish.failure);
+					await action.beforeResend?.();
+					signal.throwIfAborted();
 					continue;
 				}
+				const finish = live.finish;
+				if (finish.kind === "error" || finish.kind === "aborted") throw LlmError.fromFailure(finish.failure);
 				const message = createAssistantMessage({
 					content: live.blocks(),
 					source: {
@@ -1216,13 +1236,18 @@ var FactoryOwnership = class {
 		throwCollectedFailures(failures, "agent loop disposal failed");
 	}
 };
+/** Preserve the caller's Error or retain a non-Error cancellation reason as its cause. */
+function creationAborted(id, reason) {
+	if (reason instanceof Error) return reason;
+	const message = `agent "${id}" creation aborted`;
+	return new Error(message, { cause: reason });
+}
 /** Await `operation`, or throw the signal's reason as soon as it aborts. */
 async function raceAbort(operation, signal, id) {
-	const toAbortError = () => signal.reason instanceof Error ? signal.reason : new Error(`agent "${id}" creation aborted`, { cause: signal.reason });
-	if (signal.aborted) throw toAbortError();
+	if (signal.aborted) throw creationAborted(id, signal.reason);
 	const aborted = Promise.withResolvers();
 	const listener = () => {
-		aborted.reject(toAbortError());
+		aborted.reject(creationAborted(id, signal.reason));
 	};
 	signal.addEventListener("abort", listener, { once: true });
 	try {
@@ -1231,15 +1256,12 @@ async function raceAbort(operation, signal, id) {
 		signal.removeEventListener("abort", listener);
 	}
 }
-/** Start an abortable operation and release a value that arrives after cancellation. */
-async function raceAbortCall(operation, signal, id, releaseAbandoned) {
-	if (signal.aborted) throw signal.reason instanceof Error ? signal.reason : new Error(`agent "${id}" creation aborted`, { cause: signal.reason });
-	const pending = Promise.resolve().then(operation);
+/** Report a failed writer release without replacing the startup error. */
+async function closeWriter(ctx, data) {
 	try {
-		return await raceAbort(pending, signal, id);
+		await data.close();
 	} catch (error) {
-		if (signal.aborted && releaseAbandoned !== void 0) pending.then(releaseAbandoned, () => void 0);
-		throw error;
+		ctx.logger.warn(`Failed to close Session "${data.header.id}" after Agent startup failed: ${String(error)}`);
 	}
 }
 /** Reject an output-token cap that cannot be represented exactly on the request wire. */
@@ -1268,12 +1290,11 @@ var AgentLoop = class extends Service {
 	ownership;
 	/** Plain holder prevents Cordis from re-tracing the factory's dependency context through a caller shadow. */
 	runtime;
-	/** Plain factory registered on `ctx.agents`; delegates to the loop's private creation paths. */
-	factory = {
-		createAgent: (ownerCtx, options) => this.createAgent(ownerCtx, options),
-		resume: (ownerCtx, options) => this.resume(ownerCtx, options),
-		createFromData: (ownerCtx, data, options) => this.createFromData(ownerCtx, data, options)
-	};
+	factory = { start: (ownerCtx, request) => {
+		const published = this.startAgent(ownerCtx, request);
+		this.ownership.trackWrapper(published);
+		return published;
+	} };
 	modelProjectionHandle;
 	inboxProjectionHandle;
 	constructor(ctx, { agents, maxParallelToolCalls }) {
@@ -1307,7 +1328,7 @@ var AgentLoop = class extends Service {
 		const loopCtx = this.runtime.ctx;
 		const abort = new AbortController();
 		const onCallerAbort = () => {
-			abort.abort(callerSignal?.reason instanceof Error ? callerSignal.reason : new Error(`agent "${id}" creation aborted`, { cause: callerSignal?.reason }));
+			abort.abort(creationAborted(id, callerSignal?.reason));
 		};
 		const onFactoryTeardown = () => {
 			abort.abort(this.ownership.signal.reason);
@@ -1373,9 +1394,8 @@ var AgentLoop = class extends Service {
 		try {
 			assertAgentOptions(agentOptions);
 			ownerCtx.fiber.assertActive();
-			/* v8 ignore next -- unreachable backstop for factory ownership */
 			if (!this.ownership.isActive()) throw new Error("agent loop is not active");
-			if (callerSignal?.aborted) throw callerSignal.reason instanceof Error ? callerSignal.reason : new Error(`agent "${id}" creation aborted`, { cause: callerSignal.reason });
+			if (callerSignal?.aborted) throw creationAborted(id, callerSignal.reason);
 			const lastTurn = loopCtx.agents.turnBoundaryOf(session).lastTurn;
 			const projections = {
 				modelSelection: this.modelProjectionHandle.readerFor(session),
@@ -1402,7 +1422,7 @@ var AgentLoop = class extends Service {
 			untrack();
 			callerSignal?.removeEventListener("abort", onCallerAbort);
 			this.ownership.signal.removeEventListener("abort", onFactoryTeardown);
-			await data.close().catch((_closeError) => {});
+			await closeWriter(loopCtx, data);
 			throw error;
 		}
 		const assertLive = () => {
@@ -1419,7 +1439,7 @@ var AgentLoop = class extends Service {
 				publication = Promise.withResolvers();
 				try {
 					assertLive();
-					await this.appendUnstoredSuffix(data);
+					await data.flush();
 					assertLive();
 					detachSession = agent.ctx.sessions.enter(session);
 					agent.ctx.sessions.announce(session);
@@ -1452,77 +1472,61 @@ var AgentLoop = class extends Service {
 			throw error;
 		}
 	}
-	/**
-	* Create an agent and session under one caller-supplied identity, owned by
-	* the accessing fiber. Delegates to `ctx.agents.create()`. When a persistence
-	* backend is mounted, the session's durable identity and any seed are stored
-	* before publication.
-	* @param id - shared agent/session identity.
-	* @param options - concrete loop options.
-	* @param meta - optional fresh-session workspace metadata.
-	* @returns the published running agent.
-	*/
-	async create(id, options = {}, meta = {}) {
-		return (await this.ctx.agents.create({
-			sessionId: id,
-			agentOptions: options,
-			meta
-		})).agent;
+	/** Forward caller, owner and factory cancellation until the data service hands over a writer. */
+	async acquireSessionData(ownerCtx, request) {
+		const { ctx } = this.runtime;
+		const { sessionId, signal } = request;
+		if (request.kind === "resume" && ctx.get("sessionPersistence") === void 0) throw new Error("cannot resume: session persistence is not configured (load a dsh-session-persistence backend)");
+		const ownerAbort = new AbortController();
+		const fused = AbortSignal.any([
+			...signal === void 0 ? [] : [signal],
+			ownerAbort.signal,
+			this.ownership.signal
+		]);
+		let acquiring = true;
+		const unfollowOwner = ownerCtx.effect(() => () => {
+			if (acquiring) ownerAbort.abort(/* @__PURE__ */ new Error(`agent "${sessionId}" setup aborted: owner disposed during setup`));
+		}, "agentLoop.acquire()");
+		try {
+			fused.throwIfAborted();
+			if (request.kind === "resume") return await ctx.sessionData.open(sessionId, {
+				mode: "write",
+				signal: fused
+			});
+			return await ctx.sessionData.create(sessionId, { ...request.meta }, { signal: fused });
+		} catch (error) {
+			if (fused.aborted && error === fused.reason) throw creationAborted(sessionId, error);
+			throw error;
+		} finally {
+			acquiring = false;
+			await unfollowOwner();
+		}
 	}
-	/**
-	* Create a fresh session's data, which takes write ownership when persistence is mounted.
-	* The constructor seed is stored before Session store entry. Setup then
-	* appends through the live event feed; creation failure retains any events
-	* already written to the handle.
-	* @param id - the new session's identity.
-	* @param meta - optional storage metadata folded into the new header.
-	* @param options - seed, inherited cut, fork parent (whose log is stored at creation), and cancellation.
-	* @returns the owned data.
-	*/
-	createStoredSession(id, meta, options = {}) {
-		return this.runtime.ctx.sessionData.create(id, meta, options);
-	}
-	/**
-	* Durably store the session events appended since the data's last write.
-	* @param data - the session's owned data.
-	*/
-	async appendUnstoredSuffix(data) {
-		await data.flush();
-	}
-	/**
-	* Create an owned agent on a caller-supplied session id.
-	* @param ownerCtx - caller context that structurally owns the lifecycle.
-	* @param options - identities, optional live parent, session seed/metadata, loop options, setup, and cancellation.
-	* @returns the published handle.
-	*/
-	async createAgent(ownerCtx, options) {
-		const sessionId = options.sessionId;
-		const meta = options.meta === void 0 ? void 0 : { ...options.meta };
-		const published = (async () => {
+	/** Own the writer through Session preparation, then transfer it to the Agent lifecycle. */
+	async startAgent(ownerCtx, request) {
+		const { ctx } = this.runtime;
+		const { signal, setup, agentOptions = {} } = request;
+		const resume = request.kind === "resume";
+		let data = request.kind === "data" ? request.data : await this.acquireSessionData(ownerCtx, request);
+		try {
 			const env_1 = {
 				stack: [],
 				error: void 0,
 				hasError: false
 			};
 			try {
-				const data = options.signal === void 0 ? await this.createStoredSession(sessionId, meta, options) : await raceAbortCall(() => this.createStoredSession(sessionId, meta, options), options.signal, sessionId, (abandoned) => {
-					abandoned.close().catch(() => {});
-				});
-				let session;
-				try {
-					session = this.runtime.ctx.sessions.prepare(data, { mode: "create" });
-				} catch (error) {
-					await data.close().catch(() => {});
-					throw error;
-				}
-				const preparation = __addDisposableResource(env_1, SessionPreparation.create(session), false);
+				if (signal?.aborted) throw creationAborted(data.header.id, signal.reason);
+				const preparation = __addDisposableResource(env_1, SessionPreparation.create(ctx.sessions.prepare(data, { mode: resume ? "restore" : "create" })), false);
+				if (resume) await data.flush();
+				const owned = data;
+				data = void 0;
 				return await this.initializeAgent(ownerCtx, {
 					session: preparation.session,
-					data,
-					agentOptions: options.agentOptions ?? {},
-					setup: options.setup,
-					signal: options.signal,
-					source: "startup"
+					data: owned,
+					agentOptions,
+					setup,
+					signal,
+					source: resume ? "resume" : "startup"
 				});
 			} catch (e_1) {
 				env_1.error = e_1;
@@ -1530,109 +1534,9 @@ var AgentLoop = class extends Service {
 			} finally {
 				__disposeResources(env_1);
 			}
-		})();
-		this.ownership.trackWrapper(published);
-		return published;
-	}
-	/**
-	* Create an owned agent on writable data handed over by the caller.
-	* @param ownerCtx - caller context that structurally owns the lifecycle.
-	* @param data - writable data that no Session was constructed from; closed on failure and at teardown.
-	* @param options - mode, loop options, setup, and cancellation.
-	* @returns the published handle.
-	*/
-	async createFromData(ownerCtx, data, options) {
-		const published = (async () => {
-			const env_2 = {
-				stack: [],
-				error: void 0,
-				hasError: false
-			};
-			try {
-				let session;
-				try {
-					session = this.runtime.ctx.sessions.prepare(data, { mode: options.mode });
-					if (options.mode === "restore" && options.signal?.aborted !== true) await this.appendUnstoredSuffix(data);
-				} catch (error) {
-					await data.close().catch(() => {});
-					throw error;
-				}
-				const preparation = __addDisposableResource(env_2, SessionPreparation.create(session), false);
-				return await this.initializeAgent(ownerCtx, {
-					session: preparation.session,
-					data,
-					agentOptions: options.agentOptions ?? {},
-					setup: options.setup,
-					signal: options.signal,
-					source: options.mode === "create" ? "startup" : "resume"
-				});
-			} catch (e_2) {
-				env_2.error = e_2;
-				env_2.hasError = true;
-			} finally {
-				__disposeResources(env_2);
-			}
-		})();
-		this.ownership.trackWrapper(published);
-		return published;
-	}
-	/**
-	* Resume an owned agent from the configured persistence service.
-	* @param ownerCtx - caller context that owns load, setup, and the live lifecycle.
-	* @param options - persisted identity, optional live parent, loop options, setup, and cancellation.
-	* @returns the published handle.
-	*/
-	async resume(ownerCtx, options) {
-		if (this.runtime.ctx.get("sessionPersistence") === void 0) throw new Error("cannot resume: session persistence is not configured (load a dsh-session-persistence backend)");
-		return this.resumeWith(ownerCtx, options);
-	}
-	/** Resume through the SessionData service after the caller has found a mounted persistence backend. */
-	resumeWith(ownerCtx, options) {
-		const id = options.resumeSessionId;
-		const published = (async () => {
-			const ownerAbort = new AbortController();
-			const unfollowOwner = ownerCtx.effect(() => () => {
-				ownerAbort.abort(/* @__PURE__ */ new Error(`agent "${id}" setup aborted: owner disposed during setup`));
-			}, `agentLoop.resume-load(${id})`);
-			const fused = AbortSignal.any([
-				...options.signal === void 0 ? [] : [options.signal],
-				ownerAbort.signal,
-				this.ownership.signal
-			]);
-			let data;
-			let preparation;
-			try {
-				try {
-					data = await raceAbortCall(() => this.runtime.ctx.sessionData.open(id, {
-						mode: "write",
-						signal: fused
-					}), fused, id, (abandoned) => {
-						abandoned.close();
-					});
-					preparation = SessionPreparation.create(this.runtime.ctx.sessions.prepare(data, { mode: "restore" }));
-					await this.appendUnstoredSuffix(data);
-				} finally {
-					await unfollowOwner();
-				}
-				ownerCtx.fiber.assertActive();
-				if (!this.ownership.isActive()) throw new Error("agent loop is not active");
-				const owned = data;
-				data = void 0;
-				return await this.initializeAgent(ownerCtx, {
-					session: preparation.session,
-					data: owned,
-					agentOptions: options.agentOptions ?? {},
-					setup: options.setup,
-					signal: options.signal,
-					source: "resume"
-				});
-			} finally {
-				preparation?.[Symbol.dispose]();
-				await data?.close().catch(() => {});
-			}
-		})();
-		this.ownership.trackWrapper(published);
-		return published;
+		} finally {
+			if (data) await closeWriter(ctx, data);
+		}
 	}
 };
 //#endregion
