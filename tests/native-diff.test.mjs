@@ -106,9 +106,10 @@ async function observe(loop, scenario) {
       return next();
     });
     if (scenario.request) ctx.on('agent/request', scenario.request);
-    if (scenario.retry) ctx.on('agent/request-error', ({ turn, step }) => {
+    if (scenario.retry) ctx.on('agent/request-finish', ({ turn, step, reason }, next) => {
+      if (reason.kind !== 'error') return next();
       trace.push(['retry', turn, step]);
-      return { kind: 'retry' };
+      return { kind: 'retry', beforeResend: () => trace.push('beforeResend') };
     });
     ctx.on('agent/pre-step', async ({ turn, step, messages }, next) => {
       trace.push(['pre', turn, step, messages.map(textOf)]);
@@ -148,6 +149,12 @@ async function observe(loop, scenario) {
     if (maintenance) await maintenance;
     await agent.whenIdle();
     if (endError) throw endError;
+    if (scenario.wake) {
+      assert.equal(agent.inbox.hasPending, true);
+      agent.wake();
+      await agent.whenIdle();
+      assert.equal(agent.inbox.hasPending, false);
+    }
     if (scenario.compact) {
       const result = await ctx.compaction.compactNow(agent, new AbortController().signal);
       assert.ok(result?.shadowedSeqs.length, 'compaction must replace history');
@@ -254,6 +261,7 @@ const scenarios = {
   'cancel at turn/end without pending input': { end: agent => cancel(agent, true) },
   'cancel in turn/end microtask': { queue: true, end: agent => queueMicrotask(() => cancel(agent, true)) },
   'steer in turn/end microtask': { end: agent => queueMicrotask(() => agent.steer(user('B'))) },
+  'wake queued steer after turn end': { end: agent => queueMicrotask(() => agent.steer(user('B'))), wake: true, calls: 2 },
   'queued model switch in step/end microtask': { queue: true, microtask: switchModel, calls: 2 },
   'retry then cancel at turn/end': { retry: true, queue: true, end: agent => cancel(agent, true), calls: 3 },
 };
@@ -266,6 +274,7 @@ for (const [name, scenario] of Object.entries(scenarios)) {
     const expected = await observe(Official, scenario);
     assert.equal(expected.ends[0], scenario.reason ?? 'completed', 'official turn outcome');
     assert.equal(expected.requests.length, scenario.calls ?? 1, 'official request count');
+    if (scenario.retry) assert.equal(expected.trace.filter(item => item === 'beforeResend').length, 1);
     if (scenario.tool) assert.equal(expected.trace.includes('ping'), !scenario.policy);
     if (scenario.context) assert.match(JSON.stringify(expected.requests.at(-1)), /tool context/);
     const actual = await observe(Hybrid, scenario);

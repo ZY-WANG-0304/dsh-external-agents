@@ -1,6 +1,6 @@
 {
   "name": "dsh-external-session-import",
-  "version": "0.3.0-rc.1",
+  "version": "0.4.0-alpha.1",
   "type": "module",
   "description": "External session import subplugin for the dsh-external-agents bundle",
   "license": "MIT",
@@ -41,17 +41,17 @@
     "access": "public"
   },
   "peerDependencies": {
-    "dsh-hybrid-agent-loop": "0.3.0-rc.1",
-    "@deepseek-ai/cordis": "~4.2.0",
-    "@deepseek-ai/dsh-session-persistence-jsonl": ">=0.3.0-rc.1 <0.4.0",
-    "@deepseek-ai/dsh-agent": ">=0.3.0-rc.1 <0.4.0",
-    "@deepseek-ai/dsh-llm": ">=0.3.0-rc.1 <0.4.0",
-    "@deepseek-ai/dsh-session-data": ">=0.3.0-rc.1 <0.4.0",
-    "@deepseek-ai/dsh-session-store": ">=0.3.0-rc.1 <0.4.0",
-    "@deepseek-ai/dsh-session": ">=0.3.0-rc.1 <0.4.0"
+    "dsh-hybrid-agent-loop": "0.4.0-alpha.1",
+    "@deepseek-ai/cordis": "~4.3.0",
+    "@deepseek-ai/dsh-session-persistence-jsonl": ">=0.4.0-rc.1 <0.5.0-0",
+    "@deepseek-ai/dsh-agent": ">=0.4.0-rc.1 <0.5.0-0",
+    "@deepseek-ai/dsh-llm": ">=0.4.0-rc.1 <0.5.0-0",
+    "@deepseek-ai/dsh-session-data": ">=0.4.0-rc.1 <0.5.0-0",
+    "@deepseek-ai/dsh-session-store": ">=0.4.0-rc.1 <0.5.0-0",
+    "@deepseek-ai/dsh-session": ">=0.4.0-rc.1 <0.5.0-0"
   },
   "peerDependenciesMeta": {
     "@deepseek-ai/dsh-session-persistence-jsonl": { "optional": true }
   },
-  "engines": { "node": "^22.13.0 || >=23.5.0", "dsh": ">=0.3.0-rc.1 <0.4.0" }
+  "engines": { "node": "^24.22.3 || >=26.13.1", "dsh": ">=0.4.0-rc.1 <0.5.0-0" }
 }

@@ -19,6 +19,6 @@
     "test:packed": "sh scripts/test-packed.sh"
   },
   "engines": {
-    "node": ">=22"
+    "node": "^24.22.3 || >=26.13.1"
   }
 }

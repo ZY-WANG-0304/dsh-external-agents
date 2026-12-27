@@ -1154,8 +1154,7 @@ test('restore recovers a claim interrupted before step/start exactly once', asyn
   assert.deepEqual(resumed.agent.inbox.nextTurn.map(m => m.id), [message.id]);
   resumed.agent.inbox.remove(message.id);
   await resumed.dispose();
-  const reopened = await ctx.sessionData.open(id, { mode: 'write' });
-  const restored = await ctx.agents.createFromData(reopened, { mode: 'restore' });
+  const restored = await ctx.agents.resume({ resumeSessionId: id });
   assert.equal(restored.agent.inbox.hasPending, false);
   await restored.dispose();
 });

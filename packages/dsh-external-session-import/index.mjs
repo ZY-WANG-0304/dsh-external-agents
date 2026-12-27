@@ -646,8 +646,13 @@ export function apply(ctx) {
     return next();
   });
 
+  function mainDirectory(workspace) {
+    return ctx.get('workspaceRegistry').environments.mainDirectory(workspace.defaultEnvironmentId);
+  }
+
   async function importSession(source, sessionId, workspace, signal, project, origin) {
-    const outcome = await ensureSession(source, sessionId, workspace?.path ?? project?.path, signal, origin);
+    const destination = workspace ? mainDirectory(workspace) : project?.path;
+    const outcome = await ensureSession(source, sessionId, destination, signal, origin);
     if (!workspace && !project) return outcome;
     signal.throwIfAborted();
     if (outcome.existing) {
@@ -656,7 +661,7 @@ export function apply(ctx) {
         const statEntry = await ctx.sessionPersistence.stat?.(outcome.sessionId).catch(() => null);
         existingCwd = await localDirectory(statEntry?.header?.meta?.cwd ?? statEntry?.meta?.cwd);
       }
-      if (existingCwd && existingCwd !== (workspace?.path ?? project.path)) {
+      if (existingCwd && existingCwd !== destination) {
         throw new ImportError(400, 'The session working directory differs from the workspace path.', 'workspace-mismatch');
       }
     }
@@ -760,7 +765,6 @@ export function apply(ctx) {
         ? await ctx.sessionData.open(target, { mode: 'write', signal })
         : await ctx.sessionData.create(target, meta, { seed, signal });
       const handle = await ctx.agents.createFromData(data, {
-        mode: 'create',
         agentOptions,
         signal,
         async setup(agentCtx, agent) {
@@ -829,7 +833,7 @@ export function apply(ctx) {
 
     register('/sources', 'GET', () => ({ sources: ctx.externalAgents.listSessionImporters() }));
     register('/workspaces', 'GET', () => ({
-      workspaces: ctx.get('workspaceRegistry')?.list().map(({ id, title, path }) => ({ id, title, path })) ?? [],
+      workspaces: ctx.get('workspaceRegistry')?.list().map(w => ({ id: w.id, title: w.title, path: mainDirectory(w) })) ?? [],
     }));
     const catalogs = new Map();
     let treeCache;
@@ -956,7 +960,7 @@ export function apply(ctx) {
       if (!entry) {
         if (params.get('resume') === '1') throw new ImportError(410, 'Scan expired. Reopen the import dialog.');
         if (catalogs.size >= 64) throw new ImportError(429, 'Too many open scans');
-        const registered = new Set(ctx.get('workspaceRegistry')?.list().map(w => w.path));
+        const registered = new Set(ctx.get('workspaceRegistry')?.list().map(mainDirectory));
         const boundaries = [...registered];
         const workspace = workspaceId === null ? null : ctx.get('workspaceRegistry')?.get(workspaceId);
         if (workspaceId !== null && !workspace) throw new ImportError(404, 'The destination workspace is unavailable.');
@@ -966,7 +970,7 @@ export function apply(ctx) {
           const path = await localDirectory(p.path);
           if (!path && typeof p.path === 'string' && isAbsolute(p.path)) plans.set(p.path, { missing:true, target:p.path, candidates:[] });
           if (path && !plans.has(path)) plans.set(path, await groupingFor(path, boundaries, source.signal));
-          if (workspace && plans.get(path)?.target !== workspace.path) return null;
+          if (workspace && plans.get(path)?.target !== mainDirectory(workspace)) return null;
           const pick = targetPicks.get(plans.get(path)?.target);
           return { ...p, path: path || p.path || p.id, invalid: !path, existing: registered.has(path),
             initialPick: inheritedPick(pick, path) };
@@ -1003,7 +1007,7 @@ export function apply(ctx) {
       const params = new URL(request.url).searchParams;
       const { source, signal } = resolveSource(params.get('source'), request);
       const projects = await source.importer.listProjects({ signal });
-      const registeredPaths = new Set(ctx.get('workspaceRegistry')?.list().map(({ path }) => path));
+      const registeredPaths = new Set(ctx.get('workspaceRegistry')?.list().map(mainDirectory));
       const items = await Promise.all(projects.map(async (project) => {
         const canonical = await localDirectory(project.path);
         return {
@@ -1060,11 +1064,13 @@ export function apply(ctx) {
         const changed = () => new ImportError(409, 'Project changed. Reopen the import dialog.', 'project-changed');
         if (!plan || !target || await localDirectory(target) !== target) throw changed();
         if (plan.missing ? actual || !body.manual || !body.workspaceId : actual !== path) throw changed();
-        const workspace = await registry.resolveByPath(target);
-        if (body.workspaceId && workspace?.id !== body.workspaceId) throw changed();
+        // Different 0.4 workspaces may share a main directory. Preserve an explicit selection.
+        const selectedId = body.workspaceId ?? entry.workspaceId;
+        const workspace = selectedId ? registry.get(selectedId) : await registry.resolveByPath(target);
+        if (selectedId && (!workspace || mainDirectory(workspace) !== target)) throw changed();
         if (target !== path && !plan.missing) {
-          const boundaries = registry.list().filter(w => entry.created?.get(w.path) !== w.id);
-          const fresh = await groupingFor(path, boundaries.map(w => w.path), signal);
+          const boundaries = registry.list().filter(w => entry.created?.get(mainDirectory(w)) !== w.id);
+          const fresh = await groupingFor(path, boundaries.map(mainDirectory), signal);
           if (fresh.root !== plan.root || fresh.main !== plan.main) throw changed();
           if (!body.manual && (target !== plan.target || fresh.target !== target)) throw changed();
           if (body.manual && !workspace && !fresh.candidates.includes(target)) throw changed();

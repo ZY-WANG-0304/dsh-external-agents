@@ -12,7 +12,7 @@ Ask a local CLI to edit code, switch agents in the same conversation, and review
 
 [![npm version](https://img.shields.io/npm/v/dsh-external-agents?color=4d6bfe&label=npm)](https://www.npmjs.com/package/dsh-external-agents)
 [![license](https://img.shields.io/github/license/ZY-WANG-0304/dsh-external-agents?color=22c55e)](./LICENSE)
-[![DSH](https://img.shields.io/badge/DeepSeek%20Harness-0.3.x-111827)](https://github.com/deepseek-ai/deepseek-harness#run-from-npm)
+[![DSH](https://img.shields.io/badge/DeepSeek%20Harness-0.4.x-111827)](https://github.com/deepseek-ai/deepseek-harness#run-from-npm)
 [![Node.js](https://img.shields.io/badge/node-%3E%3D22-339933)](https://nodejs.org/)
 
 [In Action](#in-action) · [Quick Start](#quick-start) · [Version Matrix & Installation](#version-matrix--installation) · [Pairing with T3 Inbox](#pairing-with-t3-inbox) · [User Guide](./docs/usage.md) · [Build a Driver](./docs/build-a-driver.md)
@@ -45,6 +45,10 @@ Agents can call DSH skills and plugin tools through `dsh_host`. Here, Codex asks
   <img src="./docs/images/host-bridge-approval.png" alt="Codex calls the DSH plugin manager and DSH presents a native approval card" width="820" />
 </p>
 
+## 0.4.0-alpha.1 (development)
+
+Targets DSH 0.4.0-rc.1. The Hybrid Loop uses the unified Agent factory and request completion hook. Session import reads each workspace’s default environment.
+
 ## What's New in 0.3.0-rc.1
 
 The first release candidate adds per-preset bridge controls, native skill and MCP delivery, and budgeted context handoff.
@@ -75,7 +79,7 @@ Open **Harness Bridge** in the composer to preview host context and choose which
 
 ## Quick Start
 
-`main` targets DSH 0.3.x. For DSH 0.2.x, see [`release/0.2.x`](https://github.com/ZY-WANG-0304/dsh-external-agents/tree/release/0.2.x).
+This development branch targets DSH 0.4.x and is unpublished. `main` targets DSH 0.3.x. For DSH 0.2.x, see [`release/0.2.x`](https://github.com/ZY-WANG-0304/dsh-external-agents/tree/release/0.2.x).
 
 This branch supports native session forks. When you switch engines or a native fork is unavailable, the plugin transfers context within a token budget (default cap: 16,000 tokens, adjustable in External Agents settings). With the history tool enabled, agents can retrieve earlier messages on demand.
 
@@ -91,6 +95,7 @@ Each DSH `0.x` minor line pairs with a matching `dsh-external-agents` series. Ma
 
 | DeepSeek Harness | Package series | npm dist-tag | Branch | Install spec |
 | --- | --- | --- | --- | --- |
+| `0.4.x` (`>=0.4.0-rc.1 <0.5.0-0`) | `0.4.0-alpha.1` | — | `release/0.4.x` | [Local development build](./docs/development.md) |
 | `0.3.x` (`>=0.3.0-rc.1 <0.4.0`, tested on `0.3.0-rc.5`) | `0.3.x` (current: `0.3.0-rc.1`) | `next` | `main` (`release/0.3.x`) | `dsh-external-agents@next` or `dsh-external-agents@0.3.0-rc.1` |
 | `0.2.x` (`>=0.2.2-rc.3 <0.3.0`) | `0.2.x` (current: `0.2.2`) | `latest` | [`release/0.2.x`](https://github.com/ZY-WANG-0304/dsh-external-agents/tree/release/0.2.x) | `dsh-external-agents@latest` or `dsh-external-agents@0.2.2` |
 
