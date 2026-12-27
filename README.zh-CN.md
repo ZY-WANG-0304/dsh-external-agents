@@ -91,7 +91,7 @@ DeepSeek Harness 每个 `0.x` 次版本系列都对应一条独立的 `dsh-exter
 
 | DeepSeek Harness 版本 | 插件系列 | npm dist-tag | 对应分支 | 安装标识 |
 | --- | --- | --- | --- | --- |
-| `0.3.x`（`>=0.3.0-rc.1 <0.4.0`，已验证 `0.3.0-rc.5`） | `0.3.x`（当前：`0.3.0-rc.1`） | `next` | `main`（`release/0.3.x`） | `dsh-external-agents@next` 或 `dsh-external-agents@0.3.0-rc.1` |
+| `0.3.x`（`>=0.3.0-rc.1 <0.4.0-0`，已验证 `0.3.0-rc.5`） | `0.3.x`（当前：`0.3.0-rc.1`） | `next` | `main`（`release/0.3.x`） | `dsh-external-agents@next` 或 `dsh-external-agents@0.3.0-rc.1` |
 | `0.2.x`（`>=0.2.2-rc.3 <0.3.0`） | `0.2.x`（当前：`0.2.2`） | `latest` | [`release/0.2.x`](https://github.com/ZY-WANG-0304/dsh-external-agents/tree/release/0.2.x) | `dsh-external-agents@latest` 或 `dsh-external-agents@0.2.2` |
 
 ### 在 DSH 插件页安装

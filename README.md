@@ -91,7 +91,7 @@ Each DSH `0.x` minor line pairs with a matching `dsh-external-agents` series. Ma
 
 | DeepSeek Harness | Package series | npm dist-tag | Branch | Install spec |
 | --- | --- | --- | --- | --- |
-| `0.3.x` (`>=0.3.0-rc.1 <0.4.0`, tested on `0.3.0-rc.5`) | `0.3.x` (current: `0.3.0-rc.1`) | `next` | `main` (`release/0.3.x`) | `dsh-external-agents@next` or `dsh-external-agents@0.3.0-rc.1` |
+| `0.3.x` (`>=0.3.0-rc.1 <0.4.0-0`, tested on `0.3.0-rc.5`) | `0.3.x` (current: `0.3.0-rc.1`) | `next` | `main` (`release/0.3.x`) | `dsh-external-agents@next` or `dsh-external-agents@0.3.0-rc.1` |
 | `0.2.x` (`>=0.2.2-rc.3 <0.3.0`) | `0.2.x` (current: `0.2.2`) | `latest` | [`release/0.2.x`](https://github.com/ZY-WANG-0304/dsh-external-agents/tree/release/0.2.x) | `dsh-external-agents@latest` or `dsh-external-agents@0.2.2` |
 
 ### Install in DSH Plugins UI

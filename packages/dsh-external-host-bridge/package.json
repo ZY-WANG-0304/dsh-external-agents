@@ -55,14 +55,14 @@
   "peerDependencies": {
     "dsh-hybrid-agent-loop": "0.3.0-rc.1",
     "@deepseek-ai/cordis": "^4.1.0",
-    "@deepseek-ai/dsh-llm": ">=0.3.0-rc.1 <0.4.0",
-    "@deepseek-ai/dsh-session-store": ">=0.3.0-rc.1 <0.4.0",
-    "@deepseek-ai/dsh-system-prompt": ">=0.3.0-rc.1 <0.4.0",
-    "@deepseek-ai/dsh-tools": ">=0.3.0-rc.1 <0.4.0",
+    "@deepseek-ai/dsh-llm": ">=0.3.0-rc.1 <0.4.0-0",
+    "@deepseek-ai/dsh-session-store": ">=0.3.0-rc.1 <0.4.0-0",
+    "@deepseek-ai/dsh-system-prompt": ">=0.3.0-rc.1 <0.4.0-0",
+    "@deepseek-ai/dsh-tools": ">=0.3.0-rc.1 <0.4.0-0",
     "@deepseek-ai/schemastery": "^3.19.0"
   },
   "engines": {
     "node": ">=22",
-    "dsh": ">=0.3.0-rc.1 <0.4.0"
+    "dsh": ">=0.3.0-rc.1 <0.4.0-0"
   }
 }
