@@ -45,6 +45,10 @@
   <img src="./docs/images/host-bridge-approval.png" alt="Codex 调用 DSH 插件管理器时显示的审批卡片" width="820" />
 </p>
 
+## 0.2.2 修复
+
+暂停工具、技能或 MCP 不会清空已选项。搜索时，分组开关仅操作匹配项。旧配置保留原有选择，新团队工具仍默认关闭。
+
 ## 0.2.1 新功能
 
 ### 调整智能体顺序，识别回复来源
@@ -81,7 +85,7 @@
 
 ## 快速开始
 
-1. 安装 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness#run-from-npm) `0.2.2-rc.3` 或更高版本，并登录本地命令行工具（`codex`、`claude` 或 `agy`）。
+1. 安装 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness#run-from-npm) `0.2.2-rc.3` 或同一 0.2.x 系列的更新版本，并登录本地命令行工具（`codex`、`claude` 或 `agy`）。
 2. 在**插件**中安装并启用 `dsh-external-agents`，然后重启当前 DSH Profile。
 3. 打开工作区，在模型选择器旁选择引擎。
 

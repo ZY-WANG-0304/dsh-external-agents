@@ -45,6 +45,10 @@ Agents can call DSH skills and plugin tools through `dsh_host`. Here, Codex asks
   <img src="./docs/images/host-bridge-approval.png" alt="Codex calls the DSH plugin manager and DSH presents a native approval card" width="820" />
 </p>
 
+## Fixes in 0.2.2
+
+Pausing Tools, Skills or MCP preserves item preferences. Group switches affect only search matches. Legacy lists keep existing choices and leave new team tools disabled by default.
+
 ## What's New in 0.2.1
 
 ### Manage Agents and Identify Replies
@@ -81,7 +85,7 @@ Open **Harness Bridge** in the composer to search across context, skills, MCP se
 
 ## Quick Start
 
-1. Install [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness#run-from-npm) `0.2.2-rc.3` or later and sign in to a local CLI (`codex`, `claude`, or `agy`).
+1. Install [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness#run-from-npm) `0.2.2-rc.3` or later in the 0.2.x line and sign in to a local CLI (`codex`, `claude`, or `agy`).
 2. Install and enable `dsh-external-agents` in **Plugins**, then restart your DSH profile.
 3. Open a workspace and choose an engine beside the model picker.
 
