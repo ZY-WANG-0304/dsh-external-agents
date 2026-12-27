@@ -32,6 +32,8 @@ import {
 import {
   buildBridgedToolCatalog,
   collectDefaultDisabledTools,
+  DEFAULT_DISABLED_TOOLS,
+  isDefaultDisabledTool,
   formatDshToolResultForMcp,
   matchesAnyToolPattern,
 } from './tool-filter.mjs';
@@ -518,6 +520,7 @@ export class ExternalHostBridgeService extends Service {
       disabledSkills: normalizeDisabledTools(raw.disabledSkills),
       disabledMcpServers: normalizeDisabledTools(raw.disabledMcpServers),
       disabledTools: normalizeDisabledTools(raw.disabledTools),
+      legacyDynamicDefaults: raw.legacyDynamicDefaults === true,
     };
   }
 
@@ -544,7 +547,8 @@ export class ExternalHostBridgeService extends Service {
       ? collectDefaultDisabledTools(allCandidateToolNames)
       : allCandidateToolNames.length === 0
         ? providerDefaults.disabledTools
-        : normalizeDisabledTools(allCandidateToolNames.filter(name => matchesAnyToolPattern(name, providerDefaults.disabledTools)));
+        : normalizeDisabledTools(allCandidateToolNames.filter(name => matchesAnyToolPattern(name, providerDefaults.disabledTools)
+          || (providerDefaults.legacyDynamicDefaults && !DEFAULT_DISABLED_TOOLS.includes(name) && isDefaultDisabledTool(name))));
     return {
       state: Object.freeze({
         hostContext: providerDefaults?.hostContext ?? true,

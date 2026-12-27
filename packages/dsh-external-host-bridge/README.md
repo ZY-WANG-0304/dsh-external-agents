@@ -16,6 +16,12 @@ When an external engine (`Codex`, `Claude Code`, `Antigravity`, or a third-party
 | `minimal` | Skipped (zero MCP server overhead) | Skipped |
 | Custom presets | Dynamically bridges visible tools & non-default preset persona/plugin sections | Injected |
 
+Version 1 and unversioned provider/preset tool lists keep their original
+fixed tool choices and continue to disable newly discovered `team_task_*`
+tools. Migration happens in memory until the next settings write. Replacing
+a list explicitly uses the new semantics: `[]` disables no tools. Resetting a
+preset restores the provider's policy. Session records are not rewritten.
+
 ## Provider-native capabilities
 
 DSH's model-facing mechanisms are tools and skills. The bridge follows that split:

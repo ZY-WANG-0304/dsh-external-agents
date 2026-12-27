@@ -1077,6 +1077,42 @@ async function queryMcpStdio(serverConfig, call) {
   }
 }
 
+test('legacy provider and preset lists keep dynamic defaults until explicitly replaced', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'bridge-upgrade-'));
+  const { ctx } = await bootTestHarness(root, join(root, 'sessions'));
+  t.after(async () => { await ctx.fiber.dispose(); rmSync(root, { recursive: true, force: true }); });
+  const registry = ctx.externalAgents;
+  registry.configFilePath = join(root, 'providers.json');
+  registerMockBuiltinDrivers(ctx, () => {});
+  const parent = { model: { current: () => ({ provider: 'local-codex' }) } };
+  const disabled = preset => ctx.externalHostBridge.resolveEffectiveSessionState('upgrade', parent, undefined,
+    ['team_task_future', 'team_task_get', 'web_search'], preset).state.disabledTools;
+  const update = patch => registry.updateDriverConfig('codex', patch);
+  const oldList = registry.getBridgeDefaults('local-codex').disabledTools.filter(name => !['team_task_*', 'web_search'].includes(name));
+  writeFileSync(registry.configFilePath, JSON.stringify({ version: 1, providers: { codex: {
+    bridgeDisabledTools: oldList, bridgeByPreset: { standard: { disabledTools: [] } },
+  } } }));
+  update({ bridgeHistoryRecall: false });
+  assert.deepEqual(disabled('chat'), ['team_task_future', 'team_task_get']);
+  assert.deepEqual(disabled('standard'), ['team_task_future']);
+  update({ bridgeByPreset: { standard: { tools: true } } });
+  assert.deepEqual(disabled('standard'), ['team_task_future']);
+  update({ bridgeByPreset: { standard: { disabledTools: [] } } });
+  update({ bridgeHistoryRecall: true });
+  assert.deepEqual(disabled('standard'), []);
+  assert.deepEqual(disabled('chat'), ['team_task_future', 'team_task_get']);
+  update({ bridgeByPreset: { standard: null }, bridgeDisabledTools: [] });
+  update({ bridgeHistoryRecall: false });
+  assert.deepEqual(disabled('standard'), []);
+  writeFileSync(registry.configFilePath, JSON.stringify({ providers: { codex: { bridgeDisabledTools: [] } } }));
+  update({ bridgeByPreset: { standard: { disabledTools: [] } } });
+  update({ bridgeHistoryRecall: true });
+  assert.deepEqual(disabled('chat'), ['team_task_future']);
+  assert.deepEqual(disabled('standard'), []);
+  update({ bridgeByPreset: { standard: null } });
+  assert.deepEqual(disabled('standard'), ['team_task_future']);
+});
+
 test('sparse bridge inheritance survives provider edits, JSONL reload and reset without reinterpreting legacy snapshots', async t => {
   const root = mkdtempSync(join(tmpdir(), 'bridge-sparse-'));
   const { ctx } = await bootTestHarness(root, join(root, 'sessions'));

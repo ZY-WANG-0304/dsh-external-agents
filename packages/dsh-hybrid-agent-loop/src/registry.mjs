@@ -50,7 +50,7 @@ const DEFAULT_REFRESH_COOLDOWN_MS = 8000;
 const MAX_DISCOVERY_INFLIGHT_MS = 15000;
 const MAX_ICON_PAYLOAD_BYTES = 64 * 1024;
 const SAFE_RASTER_DATA_URL_RE = /^data:image\/(?:png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$/i;
-const CONFIG_SCHEMA_VERSION = 1;
+const CONFIG_SCHEMA_VERSION = 2;
 const CONFIG_FILE_NAME = 'external-agents.json';
 
 /**
@@ -136,7 +136,8 @@ function normalizePresetBridgeOverride(raw, fallbackBase = DEFAULT_BRIDGE_DEFAUL
     const list = normalizeStringList(raw[key]);
     const baseList = Array.isArray(fallbackBase[key]) ? fallbackBase[key] : [];
     const same = list.length === baseList.length && list.every((v, i) => v === baseList[i]);
-    if (!same) {
+    if (key === 'disabledTools' && raw.legacyDynamicDefaults === true) out.legacyDynamicDefaults = true;
+    if (!same || (key === 'disabledTools' && Boolean(out.legacyDynamicDefaults) !== Boolean(fallbackBase.legacyDynamicDefaults))) {
       out[key] = list;
     }
   }
@@ -191,6 +192,9 @@ function normalizeProviderOverride(raw) {
     }
   }
   const baseDefaults = {};
+  if (entry.bridgeDisabledTools && raw.legacyDynamicDefaults === true) {
+    entry.legacyDynamicDefaults = baseDefaults.legacyDynamicDefaults = true;
+  }
   for (const [field, key] of Object.entries(BRIDGE_OVERRIDE_FIELDS)) {
     baseDefaults[key] = typeof entry[field] === 'boolean' ? entry[field] : DEFAULT_BRIDGE_DEFAULTS[key];
   }
@@ -241,6 +245,14 @@ function normalizeHandoffSettings(raw) {
   return { maxTokens };
 }
 
+function upgradeLegacyToolList(entry, key) {
+  const list = entry?.[key];
+  if (!Array.isArray(list) || list.includes('team_task_*')) return;
+  const fixedTasks = DEFAULT_DISABLED_TOOLS.filter(name => name.startsWith('team_task_') && name !== 'team_task_*');
+  if (fixedTasks.every(name => list.includes(name)) && list.length < 512) list.push('team_task_*');
+  else entry.legacyDynamicDefaults = true;
+}
+
 function readPersistedConfig(filePath) {
   const defaults = {
     providers: {},
@@ -256,6 +268,12 @@ function readPersistedConfig(filePath) {
     const providers = {};
     for (const [driverId, rawEntry] of Object.entries(rawProviders)) {
       if (typeof driverId !== 'string' || !driverId.trim()) continue;
+      if ((parsed.version ?? 1) === 1) {
+        upgradeLegacyToolList(rawEntry, 'bridgeDisabledTools');
+        for (const preset of Object.values(rawEntry?.bridgeByPreset ?? rawEntry?.byPreset ?? {})) {
+          upgradeLegacyToolList(preset, 'disabledTools');
+        }
+      }
       const normalized = normalizeProviderOverride(rawEntry);
       if (Object.keys(normalized).length > 0) {
         providers[driverId.trim()] = normalized;
@@ -1213,7 +1231,13 @@ export class ExternalAgentsService extends Service {
    */
   getBridgeDefaults(providerId, presetId) {
     if (typeof providerId !== 'string' || !providerId) return undefined;
-    return this.driversByProvider.get(providerId)?.effectiveBridgeDefaults(presetId);
+    const record = this.driversByProvider.get(providerId);
+    if (!record) return undefined;
+    const defaults = record.effectiveBridgeDefaults(presetId);
+    const preset = record.override.bridgeByPreset?.[presetId];
+    const source = Array.isArray(preset?.disabledTools) ? preset : record.override;
+    if (source.legacyDynamicDefaults) defaults.legacyDynamicDefaults = true;
+    return defaults;
   }
 
   /**
@@ -1345,6 +1369,7 @@ export class ExternalAgentsService extends Service {
       }
       for (const field of Object.keys(BRIDGE_LIST_OVERRIDE_FIELDS)) {
         if (!Array.isArray(patch[field])) continue;
+        if (field === 'bridgeDisabledTools') delete current.legacyDynamicDefaults;
         const normalized = normalizeStringList(patch[field]);
         const key = BRIDGE_LIST_OVERRIDE_FIELDS[field];
         const defaultList = DEFAULT_BRIDGE_DEFAULTS[key] || [];
@@ -1353,7 +1378,7 @@ export class ExternalAgentsService extends Service {
         else current[field] = normalized;
       }
       if (patch.bridgeByPreset && typeof patch.bridgeByPreset === 'object' && !Array.isArray(patch.bridgeByPreset)) {
-        const baseDefaults = {};
+        const baseDefaults = { legacyDynamicDefaults: current.legacyDynamicDefaults };
         for (const [field, key] of Object.entries(BRIDGE_OVERRIDE_FIELDS)) {
           baseDefaults[key] = typeof current[field] === 'boolean' ? current[field] : DEFAULT_BRIDGE_DEFAULTS[key];
         }
@@ -1369,6 +1394,7 @@ export class ExternalAgentsService extends Service {
             continue;
           }
           const merged = { ...(nextByPreset[presetId] || {}), ...entry };
+          if ('disabledTools' in entry) delete merged.legacyDynamicDefaults;
           for (const [k, v] of Object.entries(entry)) {
             if (v === null) delete merged[k];
           }
