@@ -12,6 +12,24 @@
 | [`dsh-external-session-import`](../packages/dsh-external-session-import) | Shared import workflow and sidebar UI for registered providers |
 | [`dsh-external-host-bridge`](../packages/dsh-external-host-bridge) | `dsh_host` host-tool bridge, native skills/MCP delivery, `<dsh-host-environment>` context & preset status hint UI |
 
+## Stable release record — 2026-12-27
+
+`dsh-external-agents@0.2.2` (`latest`, `dd5f8bb`) passed 44 unit and 22
+integration checks with the DSH `0.2.2-rc.3` desktop runtime for integration.
+Two additional post-release checks passed: base app boot and Web PTC/host
+bridge/session import. They used scripted drivers, not live model calls.
+
+To repeat the smoke checks, install `dsh-external-agents@0.2.2` with
+`npm install --ignore-scripts --legacy-peer-deps` in an empty directory.
+Verify all five versions and SHA-512 integrities against the release archives.
+Use `npm ci` with this lockfile in isolated test profiles instead of linking
+source packages. Use the desktop loader for DSH runtime dependencies only.
+
+The migration reserves space for the wildcard and four fixed task exceptions
+within the 512-item limit. If more than 507 ordinary entries remain after
+compaction, `legacyDynamicDefaults` preserves the old dynamic defaults.
+This is a same-line migration, not a migration to the separate 0.3.x profile.
+
 ## Local Development & Testing
 
 To try the current checkout, create a separate DSH profile, stop it, and run the following from the repository root. Replace the example path with that profile’s directory, then restart the profile to load all five packages.
