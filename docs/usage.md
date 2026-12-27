@@ -5,7 +5,7 @@
 ## Install the bundle
 
 ### Prerequisites
-- **DeepSeek Harness** `>=0.3.0-rc.1 <0.4.0` (Node.js `^22.13.0 || >=23.5.0`)
+- **DeepSeek Harness** `>=0.3.0-rc.1 <0.4.0-0` (Node.js `^22.13.0 || >=23.5.0`)
 - For session import, install Git for automatic worktree detection.
 - At least one local CLI installed and signed in: `codex`, `claude`, or `agy`
 
