@@ -1067,8 +1067,12 @@ rl.on('line', (line) => {
     chmodSync(fakeAgy, 0o755);
 
     const agyDriver = createAntigravityDriver({ binaryPath: fakeAgy });
+    const setupEvents = [];
     await assert.rejects(agyDriver.startTurn({ cwd: tempDir, prompt: 'probe', externalSessionId: 'old',
-      env: { FAKE_AGY_NO_LOAD: '1' } }, { emit() {} }).done, { code: 'EXTERNAL_RESUME_UNAVAILABLE' });
+      mcpServers: { demo: { transport: 'streamable-http', url: 'http://localhost/demo' } },
+      env: { FAKE_AGY_NO_LOAD: '1', FAKE_AGY_LEGACY: '1' } }, { emit: event => setupEvents.push(event) }).done,
+    { code: 'EXTERNAL_RESUME_UNAVAILABLE' });
+    assert.deepEqual(setupEvents.map(event => [event.type, event.phase]), [['notice', 'preparation']]);
     let agyPlanOut = '';
     const agyUsage = [];
     await checkDriverTurn(agyDriver,
@@ -5331,6 +5335,8 @@ rl.on('line', (line) => {
   calls.push({ method: msg.method, params: msg.params });
   if (msg.method === 'initialize') {
     process.stdout.write(JSON.stringify({ id: msg.id, result: {} }) + '\\n');
+  } else if (msg.method === 'skills/extraRoots/set') {
+    process.stdout.write(JSON.stringify({ id: msg.id, error: { code: -32601, message: 'unsupported' } }) + '\\n');
   } else if (msg.method === 'thread/fork') {
     process.stdout.write(JSON.stringify({ id: msg.id, result: { thread: { id: 'codex-forked-99' } } }) + '\\n');
   } else if (msg.method === 'thread/resume') {
@@ -5350,8 +5356,11 @@ rl.on('line', (line) => {
     assert.equal(codexDriver.capabilities.fork, true);
     assert.equal(codexDriver.capabilities.forkAtTurn, true);
     for (const externalSessionId of ['missing', 'denied']) {
-      await assert.rejects(codexDriver.startTurn({ cwd: root, externalSessionId, prompt: 'probe' }, { emit() {} }).done,
+      const notices = [];
+      await assert.rejects(codexDriver.startTurn({ cwd: root, externalSessionId, prompt: 'probe',
+        skills: [{ name: 'guide', content: 'Test guide', description: 'Guide' }] }, { emit: event => notices.push(event) }).done,
         error => externalSessionId === 'missing' ? error.code === 'EXTERNAL_RESUME_UNAVAILABLE' : error.message === 'permission denied');
+      assert.deepEqual(notices.map(event => [event.type, event.phase]), [['notice', 'preparation']]);
     }
     const codexEvents = [];
     await codexDriver.startTurn(

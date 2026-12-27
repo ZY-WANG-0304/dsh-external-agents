@@ -342,7 +342,7 @@ export function createAntigravityDriver(options = {}) {
               if (info?.agentCapabilities?.mcpCapabilities?.http === true) {
                 mcpServers.push({ name, type: 'http', url: server.url,
                   headers: Object.entries(server.headers ?? {}).map(([name, value]) => ({ name, value })) });
-              } else sink.emit({ type: 'notice', text: 'Antigravity did not negotiate HTTP MCP support.' });
+              } else sink.emit({ type: 'notice', phase: 'preparation', text: 'Antigravity did not negotiate HTTP MCP support.' });
               continue;
             }
             mcpServers.push({ name, command: server.command, args: server.args ?? [],

@@ -276,7 +276,8 @@ alone does not establish that a call targets the authenticated host bridge.
 
 If the CLI explicitly cannot restore a thread **before** submitting the user
 request, reject with `error.code = 'EXTERNAL_RESUME_UNAVAILABLE'`. This is a
-promise that no work began. Emit no events (including `session_bound`) first.
+promise that no work began. Emit no events (including `session_bound`) first
+except for preparation notices as described below.
 The runtime may try once on a fresh thread with the visible DSH history, not
 just the incremental update. Never silently create an empty thread with only
 the incremental prompt. Timeout, permission denial, ambiguous disconnect and
@@ -288,6 +289,12 @@ including ambiguous CLI exits, never authorize resubmission. Tool dispatch,
 approval, live delivery, a turn ID or output preclude fallback. An eligible
 fallback gets a fresh sink, signal and contributor scope; the current request
 is excluded from its history. Never submit it on the parent thread.
+
+For both paths, a pre-submission capability diagnostic may use
+`{ type: 'notice', phase: 'preparation', text }` without a turn ID. It remains
+visible but does not count as execution or erase prior execution evidence.
+Unmarked notices, including API retries, still block fallback. Never mark a
+notice as preparation if submission may have occurred.
 
 Session/turn binding events identify the thread, not successful delivery.
 The host retains the last confirmed sequence until completion. Unconfirmed
@@ -315,7 +322,7 @@ Emit structured events as the CLI streams output:
 | `reasoning_delta` | `{ type: 'reasoning_delta', text: string }` | Stream reasoning / thought text. |
 | `activity` | `{ type: 'activity', id: string, kind: 'tool' \| 'command' \| 'file' \| 'search' \| 'mcp' \| 'other', toolName?: string, activityStatus: 'running' \| 'completed' \| 'failed' \| 'declined' \| 'interrupted', detail?: string, arguments?: unknown, isError?: boolean }` | Render native DSH tool/activity cards. |
 | `usage` | `{ type: 'usage', inputTokens?: number, outputTokens?: number, cacheReadTokens?: number, cacheWriteTokens?: number, contextWindow?: number }` | Report cumulative counters for this invocation, not deltas. Input excludes both cache buckets. Omit unknown counters. The latest value per counter is settled once. A positive window size alone updates request context without reporting token consumption. |
-| `notice` | `{ type: 'notice', text: string }` | Show a progress notice. |
+| `notice` | `{ type: 'notice', text: string, phase?: 'preparation' }` | Show a progress notice. |
 
 Session, turn and activity IDs must be nonblank strings. Invalid IDs are ignored.
 Activity IDs must be unique within an invocation. The first terminal event

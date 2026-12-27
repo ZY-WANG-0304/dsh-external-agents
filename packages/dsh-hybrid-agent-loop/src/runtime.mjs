@@ -4,6 +4,12 @@ import { liveSteering } from './live-steer.mjs';
 const DRIVER_CANCEL_GRACE_MS = 15_000;
 const HOST_CLEANUP_GRACE_MS = 15_000;
 
+function indicatesExecution(event, mode) {
+  if (event.turnId) return true;
+  if (event.type === 'notice' && event.phase === 'preparation') return false;
+  return mode === 'resume' || event.type !== 'session_bound';
+}
+
 function hostCleanupGrace(signal, holdHostWork, warn) {
   const deadline = Promise.withResolvers();
   const expired = Symbol('host cleanup expired');
@@ -165,7 +171,7 @@ export async function runInvocation(prepare, reprepared = false) {
     const makeSink = owner => ({
       emit(event) {
         if (owner.closed || owner.signal.aborted || !event || typeof event !== 'object') return;
-        if (owner.mode === 'resume' || event.type !== 'session_bound' || event.turnId) owner.markStarted();
+        if (indicatesExecution(event, owner.mode)) owner.markStarted();
         switch (event.type) {
           case 'session_bound':
           case 'turn_bound':

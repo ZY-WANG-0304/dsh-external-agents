@@ -461,7 +461,7 @@ export function createCodexDriver(options = {}) {
             await proc.rpc('skills/extraRoots/set', { extraRoots: [skillRoot] });
           } catch (error) {
             if (error.rpcCode !== -32601) throw error;
-            sink.emit({ type: 'notice', text: 'This Codex version does not support extra skill roots.' });
+            sink.emit({ type: 'notice', phase: 'preparation', text: 'This Codex version does not support extra skill roots.' });
           }
         }
         const mcpConfig = {};
