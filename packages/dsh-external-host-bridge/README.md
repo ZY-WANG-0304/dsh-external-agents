@@ -22,6 +22,17 @@ tools. Migration happens in memory until the next settings write. Replacing
 a list explicitly uses the new semantics: `[]` disables no tools. Resetting a
 preset restores the provider's policy. Session records are not rewritten.
 
+Tools, Skills and MCP switches pause or resume delivery without changing
+item preferences. A category can stay on with zero selected items. While
+paused, its groups and items show saved choices but cannot be edited.
+Group switches change the displayed items in bulk. Reset restores inheritance.
+
+Provider and preset `disabledTools` lists can retain `team_task_*` and add
+exact exceptions such as `!team_task_get`. An exception applies only within
+that rule, including its redundant fixed names. Removing it restores the
+original list. New tasks stay off. Without the wildcard, lists retain their
+previous meaning. Exceptions do not override host exclusions or Plan mode.
+
 ## Provider-native capabilities
 
 DSH's model-facing mechanisms are tools and skills. The bridge follows that split:

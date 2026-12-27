@@ -1169,7 +1169,11 @@ window.__ModuleLoader__.load({
       const mcpServers = Array.isArray(catalog?.mcpServers) ? catalog.mcpServers : [];
       const allTools = Array.isArray(catalog?.tools) ? catalog.tools : [];
       if (disabledToolsSet.delete('team_task_*')) {
-        for (const tool of allTools) if (tool.name.startsWith('team_task_')) disabledToolsSet.add(tool.name);
+        for (const { name } of allTools) {
+          if (!name.startsWith('team_task_')) continue;
+          if (disabledToolsSet.has('!' + name)) disabledToolsSet.delete(name);
+          else disabledToolsSet.add(name);
+        }
       }
       const officialTools = allTools.filter((tool) => Boolean(tool?.tag));
       const userTools = allTools.filter((tool) => !tool?.tag);
@@ -1191,19 +1195,16 @@ window.__ModuleLoader__.load({
       const toggleListNames = (field, names, enable) => {
         updateDrafts((prev) => {
           const nextSet = new Set(prev[field] || EMPTY_STRING_LIST);
-          if (field === 'disabledTools' && enable && names.some(name => name.startsWith('team_task_')) && nextSet.delete('team_task_*')) {
-            for (const tool of allTools) if (tool.name.startsWith('team_task_')) nextSet.add(tool.name);
-          }
+          const taskRule = field === 'disabledTools' && nextSet.has('team_task_*');
           for (const name of names) {
-            if (enable) nextSet.delete(name);
+            if (taskRule && name.startsWith('team_task_')) {
+              if (enable) nextSet.add('!' + name);
+              else nextSet.delete('!' + name);
+            } else if (enable) nextSet.delete(name);
             else nextSet.add(name);
           }
           const nextList = Array.from(nextSet).sort();
-          const next = { ...prev, [field]: nextList };
-          if (field === 'disabledSkills' && enable && !prev.skills) next.skills = true;
-          if (field === 'disabledMcpServers' && enable && !prev.mcp) next.mcp = true;
-          if (field === 'disabledTools' && enable && !prev.tools) next.tools = true;
-          return next;
+          return { ...prev, [field]: nextList };
         });
       };
 
@@ -1562,10 +1563,8 @@ window.__ModuleLoader__.load({
                             : filteredSkillGroups.length === 0
                               ? h('div', { className: 'dsh-ext-bridge-empty' }, t('settings.bridge.skillsEmpty'))
                               : filteredSkillGroups.map((group) => {
-                                  const groupNames = (group.skills || []).map((s) => s.name);
-                                  const groupEnabledCount = drafts.skills
-                                    ? groupNames.filter((name) => !disabledSkillsSet.has(name)).length
-                                    : 0;
+                                  const groupNames = group.filteredSkills.map(skill => skill.name);
+                                  const groupEnabledCount = groupNames.filter((name) => !disabledSkillsSet.has(name)).length;
                                   const groupOpen = searching || Boolean(openSkillGroups[group.id]);
                                   return h(
                                     'div',
@@ -1605,7 +1604,7 @@ window.__ModuleLoader__.load({
                                         ),
                                       ),
                                       h(SettingsSwitch, {
-                                        checked: drafts.skills && groupEnabledCount > 0,
+                                        checked: groupEnabledCount > 0,
                                         label: group.label,
                                         size: 'sm',
                                         disabled: !drafts.skills,
@@ -1617,7 +1616,7 @@ window.__ModuleLoader__.load({
                                           'div',
                                           { className: 'dsh-ext-bridge-nested', style: { width: '100%' } },
                                           (group.filteredSkills || []).map((skill) => {
-                                            const skillOn = drafts.skills && !disabledSkillsSet.has(skill.name);
+                                            const skillOn = !disabledSkillsSet.has(skill.name);
                                             return h(
                                               'div',
                                               { key: skill.name, className: 'dsh-ext-bridge-item' },
@@ -1719,7 +1718,7 @@ window.__ModuleLoader__.load({
                               ? h('div', { className: 'dsh-ext-bridge-empty' }, t('settings.bridge.mcpEmpty'))
                               : filteredMcpServers.map((srv) => {
                                   const srvUsable = srv.enabled !== false;
-                                  const srvOn = drafts.mcp && srvUsable && !disabledMcpSet.has(srv.name);
+                                  const srvOn = srvUsable && !disabledMcpSet.has(srv.name);
                                   const srvOpen = searching || Boolean(openMcpServers[srv.name]);
                                   const count = typeof srv.toolCount === 'number' ? srv.toolCount : (srv.tools || []).length;
                                   const reasonText = srv.disabledReason
@@ -1851,18 +1850,12 @@ window.__ModuleLoader__.load({
                           : null,
                       ),
                       h(SettingsSwitch, {
-                        checked: supportsMcp && drafts.tools && (allTools.length === 0 || enabledToolsCount > 0),
+                        checked: supportsMcp && drafts.tools,
                         label: t('settings.bridge.tools'),
                         disabled: !supportsMcp,
                         size: 'md',
                         testAttr: { 'data-dsh-settings-bridge-toggle': 'tools' },
-                        onClick: () =>
-                          updateDrafts((prev) => {
-                            const currentlyOn = prev.tools && (allTools.length === 0 || enabledToolsCount > 0);
-                            return currentlyOn
-                              ? { ...prev, tools: false }
-                              : { ...prev, tools: true, disabledTools: [] };
-                          }),
+                        onClick: () => updateDrafts((prev) => ({ ...prev, tools: !prev.tools })),
                       }),
                     ),
                     supportsMcp && (searching || openTools)
@@ -1874,10 +1867,8 @@ window.__ModuleLoader__.load({
                             : filteredToolGroups.length === 0
                               ? h('div', { className: 'dsh-ext-bridge-empty' }, t('settings.bridge.toolsEmpty'))
                               : filteredToolGroups.map((group) => {
-                                  const groupNames = group.tools.map((tool) => tool.name);
-                                  const groupEnabledCount = drafts.tools
-                                    ? groupNames.filter((name) => !disabledToolsSet.has(name)).length
-                                    : 0;
+                                  const groupNames = group.filteredTools.map(tool => tool.name);
+                                  const groupEnabledCount = groupNames.filter((name) => !disabledToolsSet.has(name)).length;
                                   const groupOpen = searching || Boolean(openToolGroups[group.id]);
                                   return h(
                                     'div',
@@ -1911,7 +1902,7 @@ window.__ModuleLoader__.load({
                                         ),
                                       ),
                                       h(SettingsSwitch, {
-                                        checked: drafts.tools && groupEnabledCount > 0,
+                                        checked: groupEnabledCount > 0,
                                         label: group.label,
                                         size: 'sm',
                                         disabled: !drafts.tools,
@@ -1923,7 +1914,7 @@ window.__ModuleLoader__.load({
                                           'div',
                                           { className: 'dsh-ext-bridge-nested', style: { width: '100%' } },
                                           (group.filteredTools || []).map((tool) => {
-                                            const toolOn = drafts.tools && !disabledToolsSet.has(tool.name);
+                                            const toolOn = !disabledToolsSet.has(tool.name);
                                             return h(
                                               'div',
                                               { key: tool.name, className: 'dsh-ext-bridge-item' },
