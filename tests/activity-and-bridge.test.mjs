@@ -3354,6 +3354,7 @@ test('registry display persistence reloads across restarts and survives driver c
         'create_worktree',
         'ralph',
         'ralph-loop',
+        'team_task_*',
         'team_task_create',
         'team_task_get',
         'team_task_list',
@@ -3557,7 +3558,7 @@ test('settings page renders granular Bridge defaults cards and persists per-item
         tools: true,
         disabledSkills: [],
         disabledMcpServers: [],
-        disabledTools: [],
+        disabledTools: ['team_task_*', 'web_search'],
       },
     },
   ];
@@ -3572,7 +3573,7 @@ test('settings page renders granular Bridge defaults cards and persists per-item
       },
     ],
     mcpServers: [{ name: 'demo-mcp', transport: 'stdio', enabled: true, status: 'connected', tools: [] }],
-    tools: [{ name: 'plugin_manager', description: 'Manage plugins', tag: 'plugin' }],
+    tools: [{ name: 'plugin_manager', description: 'Manage plugins', tag: 'plugin' }, { name: 'team_task_future' }, { name: 'web_search' }],
   };
   let loadedMod = null;
   globalThis.window = {
@@ -3664,6 +3665,19 @@ test('settings page renders granular Bridge defaults cards and persists per-item
       ['host-context', 'skills', 'mcp', 'tools'],
     );
 
+    const search = value => {
+      findNodes(tree, node => node.props?.['data-dsh-settings-bridge-search'] === 'codex')[0].props.onChange({ target: { value } });
+      tree = render();
+    };
+    const toggle = name => findNodes(tree, node => node.props?.['data-dsh-settings-tool-toggle'] === name)[0];
+    search('team_task_future');
+    assert.equal(toggle('team_task_future').props['aria-checked'], false);
+    search('web_search');
+    toggle('web_search').props.onClick();
+    tree = render();
+    toggle('web_search').props.onClick();
+    tree = render();
+    search('');
     // Expand Host context and toggle history recall off, then Save
     const hostCtxCard = bridgeCards[0];
     const hostDisclosure = findNodes(hostCtxCard, (n) => n.props?.className === 'dsh-ext-bridge-disclosure')[0];
@@ -4297,7 +4311,51 @@ test('settings page switches Agent presets, renders minimal notice, preserves un
   }
 });
 
-test('settings page: Reset preset with saved override then edit before Save clears old explicit class overrides under global bridgeSkills=false', async () => {
+function bridgeClientStore(name, window) {
+  const source = readFileSync(new URL(`../packages/dsh-external-${name}/src/client.js`, import.meta.url), 'utf8');
+  const section = (start, end) => source.slice(source.indexOf(start), source.indexOf(end, source.indexOf(start)));
+  const body = name === 'host-bridge'
+    ? section('const SESSION_BRIDGE_API_PATH', 'const DICTIONARIES') + section('function createSessionBridgeStore', 'function BridgeIcon') + ';return createSessionBridgeStore()'
+    : section('const EMPTY_BRIDGE_CATALOG', 'function BridgeChevronIcon') + ';return createBridgeCatalogStore()';
+  return Function('window', 'resolveApiUrl', 'BRIDGE_CATALOG_API_PATH', body)(window, path => path, '/catalog');
+}
+
+test('MR-03: reads cannot supersede saves or coalesce across provider changes', async () => {
+  const write = Promise.withResolvers();
+  const reply = enabled => ({ ok: true, json: async () => ({ enabled }) });
+  const window = { fetch: async (_, { method }) => method === 'POST' ? write.promise : reply(true) };
+  const store = bridgeClientStore('host-bridge', window);
+  const saving = store.updateSession('one', { enabled: false }, { enabled: true });
+  await store.loadSession('one');
+  write.resolve(reply(false));
+  await saving;
+  assert.equal(store.getSnapshot().bySessionId.one.enabled, false);
+  const first = Promise.withResolvers();
+  let reads = 0;
+  window.fetch = async () => ++reads === 1 ? first.promise : reply(false);
+  const old = store.loadSession('two', 'alpha');
+  const latest = store.loadSession('two', 'beta');
+  first.resolve(reply(true));
+  await Promise.all([old, latest]);
+  assert.equal(store.getSnapshot().bySessionId.two.enabled, false);
+});
+
+test('MR-05: failed catalog reads settle per preset and allow retry', async () => {
+  const window = { fetch: async () => ({ ok: false, status: 503 }) };
+  const store = bridgeClientStore('agent-providers', window);
+  const entry = () => store.getSnapshot().byPreset.chat;
+  await store.refresh('chat');
+  assert.equal(entry().loading, false);
+  assert.ok(entry().error);
+  window.fetch = async () => { throw new Error('offline'); };
+  await store.refresh('chat');
+  assert.ok(!entry().loaded && entry().error);
+  window.fetch = async () => ({ ok: true, json: async () => ({ presetId: 'chat' }) });
+  await store.refresh('chat');
+  assert.ok(entry().loaded && !entry().error);
+});
+
+test('MR-04 settings page: Reset preset with saved override then edit before Save clears old explicit class overrides under global bridgeSkills=false', async () => {
   const presets = [
     { id: 'standard', name: 'Standard', description: '', isDefault: true, bridgeSupported: true },
     { id: 'research', name: 'Research', description: '', isDefault: false, bridgeSupported: true },
@@ -4324,8 +4382,8 @@ test('settings page: Reset preset with saved override then edit before Save clea
     models: ['gpt-5'],
     capabilities: { mcpServers: true, skills: true },
     bridgeDefaults: {
-      hostContext: true,
-      historyRecall: true,
+      hostContext: false,
+      historyRecall: false,
       mcp: true,
       skills: true,
       tools: true,
@@ -4484,6 +4542,8 @@ test('settings page: Reset preset with saved override then edit before Save clea
     resetBtn.props.onClick();
     tree = await flushRender();
 
+    const host = findNodes(tree, node => node.props?.['data-dsh-settings-bridge-toggle'] === 'host-context')[0];
+    assert.equal(host.props['aria-checked'], false);
     // Without saving, toggle Skills ON (differs from global bridgeSkills=false)
     const skillsToggle = findNodes(tree, (n) => n.props?.['data-dsh-settings-bridge-toggle'] === 'skills')[0];
     skillsToggle.props.onClick();
@@ -4498,6 +4558,7 @@ test('settings page: Reset preset with saved override then edit before Save clea
     assert.ok(saveCall);
     const payload = JSON.parse(saveCall.init.body);
     assert.equal(payload.bridgeByPreset.research.skills, true);
+    assert.equal(payload.bridgeByPreset.research.hostContext, null);
     assert.equal(payload.bridgeByPreset.research.mcp, null, 'old mcp override must be cleared with null, not written back as true');
     assert.equal(payload.bridgeByPreset.research.historyRecall, null, 'old historyRecall override must be cleared with null');
 
@@ -5000,8 +5061,9 @@ test('PR #35 CR regressions: tools:false survives session edits & dynamic tools,
       assert.ok(match, `${label} must define DEFAULT_DISABLED_TOOLS`);
       return Array.from(match[1].matchAll(/'([^']+)'/g), (m) => m[1]);
     };
-    assert.deepEqual(extractToolList(registrySrc, 'registry.mjs'), [...bridgeDefaults]);
-    assert.deepEqual(extractToolList(clientSrc, 'client.js'), [...bridgeDefaults]);
+    const defaultsWithDynamicTasks = [...bridgeDefaults, 'team_task_*'].sort();
+    assert.deepEqual(extractToolList(registrySrc, 'registry.mjs'), defaultsWithDynamicTasks);
+    assert.deepEqual(extractToolList(clientSrc, 'client.js'), defaultsWithDynamicTasks);
 
     // 2. writeSkillDir / createSkillRoot sanitizes traversal & namespaced skill names safely inside root.
     const { createSkillRoot, removeSkillRoot } = await import(

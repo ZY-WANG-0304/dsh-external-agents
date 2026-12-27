@@ -30,7 +30,7 @@ import { Context } from '@deepseek-ai/cordis';
 import AgentRegistry from '@deepseek-ai/dsh-agent';
 import LlmRuntime, { LlmAdapter, createUserMessage } from '@deepseek-ai/dsh-llm';
 import SandboxPolicyService, { setSandboxMode } from '@deepseek-ai/dsh-sandbox-policy';
-import SessionStore, { SessionId, SessionLogOffset, buildForkSeed } from '@deepseek-ai/dsh-session';
+import SessionStore, { SessionId, SessionLogOffset, appendPluginRecord, buildForkSeed, pluginRecordOf } from '@deepseek-ai/dsh-session';
 import * as JsonlPersistence from '@deepseek-ai/dsh-session-persistence-jsonl';
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
 import SystemPromptRegistry from '@deepseek-ai/dsh-system-prompt';
@@ -1076,6 +1076,104 @@ async function queryMcpStdio(serverConfig, call) {
     child.kill();
   }
 }
+
+test('legacy provider and preset lists keep dynamic defaults until explicitly replaced', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'bridge-upgrade-'));
+  const { ctx } = await bootTestHarness(root, join(root, 'sessions'));
+  t.after(async () => { await ctx.fiber.dispose(); rmSync(root, { recursive: true, force: true }); });
+  const registry = ctx.externalAgents;
+  registry.configFilePath = join(root, 'providers.json');
+  registerMockBuiltinDrivers(ctx, () => {});
+  const parent = { model: { current: () => ({ provider: 'local-codex' }) } };
+  const disabled = preset => ctx.externalHostBridge.resolveEffectiveSessionState('upgrade', parent, undefined,
+    ['team_task_future', 'team_task_get', 'web_search'], preset).state.disabledTools;
+  const update = patch => registry.updateDriverConfig('codex', patch);
+  const oldList = registry.getBridgeDefaults('local-codex').disabledTools.filter(name => !['team_task_*', 'web_search'].includes(name));
+  writeFileSync(registry.configFilePath, JSON.stringify({ version: 1, providers: { codex: {
+    bridgeDisabledTools: oldList, bridgeByPreset: { standard: { disabledTools: [] } },
+  } } }));
+  update({ bridgeHistoryRecall: false });
+  assert.deepEqual(disabled('chat'), ['team_task_future', 'team_task_get']);
+  assert.deepEqual(disabled('standard'), ['team_task_future']);
+  update({ bridgeByPreset: { standard: { tools: true } } });
+  assert.deepEqual(disabled('standard'), ['team_task_future']);
+  update({ bridgeByPreset: { standard: { disabledTools: [] } } });
+  update({ bridgeHistoryRecall: true });
+  assert.deepEqual(disabled('standard'), []);
+  assert.deepEqual(disabled('chat'), ['team_task_future', 'team_task_get']);
+  update({ bridgeByPreset: { standard: null }, bridgeDisabledTools: [] });
+  update({ bridgeHistoryRecall: false });
+  assert.deepEqual(disabled('standard'), []);
+  writeFileSync(registry.configFilePath, JSON.stringify({ providers: { codex: { bridgeDisabledTools: [] } } }));
+  update({ bridgeByPreset: { standard: { disabledTools: [] } } });
+  update({ bridgeHistoryRecall: true });
+  assert.deepEqual(disabled('chat'), ['team_task_future']);
+  assert.deepEqual(disabled('standard'), []);
+  update({ bridgeByPreset: { standard: null } });
+  assert.deepEqual(disabled('standard'), ['team_task_future']);
+});
+
+test('sparse bridge inheritance survives provider edits, JSONL reload and reset without reinterpreting legacy snapshots', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'bridge-sparse-'));
+  const { ctx } = await bootTestHarness(root, join(root, 'sessions'));
+  t.after(async () => { await ctx.fiber.dispose(); rmSync(root, { recursive: true, force: true }); });
+  ctx.externalAgents.configFilePath = join(root, 'providers.json');
+  registerMockBuiltinDrivers(ctx, () => {});
+  const sessionId = SessionId('bridge-sparse');
+  const handle = await ctx.agents.create({ sessionId, meta: { cwd: root, agentPreset: 'standard' },
+    agentOptions: { provider: 'local-codex', model: 'default' } });
+  const bridge = ctx.externalHostBridge;
+  const update = patch => bridge.updateSessionBridgeState(sessionId, patch);
+  const defaults = standard => ctx.externalAgents.updateDriverConfig('codex', { bridgeByPreset: { standard } });
+  const disabled = () => bridge.resolveEffectiveSessionState(sessionId, handle.agent, handle.agent.session,
+    ['team_task_future'], 'standard').state.disabledTools;
+  assert.deepEqual(disabled(), ['team_task_future']);
+  defaults({ disabledTools: [] });
+  assert.deepEqual(disabled(), []);
+  defaults(null);
+  assert.deepEqual(disabled(), ['team_task_future']);
+  defaults({ historyRecall: false, disabledSkills: ['docs'] });
+  assert.equal((await update({ hostContext: false })).historyRecall, false);
+  defaults({ historyRecall: true, disabledSkills: ['new'], tools: false });
+  const view = await bridge.inspectSessionTools(sessionId);
+  assert.equal(view.effectiveState.historyRecall, true);
+  assert.equal(view.effectiveState.hostContext, false);
+  assert.equal(view.effectiveState.tools, false);
+  assert.deepEqual(view.effectiveState.disabledSkills, ['new']);
+  handle.agent.model.select({ provider: 'local-claude', model: 'sonnet' });
+  const switched = await bridge.inspectSessionTools(sessionId);
+  assert.equal(switched.effectiveState.hostContext, false);
+  assert.equal(switched.effectiveState.tools, true);
+  assert.deepEqual(switched.effectiveState.disabledSkills, []);
+  handle.agent.model.select({ provider: 'local-codex', model: 'default' });
+  await update({ disabledSkills: [], historyRecall: true });
+  const type = 'plugin:dsh-external-host-bridge/session';
+  const latest = handle.agent.session.snapshotEvents().map(event => pluginRecordOf(event)).findLast(record => record?.type === type);
+  assert.ok(!Object.hasOwn(latest.data, 'tools'));
+  await handle.dispose();
+  defaults({ historyRecall: false, tools: true, disabledMcpServers: ['demo'] });
+  const resumed = await ctx.agents.resume({ resumeSessionId: sessionId });
+  resumed.agent.model.select({ provider: 'local-codex', model: 'default' });
+  const after = await update({ classOverrides: { skills: false } });
+  assert.equal(after.historyRecall, true);
+  assert.equal(after.toolsEnabled, true);
+  assert.deepEqual(after.disabledSkills, []);
+  assert.deepEqual(after.disabledMcpServers, ['demo']);
+  assert.equal(after.hostContext, false);
+  assert.deepEqual((await update({ classOverrides: {} })).classOverrides, {});
+  const reset = await update({ reset: true });
+  assert.equal(reset.hasSessionOverrides, false);
+  assert.equal(reset.historyRecall, false);
+  assert.deepEqual(reset.disabledSkills, ['new']);
+  appendPluginRecord(resumed.agent.session, type, { customized: true, enabled: true, hostContext: true,
+    historyRecall: true, tools: false, disabledTools: [], disabledSkills: [], disabledMcpServers: [], classOverrides: {} });
+  const legacy = await update({ hostContext: false });
+  assert.equal(legacy.historyRecall, true);
+  assert.equal(legacy.toolsEnabled, false);
+  assert.deepEqual(legacy.disabledSkills, []);
+  assert.deepEqual(legacy.disabledMcpServers, []);
+  await resumed.dispose();
+});
 
 test('dsh_host dynamically bridges Preset/custom tools, skips minimal preset, executes via ctx.tools with single approval, deduplicates <dsh-host-environment>, and passes Plan mode', async () => {
   const root = mkdtempSync(join(tmpdir(), 'dsh-host-bridge-it-'));

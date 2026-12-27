@@ -16,6 +16,12 @@ When an external engine (`Codex`, `Claude Code`, `Antigravity`, or a third-party
 | `minimal` | Skipped (zero MCP server overhead) | Skipped |
 | Custom presets | Dynamically bridges visible tools & non-default preset persona/plugin sections | Injected |
 
+Version 1 and unversioned provider/preset tool lists keep their original
+fixed tool choices and continue to disable newly discovered `team_task_*`
+tools. Migration happens in memory until the next settings write. Replacing
+a list explicitly uses the new semantics: `[]` disables no tools. Resetting a
+preset restores the provider's policy. Session records are not rewritten.
+
 ## Provider-native capabilities
 
 DSH's model-facing mechanisms are tools and skills. The bridge follows that split:
@@ -36,7 +42,8 @@ This means:
 - The **Skills** section (first) lists DSH skills grouped by DSH skill provider; the shared filesystem provider is a provider group like any other, with `project-dsh` / `project-agents` / `user-dsh` / `user-agents` / `custom` shown as per-skill source tags. The section switch controls whether skills are passed; each provider group and each skill can be switched off. Disabled skills are not materialized for the turn.
 - The **MCP** section lists DSH MCP servers with a server-level switch. Each server row can expand to show the DSH-visible interfaces (tool names and descriptions); the expanded interfaces do not have individual switches. A server disabled in DSH, unsupported by the provider, blocked by Plan mode, or requiring DSH credentials is shown but not passed.
 - The **Official tools** and **User plugin tools** sections are separate top-level sections, each collapsed by default with its own section switch, disclosure, per-tool switches, and shared search box. The official section contains tools from officially preinstalled DSH packages and carries curated Chinese/English family labels (for example Schedule, Goal, Session Query, Agent Team, Worktree, MCP Resources, Subagent, Web, Office). The user-plugin section contains untagged tools from user-installed plugins because DSH does not expose their owner; no name-prefix guessing is applied. Both sections preserve DSH registration order. They never contain `skill`/`mcp__*` tools.
-- Provider settings expose defaults for native **MCP** and **skills** only. Session overrides apply on top of provider and plugin defaults.
+- Session edits override only the fields supplied. Untouched fields follow the active provider and preset, including after a model switch or session reload. An explicit empty disabled list replaces its inherited list; changing a list does not change the tools master switch. Reset clears all session overrides.
+- Existing full session snapshots retain their recorded values. Reset once to resume inheritance for those sessions.
 - In Plan mode, native MCP servers are not passed; only the read-only `dsh_host` host tools remain. Skills are still delivered.
 - The `<dsh-host-environment>` block does not list DSH skills; the provider's native skill catalog handles discovery.
 

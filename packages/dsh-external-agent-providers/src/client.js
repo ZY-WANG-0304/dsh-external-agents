@@ -62,6 +62,7 @@ window.__ModuleLoader__.load({
       'create_worktree',
       'ralph',
       'ralph-loop',
+      'team_task_*',
       'team_task_create',
       'team_task_get',
       'team_task_list',
@@ -282,6 +283,7 @@ window.__ModuleLoader__.load({
         'settings.intro': '拖动卡片可调整 Agent 选择框和模型分组的顺序。',
         'settings.connectMore': '如何接入更多外部智能体',
         'settings.refreshAll': '刷新全部模型',
+        'settings.retryCatalog': '能力目录加载失败，点击重试',
         'settings.refreshing': '刷新中…',
         'settings.empty': '当前没有已注册的外部智能体 Provider。',
         'settings.loading': '正在读取已接入的 Provider…',
@@ -403,6 +405,7 @@ window.__ModuleLoader__.load({
         'settings.intro': 'Drag cards to reorder agents in the selector and model list.',
         'settings.connectMore': 'How to add more external agents',
         'settings.refreshAll': 'Refresh all models',
+        'settings.retryCatalog': 'Failed to load capabilities. Retry',
         'settings.refreshing': 'Refreshing…',
         'settings.empty': 'No external coding agent providers are currently registered.',
         'settings.loading': 'Loading connected providers…',
@@ -1026,7 +1029,7 @@ window.__ModuleLoader__.load({
                 tools: entry.tools,
               };
             } else {
-              snapshot = { ...snapshot, loaded: true, loading: false };
+              throw new Error('Invalid bridge catalog response');
             }
             notify();
             return snapshot;
@@ -1034,13 +1037,13 @@ window.__ModuleLoader__.load({
           .catch(() => {
             snapshot = {
               ...snapshot,
-              loaded: true,
+              error: !requested || snapshot.error,
               loading: false,
               ...(requested
                 ? {
                     byPreset: {
                       ...snapshot.byPreset,
-                      [requested]: { ...(snapshot.byPreset[requested] || {}), loaded: true, loading: false },
+                      [requested]: { ...prevEntry, error: true, loading: false },
                     },
                   }
                 : {}),
@@ -1165,6 +1168,9 @@ window.__ModuleLoader__.load({
       const allSkills = Array.isArray(catalog?.skills) ? catalog.skills : [];
       const mcpServers = Array.isArray(catalog?.mcpServers) ? catalog.mcpServers : [];
       const allTools = Array.isArray(catalog?.tools) ? catalog.tools : [];
+      if (disabledToolsSet.delete('team_task_*')) {
+        for (const tool of allTools) if (tool.name.startsWith('team_task_')) disabledToolsSet.add(tool.name);
+      }
       const officialTools = allTools.filter((tool) => Boolean(tool?.tag));
       const userTools = allTools.filter((tool) => !tool?.tag);
 
@@ -1185,6 +1191,9 @@ window.__ModuleLoader__.load({
       const toggleListNames = (field, names, enable) => {
         updateDrafts((prev) => {
           const nextSet = new Set(prev[field] || EMPTY_STRING_LIST);
+          if (field === 'disabledTools' && enable && names.some(name => name.startsWith('team_task_')) && nextSet.delete('team_task_*')) {
+            for (const tool of allTools) if (tool.name.startsWith('team_task_')) nextSet.add(tool.name);
+          }
           for (const name of names) {
             if (enable) nextSet.delete(name);
             else nextSet.add(name);
@@ -2806,6 +2815,7 @@ window.__ModuleLoader__.load({
       const defaultPresetId = bridgeCatalog.defaultPresetId || 'standard';
       const activePresetId = selectedPresetId || defaultPresetId;
       const activePresetCatalog = bridgeCatalog.byPreset?.[activePresetId];
+      const catalogFailed = activePresetCatalog?.error || (!bridgeCatalog.loaded && bridgeCatalog.error);
 
       React.useEffect(() => {
         if (!selectedPresetId && bridgeCatalog.loaded && bridgeCatalog.defaultPresetId) {
@@ -2814,7 +2824,7 @@ window.__ModuleLoader__.load({
       }, [selectedPresetId, bridgeCatalog.loaded, bridgeCatalog.defaultPresetId]);
 
       React.useEffect(() => {
-        if (!expanded || !bridgeCatalogStore) return;
+        if (!expanded || !bridgeCatalogStore || catalogFailed) return;
         if (!bridgeCatalog.loaded) {
           if (!bridgeCatalog.loading) void bridgeCatalogStore.refresh(selectedPresetId || undefined);
           return;
@@ -2831,6 +2841,7 @@ window.__ModuleLoader__.load({
         activePresetId,
         activePresetCatalog?.loaded,
         activePresetCatalog?.loading,
+        catalogFailed,
       ]);
 
       const globalClassDefaults = React.useMemo(
@@ -2877,11 +2888,9 @@ window.__ModuleLoader__.load({
             ? t('settings.status.ready')
             : t('settings.status.unavailable');
 
-      const pluginDefaultDrafts = normalizeBridgeDrafts({
-        ...DEFAULT_BRIDGE_DRAFTS,
-        mcp: globalClassDefaults.mcp,
-        skills: globalClassDefaults.skills,
-      });
+      const inheritedDrafts = resolvePresetBaseBridgeDrafts(
+        driver.bridgeDefaults, null, globalClassDefaults, driver.bridgeExplicitClassOverrides,
+      );
       const activeBridgeDrafts =
         bridgeDraftsByPreset[activePresetId] ||
         resolvePresetBaseBridgeDrafts(
@@ -2894,15 +2903,15 @@ window.__ModuleLoader__.load({
         driver.bridgeDefaults?.byPreset?.[activePresetId] ||
         driver.bridgeExplicitClassOverrides?.byPreset?.[activePresetId],
       );
-      const activeBridgeDiffersFromPluginDefaults =
+      const canResetBridge =
         (!resetPresetIds[activePresetId] && activeHasSavedPresetOverride) ||
-        !bridgeDraftsEqual(activeBridgeDrafts, pluginDefaultDrafts);
+        !bridgeDraftsEqual(activeBridgeDrafts, inheritedDrafts);
       const handleResetBridgePreset = () => {
-        if (saving || toggling || !activeBridgeDiffersFromPluginDefaults) return;
+        if (saving || toggling || !canResetBridge) return;
         if (activeHasSavedPresetOverride) {
           setBridgeDraftsByPreset((prev) => ({
             ...prev,
-            [activePresetId]: pluginDefaultDrafts,
+            [activePresetId]: inheritedDrafts,
           }));
           setResetPresetIds((prev) => ({ ...prev, [activePresetId]: true }));
         } else {
@@ -2985,7 +2994,7 @@ window.__ModuleLoader__.load({
             const bridgeByPreset = {};
             for (const presetId of pendingResetPresetIds) {
               const draft = bridgeDraftsByPreset[presetId];
-              const sparseDiff = draft ? diffBridgeDrafts(draft, pluginDefaultDrafts) : {};
+              const sparseDiff = draft ? diffBridgeDrafts(draft, inheritedDrafts) : {};
               if (Object.keys(sparseDiff).length === 0) {
                 bridgeByPreset[presetId] = null;
               } else {
@@ -3298,6 +3307,10 @@ window.__ModuleLoader__.load({
                   h('span', { className: 'dsh-ext-settings-switch-thumb', 'aria-hidden': 'true' }),
                 ),
               ),
+              catalogFailed && h('button', {
+                type: 'button', disabled: activePresetCatalog?.loading || bridgeCatalog.loading,
+                onClick: () => bridgeCatalogStore.refresh(selectedPresetId || undefined),
+              }, t('settings.retryCatalog')),
               h(ProviderBridgeDefaultsEditor, {
                 driver,
                 catalog: activePresetCatalog || bridgeCatalog,
@@ -3311,7 +3324,7 @@ window.__ModuleLoader__.load({
                 },
                 drafts: activeBridgeDrafts,
                 setDrafts: setActiveBridgeDrafts,
-                canResetPreset: !saving && !toggling && activeBridgeDiffersFromPluginDefaults,
+                canResetPreset: !saving && !toggling && canResetBridge,
                 onResetPreset: handleResetBridgePreset,
                 onDirty: () => setFeedback(null),
                 t,

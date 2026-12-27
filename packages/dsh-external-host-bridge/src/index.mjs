@@ -30,9 +30,10 @@ import {
   resolveCapabilityPolicy,
 } from './capability-policy.mjs';
 import {
-  DEFAULT_DISABLED_TOOLS,
   buildBridgedToolCatalog,
   collectDefaultDisabledTools,
+  DEFAULT_DISABLED_TOOLS,
+  isDefaultDisabledTool,
   formatDshToolResultForMcp,
   matchesAnyToolPattern,
 } from './tool-filter.mjs';
@@ -84,17 +85,9 @@ export const HOST_BRIDGE_CATALOG_API_PATH = '/api/dsh-external-agents/host-bridg
 const MAX_TRACKED_CONTEXT_SESSIONS = 256;
 const EMPTY_LIST = Object.freeze([]);
 const EMPTY_CLASS_OVERRIDES = Object.freeze({});
-const DEFAULT_SESSION_BRIDGE_STATE = Object.freeze({
-  enabled: true,
-  hostContext: true,
-  historyRecall: true,
-  tools: true,
-  disabledTools: EMPTY_LIST,
-  disabledSkills: EMPTY_LIST,
-  disabledMcpServers: EMPTY_LIST,
-  classOverrides: EMPTY_CLASS_OVERRIDES,
-  customized: false,
-});
+const DEFAULT_SESSION_BRIDGE_STATE = Object.freeze({ enabled: true });
+const SESSION_SWITCHES = ['hostContext', 'historyRecall', 'tools'];
+const SESSION_LISTS = ['disabledTools', 'disabledSkills', 'disabledMcpServers'];
 
 function normalizeDisabledTools(raw) {
   if (!Array.isArray(raw) || raw.length === 0) return EMPTY_LIST;
@@ -112,93 +105,20 @@ function normalizeDisabledTools(raw) {
 }
 
 function normalizeSessionBridgeState(raw) {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    return DEFAULT_SESSION_BRIDGE_STATE;
+  const state = { enabled: raw?.enabled !== false };
+  for (const key of SESSION_SWITCHES) {
+    if (typeof raw?.[key] === 'boolean') state[key] = raw[key];
   }
-  const enabled = typeof raw.enabled === 'boolean' ? raw.enabled : true;
-  const hostContext = typeof raw.hostContext === 'boolean' ? raw.hostContext : true;
-  const historyRecall = typeof raw.historyRecall === 'boolean' ? raw.historyRecall : true;
-  const tools = typeof raw.tools === 'boolean' ? raw.tools : true;
-  const disabledTools = normalizeDisabledTools(raw.disabledTools);
-  const disabledSkills = normalizeDisabledTools(raw.disabledSkills);
-  const disabledMcpServers = normalizeDisabledTools(raw.disabledMcpServers);
-  const classOverrides = normalizeSessionClassOverrides(raw.classOverrides);
-  const customized =
-    typeof raw.customized === 'boolean'
-      ? raw.customized
-      : !(
-          enabled &&
-          hostContext &&
-          historyRecall &&
-          tools &&
-          disabledTools.length === 0 &&
-          disabledSkills.length === 0 &&
-          disabledMcpServers.length === 0 &&
-          Object.keys(classOverrides).length === 0
-        );
-  if (
-    !customized &&
-    enabled &&
-    hostContext &&
-    historyRecall &&
-    tools &&
-    disabledTools.length === 0 &&
-    disabledSkills.length === 0 &&
-    disabledMcpServers.length === 0 &&
-    Object.keys(classOverrides).length === 0
-  ) {
-    return DEFAULT_SESSION_BRIDGE_STATE;
+  for (const key of SESSION_LISTS) {
+    if (Array.isArray(raw?.[key])) state[key] = normalizeDisabledTools(raw[key]);
   }
-  return Object.freeze({
-    enabled,
-    hostContext,
-    historyRecall,
-    tools,
-    disabledTools,
-    disabledSkills,
-    disabledMcpServers,
-    classOverrides,
-    customized,
-  });
+  const classes = normalizeSessionClassOverrides(raw?.classOverrides);
+  if (Object.keys(classes).length) state.classOverrides = Object.freeze(classes);
+  return Object.freeze(state);
 }
 
-function sessionBridgeStateEquals(a, b) {
-  if (a === b) return true;
-  if (!a || !b) return false;
-  if (
-    a.enabled !== b.enabled ||
-    a.hostContext !== b.hostContext ||
-    a.historyRecall !== b.historyRecall ||
-    (a.tools !== false) !== (b.tools !== false) ||
-    Boolean(a.customized) !== Boolean(b.customized)
-  ) {
-    return false;
-  }
-  if (a.disabledTools.length !== b.disabledTools.length) return false;
-  for (let i = 0; i < a.disabledTools.length; i += 1) {
-    if (a.disabledTools[i] !== b.disabledTools[i]) return false;
-  }
-  const aSkills = a.disabledSkills || [];
-  const bSkills = b.disabledSkills || [];
-  if (aSkills.length !== bSkills.length) return false;
-  for (let i = 0; i < aSkills.length; i += 1) {
-    if (aSkills[i] !== bSkills[i]) return false;
-  }
-  const aServers = a.disabledMcpServers || [];
-  const bServers = b.disabledMcpServers || [];
-  if (aServers.length !== bServers.length) return false;
-  for (let i = 0; i < aServers.length; i += 1) {
-    if (aServers[i] !== bServers[i]) return false;
-  }
-  const aOverrides = a.classOverrides || {};
-  const bOverrides = b.classOverrides || {};
-  const aKeys = Object.keys(aOverrides);
-  const bKeys = Object.keys(bOverrides);
-  if (aKeys.length !== bKeys.length) return false;
-  for (const key of aKeys) {
-    if (aOverrides[key] !== bOverrides[key]) return false;
-  }
-  return true;
+function sessionBridgeStateEquals(left, right) {
+  return left === right || JSON.stringify(left) === JSON.stringify(right);
 }
 
 function summarizeToolDescription(description) {
@@ -315,7 +235,7 @@ const sessionBridgeStateSchema = Object.freeze({
 
 export const externalHostBridgeProjectionDefinition = Object.freeze({
   key: HOST_BRIDGE_SESSION_PROJECTION_KEY,
-  stateVersion: 8,
+  stateVersion: 9,
   stateSchema: sessionBridgeStateSchema,
   init: () => DEFAULT_SESSION_BRIDGE_STATE,
   apply: (state, event) => {
@@ -326,22 +246,7 @@ export const externalHostBridgeProjectionDefinition = Object.freeze({
     if (data.reset === true) {
       return DEFAULT_SESSION_BRIDGE_STATE;
     }
-    const next = normalizeSessionBridgeState({
-      enabled: typeof data.enabled === 'boolean' ? data.enabled : state?.enabled,
-      hostContext: typeof data.hostContext === 'boolean' ? data.hostContext : state?.hostContext,
-      historyRecall: typeof data.historyRecall === 'boolean' ? data.historyRecall : state?.historyRecall,
-      tools: typeof data.tools === 'boolean' ? data.tools : state?.tools,
-      disabledTools: Array.isArray(data.disabledTools) ? data.disabledTools : state?.disabledTools,
-      disabledSkills: Array.isArray(data.disabledSkills) ? data.disabledSkills : state?.disabledSkills,
-      disabledMcpServers: Array.isArray(data.disabledMcpServers)
-        ? data.disabledMcpServers
-        : state?.disabledMcpServers,
-      classOverrides:
-        data.classOverrides && typeof data.classOverrides === 'object' && !Array.isArray(data.classOverrides)
-          ? data.classOverrides
-          : state?.classOverrides,
-      customized: typeof data.customized === 'boolean' ? data.customized : true,
-    });
+    const next = normalizeSessionBridgeState({ ...state, ...data });
     return sessionBridgeStateEquals(state, next) ? state : next;
   },
   wire: {
@@ -495,10 +400,11 @@ export class ExternalHostBridgeService extends Service {
         }
       } catch {}
     }
-    if (session && typeof session.events === 'function') {
+    const events = session?.snapshotEvents ?? session?.events;
+    if (typeof events === 'function') {
       let current = DEFAULT_SESSION_BRIDGE_STATE;
       let found = false;
-      for (const event of session.events()) {
+      for (const event of events.call(session)) {
         const record = pluginRecordOf(event);
         if (record && record.type === HOST_BRIDGE_SESSION_EVENT_TYPE && record.data && typeof record.data === 'object') {
           current = externalHostBridgeProjectionDefinition.apply(current, event);
@@ -614,6 +520,7 @@ export class ExternalHostBridgeService extends Service {
       disabledSkills: normalizeDisabledTools(raw.disabledSkills),
       disabledMcpServers: normalizeDisabledTools(raw.disabledMcpServers),
       disabledTools: normalizeDisabledTools(raw.disabledTools),
+      legacyDynamicDefaults: raw.legacyDynamicDefaults === true,
     };
   }
 
@@ -635,46 +542,25 @@ export class ExternalHostBridgeService extends Service {
   ) {
     const stored = this.getSessionBridgeState(sessionId, session);
     const providerDefaults = this.resolveRawProviderBridgeDefaults(parentAgent, presetId);
-    const defaultDisabledFromCandidates = collectDefaultDisabledTools(allCandidateToolNames);
     const baselineToolsEnabled = providerDefaults ? providerDefaults.tools !== false : true;
-    const baselineDisabledTools = providerDefaults
-      ? allCandidateToolNames.length > 0
-        ? normalizeDisabledTools([
-            ...providerDefaults.disabledTools.filter((name) => allCandidateToolNames.includes(name)),
-            ...defaultDisabledFromCandidates.filter(
-              (name) => !DEFAULT_DISABLED_TOOLS.includes(name),
-            ),
-          ])
-        : providerDefaults.disabledTools
-      : defaultDisabledFromCandidates;
-    const baselineState = normalizeSessionBridgeState({
-      enabled: true,
-      hostContext: providerDefaults ? providerDefaults.hostContext : true,
-      historyRecall: providerDefaults ? providerDefaults.historyRecall : true,
-      tools: baselineToolsEnabled,
-      disabledTools: baselineDisabledTools,
-      disabledSkills: providerDefaults ? providerDefaults.disabledSkills : EMPTY_LIST,
-      disabledMcpServers: providerDefaults ? providerDefaults.disabledMcpServers : EMPTY_LIST,
-      classOverrides: EMPTY_CLASS_OVERRIDES,
-      customized: false,
-    });
-    const hasExplicitOverride =
-      Boolean(stored.customized) || !sessionBridgeStateEquals(stored, DEFAULT_SESSION_BRIDGE_STATE);
-    if (!hasExplicitOverride) {
-      return { state: baselineState, hasSessionOverrides: false };
-    }
-    const effectiveDiffersFromBaseline =
-      stored.enabled !== baselineState.enabled ||
-      stored.hostContext !== baselineState.hostContext ||
-      stored.historyRecall !== baselineState.historyRecall ||
-      (stored.tools !== false) !== (baselineState.tools !== false) ||
-      !sessionBridgeStateEquals(
-        normalizeSessionBridgeState({ ...stored, customized: false }),
-        baselineState,
-      );
+    const baselineDisabledTools = !providerDefaults
+      ? collectDefaultDisabledTools(allCandidateToolNames)
+      : allCandidateToolNames.length === 0
+        ? providerDefaults.disabledTools
+        : normalizeDisabledTools(allCandidateToolNames.filter(name => matchesAnyToolPattern(name, providerDefaults.disabledTools)
+          || (providerDefaults.legacyDynamicDefaults && !DEFAULT_DISABLED_TOOLS.includes(name) && isDefaultDisabledTool(name))));
     return {
-      state: stored,
-      hasSessionOverrides: effectiveDiffersFromBaseline,
+      state: Object.freeze({
+        hostContext: providerDefaults?.hostContext ?? true,
+        historyRecall: providerDefaults?.historyRecall ?? true,
+        tools: baselineToolsEnabled,
+        disabledTools: baselineDisabledTools,
+        disabledSkills: providerDefaults?.disabledSkills ?? EMPTY_LIST,
+        disabledMcpServers: providerDefaults?.disabledMcpServers ?? EMPTY_LIST,
+        classOverrides: EMPTY_CLASS_OVERRIDES,
+        ...stored,
+      }),
+      hasSessionOverrides: !sessionBridgeStateEquals(stored, DEFAULT_SESSION_BRIDGE_STATE),
     };
   }
 
@@ -730,24 +616,25 @@ export class ExternalHostBridgeService extends Service {
     const presetId = this.resolveAgentPresetId(parentAgent, session);
     const planMode = this.resolvePlanModeActive(parentAgent, session);
     const hostContextSupported = presetId !== 'minimal';
-    const storedState = this.getSessionBridgeState(sessionId, session);
-    const empty = {
-      tools: [],
-      skills: [],
-      skillGroups: [],
-      mcpServers: [],
-      disabledMcpServers: [...storedState.disabledMcpServers],
-      classOverrides: storedState.classOverrides,
-      effectiveState: storedState,
-      hasSessionOverrides: !sessionBridgeStateEquals(storedState, DEFAULT_SESSION_BRIDGE_STATE),
-      classPolicies: { mcp: false, skills: false },
-      presetId,
-      planMode,
-      hostContextSupported,
-      hostContextPreview: '',
-      historyRecallSupported: false,
-    };
-    if (!parentAgent || presetId === 'minimal') return empty;
+    if (!parentAgent || presetId === 'minimal') {
+      const { state, hasSessionOverrides } = this.resolveEffectiveSessionState(sessionId, parentAgent, session, [], presetId);
+      return {
+        tools: [],
+        skills: [],
+        skillGroups: [],
+        mcpServers: [],
+        disabledMcpServers: [...state.disabledMcpServers],
+        classOverrides: state.classOverrides,
+        effectiveState: state,
+        hasSessionOverrides,
+        classPolicies: { mcp: false, skills: false },
+        presetId,
+        planMode,
+        hostContextSupported,
+        hostContextPreview: '',
+        historyRecallSupported: false,
+      };
+    }
     const driverSupportsMcp = this.resolveDriverSupportsMcp(parentAgent);
     const historyRecallExcludedByConfig = matchesAnyToolPattern(
       SESSION_HISTORY_TOOL_NAME,
@@ -1215,7 +1102,6 @@ export class ExternalHostBridgeService extends Service {
       error.status = 400;
       throw error;
     }
-    let classOverridesPatch;
     if (patch.classOverrides !== undefined) {
       if (!patch.classOverrides || typeof patch.classOverrides !== 'object' || Array.isArray(patch.classOverrides)) {
         throw new TypeError('classOverrides must be an object of booleans');
@@ -1228,65 +1114,16 @@ export class ExternalHostBridgeService extends Service {
           throw new TypeError(`classOverrides.${classId} must be a boolean`);
         }
       }
-      classOverridesPatch = normalizeSessionClassOverrides(patch.classOverrides);
     }
     const storedCurrent = this.getSessionBridgeState(normalizedId, session);
-    const currentInspection =
-      patch.reset === true ? null : await this.inspectSessionTools(normalizedId);
-    const current =
-      patch.reset === true
-        ? storedCurrent
-        : currentInspection?.effectiveState || storedCurrent;
-    let nextToolsEnabled = current.tools !== false;
-    let nextDisabledTools = current.disabledTools;
-    if (typeof patch.tools === 'boolean') {
-      nextToolsEnabled = patch.tools;
-    }
-    if (Array.isArray(patch.disabledTools)) {
-      const normalizedPatchDisabled = normalizeDisabledTools(patch.disabledTools);
-      const inspectedToolNames = (currentInspection?.tools || [])
-        .map((tool) => tool?.name)
-        .filter((name) => typeof name === 'string' && name.length > 0);
-      if (typeof patch.tools !== 'boolean' && inspectedToolNames.length > 0) {
-        const patchDisabledSet = new Set(normalizedPatchDisabled);
-        const disablesAllInspected = inspectedToolNames.every((name) => patchDisabledSet.has(name));
-        if (current.tools === false && !disablesAllInspected) {
-          nextToolsEnabled = true;
-        } else if (current.tools !== false && disablesAllInspected) {
-          nextToolsEnabled = false;
-        }
-      }
-      nextDisabledTools = normalizedPatchDisabled;
-    }
     const next = patch.reset === true
       ? DEFAULT_SESSION_BRIDGE_STATE
-      : normalizeSessionBridgeState({
-          enabled: typeof patch.enabled === 'boolean' ? patch.enabled : current.enabled,
-          hostContext: typeof patch.hostContext === 'boolean' ? patch.hostContext : current.hostContext,
-          historyRecall: typeof patch.historyRecall === 'boolean' ? patch.historyRecall : current.historyRecall,
-          tools: nextToolsEnabled,
-          disabledTools: nextDisabledTools,
-          disabledSkills: Array.isArray(patch.disabledSkills) ? patch.disabledSkills : current.disabledSkills,
-          disabledMcpServers: Array.isArray(patch.disabledMcpServers)
-            ? patch.disabledMcpServers
-            : current.disabledMcpServers,
-          classOverrides:
-            classOverridesPatch !== undefined ? classOverridesPatch : current.classOverrides,
-          customized: true,
-        });
+      : normalizeSessionBridgeState({ ...storedCurrent, ...patch });
     if (!sessionBridgeStateEquals(storedCurrent, next)) {
       if (typeof session.append === 'function') {
-        appendPluginRecord(session, HOST_BRIDGE_SESSION_EVENT_TYPE, {
-          ...(patch.reset === true ? { reset: true } : { customized: true }),
-          enabled: next.enabled,
-          hostContext: next.hostContext,
-          historyRecall: next.historyRecall,
-          tools: next.tools,
-          disabledTools: [...next.disabledTools],
-          disabledSkills: [...next.disabledSkills],
-          disabledMcpServers: [...next.disabledMcpServers],
-          classOverrides: { ...next.classOverrides },
-        });
+        appendPluginRecord(session, HOST_BRIDGE_SESSION_EVENT_TYPE, patch.reset === true
+          ? { reset: true }
+          : { ...next, classOverrides: next.classOverrides ?? EMPTY_CLASS_OVERRIDES });
         const sessionsService = this.hostCtx.get?.('sessions');
         if (typeof sessionsService?.flush === 'function') {
           await sessionsService.flush(session);
