@@ -1089,6 +1089,27 @@ test('legacy provider and preset lists keep dynamic defaults until explicitly re
     ['team_task_future', 'team_task_get', 'web_search'], preset).state.disabledTools;
   const update = patch => registry.updateDriverConfig('codex', patch);
   const oldList = registry.getBridgeDefaults('local-codex').disabledTools.filter(name => !['team_task_*', 'web_search'].includes(name));
+  const ordinary = Array.from({ length: 507 }, (_, index) => `ordinary_${index}`);
+  writeFileSync(registry.configFilePath, JSON.stringify({ version: 1, providers: { codex: {
+    bridgeDisabledTools: [...ordinary, 'team_task_get'],
+    bridgeByPreset: { standard: { disabledTools: [...ordinary, 'extra', 'team_task_get'] } },
+  } } }));
+  update({ bridgeHistoryRecall: false });
+  assert.deepEqual(disabled('chat'), ['team_task_future', 'team_task_get']);
+  const enabled = [...registry.getBridgeDefaults('local-codex').disabledTools, '!team_task_get'];
+  assert.ok(enabled.length <= 512);
+  update({ bridgeDisabledTools: enabled });
+  update({ bridgeHistoryRecall: true });
+  assert.deepEqual(disabled('chat'), ['team_task_future']);
+  assert.deepEqual(disabled('standard'), ['team_task_future', 'team_task_get']);
+  assert.equal(registry.getBridgeDefaults('local-codex', 'standard').legacyDynamicDefaults, true);
+  writeFileSync(registry.configFilePath, JSON.stringify({ version: 1, providers: { codex: {
+    bridgeDisabledTools: [' team_task_get ', ' ', ' team_task_get '],
+    bridgeByPreset: { standard: { disabledTools: [' team_task_* ', ' web_search '] } },
+  } } }));
+  update({ bridgeHistoryRecall: false });
+  assert.deepEqual(disabled('chat'), ['team_task_future', 'team_task_get']);
+  assert.deepEqual(disabled('standard'), ['team_task_future', 'team_task_get', 'web_search']);
   writeFileSync(registry.configFilePath, JSON.stringify({ version: 1, providers: { codex: {
     bridgeDisabledTools: oldList, bridgeByPreset: { standard: { disabledTools: [] } },
   } } }));
@@ -1111,6 +1132,11 @@ test('legacy provider and preset lists keep dynamic defaults until explicitly re
   assert.deepEqual(disabled('standard'), []);
   update({ bridgeByPreset: { standard: null } });
   assert.deepEqual(disabled('standard'), ['team_task_future']);
+  update({ bridgeByPreset: { standard: { disabledTools: ['team_task_*', 'team_task_get', '!team_task_get'] } } });
+  update({ bridgeHistoryRecall: false });
+  assert.deepEqual(disabled('standard'), ['team_task_future']);
+  update({ bridgeByPreset: { standard: { disabledTools: ['team_task_*', 'team_task_get'] } } });
+  assert.deepEqual(disabled('standard'), ['team_task_future', 'team_task_get']);
 });
 
 test('sparse bridge inheritance survives provider edits, JSONL reload and reset without reinterpreting legacy snapshots', async t => {

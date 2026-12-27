@@ -133,6 +133,19 @@ export function matchesToolPattern(name, pattern) {
   return false;
 }
 
+export function expandProviderToolRules(rules, names) {
+  const entries = new Set(rules);
+  if (!entries.delete('team_task_*')) return rules;
+  for (const rule of entries) {
+    if (!rule.startsWith('!team_task_')) continue;
+    entries.delete(rule.slice(1));
+  }
+  for (const name of names) {
+    if (name.startsWith('team_task_') && !entries.has('!' + name)) entries.add(name);
+  }
+  return [...entries].filter(rule => !rule.startsWith('!team_task_'));
+}
+
 /**
  * Match a tool name against an array of patterns.
  * @param {string} name

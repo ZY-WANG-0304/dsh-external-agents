@@ -245,12 +245,22 @@ function normalizeHandoffSettings(raw) {
   return { maxTokens };
 }
 
-function upgradeLegacyToolList(entry, key) {
-  const list = entry?.[key];
-  if (!Array.isArray(list) || list.includes('team_task_*')) return;
+function upgradeLegacyToolList(entry, key, version) {
+  if (version !== 1 && !entry?.legacyDynamicDefaults) return;
+  if (!Array.isArray(entry?.[key])) return;
+  const list = normalizeStringList(entry[key]);
+  entry[key] = list;
+  if (list.includes('team_task_*')) return;
   const fixedTasks = DEFAULT_DISABLED_TOOLS.filter(name => name.startsWith('team_task_') && name !== 'team_task_*');
-  if (fixedTasks.every(name => list.includes(name)) && list.length < 512) list.push('team_task_*');
-  else entry.legacyDynamicDefaults = true;
+  const exceptions = fixedTasks.filter(name => !list.includes(name)).map(name => '!' + name);
+  const maxBaseLength = 512 - 1 - fixedTasks.length;
+  const base = list.length > maxBaseLength ? list.filter(name => !fixedTasks.includes(name)) : list;
+  if (base.length > maxBaseLength) {
+    entry.legacyDynamicDefaults = true;
+    return;
+  }
+  entry[key] = [...base, 'team_task_*', ...exceptions];
+  delete entry.legacyDynamicDefaults;
 }
 
 function readPersistedConfig(filePath) {
@@ -268,11 +278,10 @@ function readPersistedConfig(filePath) {
     const providers = {};
     for (const [driverId, rawEntry] of Object.entries(rawProviders)) {
       if (typeof driverId !== 'string' || !driverId.trim()) continue;
-      if ((parsed.version ?? 1) === 1) {
-        upgradeLegacyToolList(rawEntry, 'bridgeDisabledTools');
-        for (const preset of Object.values(rawEntry?.bridgeByPreset ?? rawEntry?.byPreset ?? {})) {
-          upgradeLegacyToolList(preset, 'disabledTools');
-        }
+      const version = parsed.version ?? 1;
+      upgradeLegacyToolList(rawEntry, 'bridgeDisabledTools', version);
+      for (const preset of Object.values(rawEntry?.bridgeByPreset ?? rawEntry?.byPreset ?? {})) {
+        upgradeLegacyToolList(preset, 'disabledTools', version);
       }
       const normalized = normalizeProviderOverride(rawEntry);
       if (Object.keys(normalized).length > 0) {

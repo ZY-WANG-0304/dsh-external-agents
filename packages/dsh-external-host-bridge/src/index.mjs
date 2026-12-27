@@ -32,6 +32,7 @@ import {
 import {
   buildBridgedToolCatalog,
   collectDefaultDisabledTools,
+  expandProviderToolRules,
   DEFAULT_DISABLED_TOOLS,
   isDefaultDisabledTool,
   formatDshToolResultForMcp,
@@ -543,11 +544,12 @@ export class ExternalHostBridgeService extends Service {
     const stored = this.getSessionBridgeState(sessionId, session);
     const providerDefaults = this.resolveRawProviderBridgeDefaults(parentAgent, presetId);
     const baselineToolsEnabled = providerDefaults ? providerDefaults.tools !== false : true;
+    const rules = providerDefaults && expandProviderToolRules(providerDefaults.disabledTools, allCandidateToolNames);
     const baselineDisabledTools = !providerDefaults
       ? collectDefaultDisabledTools(allCandidateToolNames)
       : allCandidateToolNames.length === 0
         ? providerDefaults.disabledTools
-        : normalizeDisabledTools(allCandidateToolNames.filter(name => matchesAnyToolPattern(name, providerDefaults.disabledTools)
+        : normalizeDisabledTools(allCandidateToolNames.filter(name => matchesAnyToolPattern(name, rules)
           || (providerDefaults.legacyDynamicDefaults && !DEFAULT_DISABLED_TOOLS.includes(name) && isDefaultDisabledTool(name))));
     return {
       state: Object.freeze({
@@ -723,12 +725,12 @@ export class ExternalHostBridgeService extends Service {
           const config = mcpConfigFromEntry(entry);
           const serverEnabled = entry.enabled !== false;
           let disabledReason = null;
-          if (sessionPolicy.mcp === false) disabledReason = 'class-off';
-          else if (!driverSupportsMcp) disabledReason = 'driver-unsupported';
+          if (!driverSupportsMcp) disabledReason = 'driver-unsupported';
           else if (planMode) disabledReason = 'plan-mode';
           else if (!serverEnabled) disabledReason = 'server-disabled';
           else if (credentialManaged) disabledReason = 'credential-managed';
           else if (!config) disabledReason = 'unsupported';
+          else if (sessionPolicy.mcp === false) disabledReason = 'class-off';
           else if (disabledMcpSet.has(name)) disabledReason = 'session-disabled';
           const enabled = disabledReason === null;
           const prefix = `mcp__${name}__`;
