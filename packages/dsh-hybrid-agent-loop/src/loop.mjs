@@ -862,7 +862,8 @@ var ReactLoopAgent = class {
 				kind: "error",
 				error: error instanceof LlmError ? error.failure : {
 					message: errorChain(error),
-					code: "UNKNOWN"
+					code: route.external && typeof error?.code === "string" && error.code ? error.code : "UNKNOWN",
+					...(route.external && Number.isSafeInteger(error?.status) && error.status >= 100 && error.status <= 599 ? { status: error.status } : {})
 				}
 			} : {
 				kind: "aborted",
