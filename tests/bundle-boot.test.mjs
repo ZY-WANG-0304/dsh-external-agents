@@ -817,6 +817,12 @@ test('DSH web-app bridges PTC tools and imports provider history through the bun
       assert.deepEqual(listedAfterImport.data.sessions.map((item) => item.id), [emptySession.id]);
 
       assert.equal(named.sessionIds.includes(importedId), false);
+      // Check before the first attachment so ownership cannot mask a bad cwd.
+      const unrelated = await repository.create(mkdtempSync(join(tempRoot, 'unrelated-')), 'Unrelated');
+      const wrong = await importApi('import', null, { ...body, workspaceId: unrelated.id });
+      assert.equal(wrong.status, 400);
+      assert.equal(wrong.data.code, 'workspace-mismatch');
+      assert.deepEqual(unrelated.sessionIds, []);
       const attached = await importApi('import', null, { ...body, projectId:'planning', key:scoped.key });
       assert.equal(attached.data.workspaceId, named.id);
       assert.equal(attached.data.reusedWorkspace, true);
