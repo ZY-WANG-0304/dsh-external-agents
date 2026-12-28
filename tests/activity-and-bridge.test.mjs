@@ -5558,3 +5558,416 @@ rl.on('line', (line) => {
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('TurnInputItem protocol: mapping, metadata extraction, ordering, immutability, and default renderer', async () => {
+  const {
+    assembleTurnInputItems,
+    mapMessagesToTurnItems,
+    renderDefaultTurnPrompt,
+  } = await import('../packages/dsh-hybrid-agent-loop/src/turn-input.mjs');
+
+  const baseOpts = {
+    resolveFilePath: att => att?.savedPath,
+    resolveImagePath: att => att?.savedPath,
+    createInputError: (reason, message) => Object.assign(new Error(reason), { messageId: message?.id }),
+    allowImages: true,
+    modelName: 'test-model',
+  };
+
+  // 1. Mixed user + context items with rich metadata
+  const messageItems = mapMessagesToTurnItems([
+    {
+      id: 'm0',
+      source: { kind: 'tmux-context', form: 'snapshot', sections: [{ name: 'tmux-context', text: 'pane 1' }] },
+      content: [{ type: 'text', text: 'Tmux: main:0.1' }],
+    },
+    {
+      id: 'm1',
+      source: { kind: 'user' },
+      content: [
+        { type: 'text', text: 'Check this' },
+        { type: 'image', attachment: { savedPath: '/tmp/a.png', name: 'a.png' } },
+        { type: 'file', attachment: { savedPath: '/tmp/spec.md', name: 'spec.md' } },
+      ],
+    },
+    {
+      id: 'm2',
+      source: {
+        kind: 'agent-instructions',
+        form: 'instructions',
+        baseline: true,
+        changes: [{ path: 'AGENTS.md' }, { path: 'sub/AGENTS.md' }, { path: 'AGENTS.md' }],
+      },
+      content: [{ type: 'text', text: '<system-reminder>\nInstructions from: AGENTS.md\n</system-reminder>' }],
+    },
+    {
+      id: 'm3',
+      source: { kind: 'skill-invocation', form: 'instructions', name: 'dsh-doc' },
+      content: [{ type: 'text', text: '<skill_content name="dsh-doc">docs</skill_content>' }],
+    },
+    {
+      id: 'm4',
+      source: {
+        kind: 'session-reference',
+        form: 'recall',
+        references: [{ label: 'S1' }, { label: 'S2' }, { label: 'S1' }],
+      },
+      content: [{ type: 'text', text: 'Recalled summary' }],
+    },
+    {
+      id: 'm5',
+      source: { kind: 'plan-mode', form: 'notice', summary: 'Plan mode enabled' },
+      content: [{ type: 'text', text: 'Plan mode is now active.' }],
+    },
+    {
+      id: 'm6',
+      source: { kind: 'skill-catalog', form: 'catalog' },
+      content: [{ type: 'text', text: '<system-reminder>skills</system-reminder>' }],
+    },
+    {
+      id: 'm7',
+      source: { kind: 'custom-plugin-x', form: 'unknown-form', summary: 'Custom notice' },
+      content: [{ type: 'text', text: 'Plugin payload' }],
+    },
+  ], baseOpts);
+
+  assert.equal(Object.isFrozen(messageItems), true);
+  assert.equal(messageItems.length, 8);
+  assert.deepEqual(messageItems[0], {
+    kind: 'context',
+    source: 'tmux-context',
+    form: 'snapshot',
+    text: 'Tmux: main:0.1',
+  });
+  assert.deepEqual(messageItems[1], {
+    kind: 'user',
+    text: 'Check this\n\n[Image 1]\n\n[File: spec.md at /tmp/spec.md]',
+    attachments: [{ path: '/tmp/a.png', mediaType: 'image/png', name: 'a.png' }],
+  });
+  assert.deepEqual(messageItems[2], {
+    kind: 'context',
+    source: 'agent-instructions',
+    form: 'instructions',
+    baseline: true,
+    paths: ['AGENTS.md', 'sub/AGENTS.md'],
+    label: 'AGENTS.md, sub/AGENTS.md',
+    text: '<system-reminder>\nInstructions from: AGENTS.md\n</system-reminder>',
+  });
+  assert.equal(messageItems[3].label, 'dsh-doc');
+  assert.equal(messageItems[4].label, 'S1, S2');
+  assert.equal(messageItems[5].summary, 'Plan mode enabled');
+  assert.equal(messageItems[7].source, 'custom-plugin-x');
+  assert.equal('form' in messageItems[7], false, 'unknown form must not be passed through');
+  assert.equal(messageItems[7].summary, 'Custom notice');
+
+  // 2. Deterministic assembly order
+  const assembled = assembleTurnInputItems({
+    combinedSystemPromptAppend: '<dsh-host-environment>env</dsh-host-environment>',
+    supportsSystemPromptAppend: false,
+    promptPrefixes: ['Prefix 1'],
+    handoffMode: 'incremental',
+    priorHandoff: '<conversation-handoff>prior</conversation-handoff>',
+    messageItems,
+  });
+  assert.equal(Object.isFrozen(assembled), true);
+  assert.deepEqual(
+    assembled.map(item => item.kind),
+    ['prefix', 'prefix', 'handoff', 'context', 'user', 'context', 'context', 'context', 'context', 'context', 'context'],
+  );
+  assert.equal(assembled[2].mode, 'incremental');
+
+  // 3. Default renderer unconditionally skips plan-mode, agent-instructions, and skill-catalog, wraps non-XML context
+  const rendered = renderDefaultTurnPrompt(assembled);
+  assert.equal(rendered.attachments.length, 1);
+  assert.doesNotMatch(rendered.prompt, /Plan mode is now active/);
+  assert.doesNotMatch(rendered.prompt, /Instructions from: AGENTS\.md/);
+  assert.doesNotMatch(rendered.prompt, /<system-reminder>skills<\/system-reminder>/);
+  assert.match(rendered.prompt, /<dsh-context source="tmux-context" form="snapshot">\nTmux: main:0\.1\n<\/dsh-context>/);
+  assert.match(rendered.prompt, /<skill_content name="dsh-doc">docs<\/skill_content>/);
+  assert.doesNotMatch(rendered.prompt, /<dsh-context[^>]*><skill_content/);
+  assert.match(rendered.prompt, /Current user request:\nCheck this\n\n\[Image 1\]\n\n\[File: spec\.md at \/tmp\/spec\.md\]$/);
+
+  // 4. Context-only wakeup (no user item) does not emit Current user request:
+  const contextOnly = mapMessagesToTurnItems([
+    { id: 's1', source: { kind: 'schedule', form: 'notice', summary: 'Daily check' }, content: [{ type: 'text', text: 'Run daily check' }] },
+  ], baseOpts);
+  const renderedContextOnly = renderDefaultTurnPrompt(contextOnly);
+  assert.doesNotMatch(renderedContextOnly.prompt, /Current user request:/);
+  assert.match(renderedContextOnly.prompt, /<dsh-context source="schedule" form="notice">\nRun daily check\n<\/dsh-context>/);
+
+  // 5. Empty retry is valid and renders to "Continue."
+  const retryItems = mapMessagesToTurnItems([
+    { id: 'r1', source: { kind: 'retry' }, content: [] },
+  ], baseOpts);
+  assert.deepEqual(retryItems, [{ kind: 'retry' }]);
+  assert.equal(renderDefaultTurnPrompt(retryItems).prompt, 'Continue.');
+
+  // 6. Empty non-retry throws
+  assert.throws(
+    () => mapMessagesToTurnItems([{ id: 'e1', source: { kind: 'user' }, content: [] }], baseOpts),
+    /External input contains no text or images/,
+  );
+});
+
+test('historyTurns skips ephemeral/redundant context sources and retains conversational sources', async () => {
+  const { historyTurns } = await import('../packages/dsh-hybrid-agent-loop/src/history.mjs');
+  const textMsg = (kind, text) => ({ role: 'user', source: { kind }, content: [{ type: 'text', text }] });
+  const turns = historyTurns([
+    { seq: 1, turn: 1, message: textMsg('runtime-context', 'SKIP_RUNTIME') },
+    { seq: 2, turn: 1, message: textMsg('agent-instructions', 'SKIP_INSTRUCTIONS') },
+    { seq: 3, turn: 1, message: textMsg('skill-catalog', 'SKIP_CATALOG') },
+    { seq: 4, turn: 1, message: textMsg('time-context', 'SKIP_TIME') },
+    { seq: 5, turn: 1, message: textMsg('tmux-context', 'SKIP_TMUX') },
+    { seq: 6, turn: 1, message: textMsg('plan-mode', 'SKIP_PLAN') },
+    { seq: 7, turn: 1, message: textMsg('user', 'KEEP_USER') },
+    { seq: 8, turn: 1, message: textMsg('session-reference', 'KEEP_REF') },
+    { seq: 9, turn: 1, message: textMsg('skill-invocation', 'KEEP_SKILL') },
+    { seq: 10, turn: 1, message: textMsg('action-cards', 'KEEP_CARD') },
+    { seq: 11, turn: 1, message: textMsg('compact-checkpoint', 'KEEP_COMPACT') },
+    { seq: 12, turn: 1, message: textMsg('subagent-settled', 'KEEP_SUBAGENT') },
+    { seq: 13, turn: 1, message: textMsg('custom-plugin', 'KEEP_UNKNOWN') },
+  ]);
+  const kept = turns.flatMap(t => t.items.map(i => i.text));
+  assert.deepEqual(kept, [
+    'KEEP_USER',
+    'KEEP_REF',
+    'KEEP_SKILL',
+    'KEEP_CARD',
+    'KEEP_COMPACT',
+    'KEEP_SUBAGENT',
+    'KEEP_UNKNOWN',
+  ]);
+});
+
+test('Codex, Claude, and Antigravity drivers apply provider-specific TurnInputItem routing', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-items-drivers-'));
+  try {
+    const items = [
+      { kind: 'handoff', mode: 'incremental', text: '<conversation-handoff>prior</conversation-handoff>' },
+      {
+        kind: 'context',
+        source: 'agent-instructions',
+        form: 'instructions',
+        baseline: true,
+        paths: ['AGENTS.md'],
+        label: 'AGENTS.md',
+        text: '<system-reminder>AGENTS_ONLY</system-reminder>',
+      },
+      {
+        kind: 'context',
+        source: 'agent-instructions',
+        form: 'instructions',
+        baseline: true,
+        paths: ['CLAUDE.md'],
+        label: 'CLAUDE.md',
+        text: '<system-reminder>CLAUDE_ONLY</system-reminder>',
+      },
+      {
+        kind: 'context',
+        source: 'agent-instructions',
+        form: 'instructions',
+        paths: ['AGENTS.md'],
+        label: 'AGENTS.md',
+        text: '<system-reminder>AGENTS_DELTA</system-reminder>',
+      },
+      { kind: 'context', source: 'plan-mode', form: 'notice', text: 'PLAN_NOTICE' },
+      { kind: 'context', source: 'skill-catalog', form: 'catalog', text: '<system-reminder>CATALOG</system-reminder>' },
+      { kind: 'context', source: 'time-context', form: 'snapshot', text: 'TIME_NOW' },
+      { kind: 'user', text: 'USER_REQUEST' },
+    ];
+
+    // Codex: skips all agent-instructions, plan-mode, and skill-catalog
+    const codexLog = join(root, 'codex.json');
+    const fakeCodex = join(root, 'codex.mjs');
+    writeFileSync(fakeCodex, `#!${process.execPath}
+import { writeFileSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+const seen = [];
+createInterface({ input: process.stdin }).on('line', line => {
+  const msg = JSON.parse(line);
+  seen.push(msg);
+  if (msg.method === 'initialize') return console.log(JSON.stringify({ id: msg.id, result: {} }));
+  if (msg.method === 'thread/start') return console.log(JSON.stringify({ id: msg.id, result: { thread: { id: 't1' } } }));
+  if (msg.method === 'turn/start') {
+    writeFileSync(${JSON.stringify(codexLog)}, JSON.stringify(seen));
+    console.log(JSON.stringify({ id: msg.id, result: { turn: { id: 'turn-1' } } }));
+    console.log(JSON.stringify({ method: 'turn/completed', params: { turn: { id: 'turn-1', status: 'completed' } } }));
+  }
+});`, { mode: 0o755 });
+    const codex = createCodexDriver({ binaryPath: fakeCodex });
+    await codex.startTurn(
+      { cwd: root, permission: 'default', prompt: 'fallback', items },
+      { emit() {}, request: async () => ({ supported: false }) },
+    ).done;
+    const codexTurn = JSON.parse(readFileSync(codexLog, 'utf8')).find(m => m.method === 'turn/start');
+    const codexTexts = codexTurn.params.input.map(b => b.text);
+    assert.equal(codexTexts.some(t => t.includes('AGENTS_ONLY')), false, 'Codex skips agent-instructions');
+    assert.equal(codexTexts.some(t => t.includes('CLAUDE_ONLY')), false, 'Codex skips agent-instructions');
+    assert.equal(codexTexts.some(t => t.includes('AGENTS_DELTA')), false, 'Codex skips agent-instructions');
+    assert.equal(codexTexts.some(t => t.includes('PLAN_NOTICE')), false);
+    assert.equal(codexTexts.some(t => t.includes('CATALOG')), false);
+    assert.equal(codexTexts.some(t => t.includes('<dsh-context source="time-context" form="snapshot">\nTIME_NOW\n</dsh-context>')), true);
+    assert.equal(codexTexts.at(-1), 'USER_REQUEST');
+
+    // Claude: skips all agent-instructions, wraps non-user blocks in <system-reminder>,
+    // and deduplicates leading /skill invocation when natively mounted in input.skills
+    const claudeLog = join(root, 'claude.json');
+    const fakeClaude = join(root, 'claude.mjs');
+    writeFileSync(fakeClaude, `#!${process.execPath}
+import { writeFileSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+createInterface({ input: process.stdin }).on('line', line => {
+  const msg = JSON.parse(line);
+  if (msg.type === 'user') {
+    writeFileSync(${JSON.stringify(claudeLog)}, JSON.stringify(msg.message.content));
+    console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: 'ok', session_id: 'c1' }));
+  }
+});`, { mode: 0o755 });
+    // Claude Case 1: leading /dsh-doc as first deliverable block deduplicates mounted skill-invocation
+    const claude = createClaudeDriver({ binaryPath: fakeClaude });
+    const claudeDirectItems = [
+      { kind: 'context', source: 'agent-instructions', form: 'instructions', baseline: true, paths: ['CLAUDE.md'], text: '<system-reminder>CLAUDE_ONLY</system-reminder>' },
+      { kind: 'context', source: 'plan-mode', form: 'notice', text: 'PLAN_NOTICE' },
+      { kind: 'context', source: 'skill-catalog', form: 'catalog', text: '<system-reminder>CATALOG</system-reminder>' },
+      { kind: 'user', text: '/dsh-doc USER_REQUEST' },
+      { kind: 'context', source: 'skill-invocation', form: 'instructions', label: 'dsh-doc', text: '<skill_content name="dsh-doc">NATIVE_SKILL_BODY</skill_content>' },
+      { kind: 'context', source: 'skill-invocation', form: 'instructions', label: 'private-only', text: '<skill_content name="private-only">PRIVATE_SKILL_BODY</skill_content>' },
+    ];
+    await claude.startTurn(
+      {
+        cwd: root,
+        permission: 'default',
+        prompt: 'fallback',
+        items: claudeDirectItems,
+        skills: [{ name: 'dsh-doc', description: 'docs', content: '# docs' }],
+      },
+      { emit() {}, request: async () => ({ supported: false }) },
+    ).done;
+    const claudeDirect = JSON.parse(readFileSync(claudeLog, 'utf8'));
+    assert.ok(Array.isArray(claudeDirect));
+    const directTexts = claudeDirect.map(b => b.text);
+    assert.equal(directTexts.some(t => t.includes('CLAUDE_ONLY')), false);
+    assert.equal(directTexts.some(t => t.includes('PLAN_NOTICE')), false);
+    assert.equal(directTexts.some(t => t.includes('CATALOG')), false);
+    assert.equal(directTexts.some(t => t.includes('NATIVE_SKILL_BODY')), false, 'Claude skips leading /skill already mounted natively');
+    assert.equal(directTexts.some(t => t.includes('PRIVATE_SKILL_BODY') && t.startsWith('<system-reminder>')), true);
+    assert.equal(directTexts[0], '/dsh-doc USER_REQUEST');
+
+    // Claude Case 2: with preceding handoff/context or multiple user items, retains skill-invocation & wraps non-user blocks in <system-reminder>
+    const claudeMultiItems = [
+      ...items.slice(0, -1),
+      { kind: 'user', text: 'First question' },
+      { kind: 'user', text: '/dsh-doc USER_REQUEST' },
+      { kind: 'context', source: 'skill-invocation', form: 'instructions', label: 'dsh-doc', text: '<skill_content name="dsh-doc">NATIVE_SKILL_BODY</skill_content>' },
+    ];
+    await claude.startTurn(
+      {
+        cwd: root,
+        permission: 'default',
+        prompt: 'fallback',
+        items: claudeMultiItems,
+        skills: [{ name: 'dsh-doc', description: 'docs', content: '# docs' }],
+      },
+      { emit() {}, request: async () => ({ supported: false }) },
+    ).done;
+    const claudeContent = JSON.parse(readFileSync(claudeLog, 'utf8'));
+    assert.ok(Array.isArray(claudeContent), 'Claude sends multi-block content array when multiple items exist');
+    const claudeTexts = claudeContent.map(b => b.text);
+    assert.equal(claudeTexts.some(t => t.includes('CLAUDE_ONLY')), false, 'Claude skips agent-instructions');
+    assert.equal(claudeTexts.some(t => t.includes('AGENTS_ONLY')), false, 'Claude skips agent-instructions');
+    assert.equal(claudeTexts.some(t => t.includes('NATIVE_SKILL_BODY')), true, 'Claude retains skill-invocation when /skill is not first deliverable block');
+    assert.match(claudeTexts[0], /^<system-reminder>\n<conversation-handoff>prior<\/conversation-handoff>\n<\/system-reminder>$/);
+    assert.equal(claudeTexts.some(t => /^<system-reminder>\n<dsh-context source="time-context" form="snapshot">\nTIME_NOW\n<\/dsh-context>\n<\/system-reminder>$/.test(t)), true);
+    assert.equal(claudeTexts.includes('/dsh-doc USER_REQUEST'), true);
+
+    // Antigravity: skips agent-instructions/plan-mode/skill-catalog, marks non-user blocks with ACP assistant annotations
+    const agyLog = join(root, 'agy.json');
+    const fakeAgy = join(root, 'agy.mjs');
+    writeFileSync(fakeAgy, `#!${process.execPath}
+import { writeFileSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+createInterface({ input: process.stdin }).on('line', line => {
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') return console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } }));
+  if (msg.method === 'session/new') return console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'a1' } }));
+  if (msg.method === 'session/prompt') {
+    writeFileSync(${JSON.stringify(agyLog)}, JSON.stringify(msg.params.prompt));
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } }));
+  }
+});`, { mode: 0o755 });
+    const agy = createAntigravityDriver({ binaryPath: fakeAgy });
+    await agy.startTurn(
+      { cwd: root, permission: 'default', prompt: 'fallback', items },
+      { emit() {}, request: async () => ({ supported: false }) },
+    ).done;
+    const agyPrompt = JSON.parse(readFileSync(agyLog, 'utf8'));
+    const agyTexts = agyPrompt.map(b => b.text);
+    assert.equal(agyTexts.some(t => t.includes('AGENTS_ONLY')), false, 'Antigravity skips agent-instructions');
+    assert.equal(agyTexts.some(t => t.includes('CLAUDE_ONLY')), false, 'Antigravity skips agent-instructions');
+    assert.equal(agyTexts.some(t => t.includes('PLAN_NOTICE')), false);
+    assert.equal(agyTexts.some(t => t.includes('CATALOG')), false);
+    assert.equal(agyTexts.at(-1), 'USER_REQUEST');
+    assert.deepEqual(agyPrompt[0].annotations, { audience: ['assistant'] });
+    assert.equal(agyPrompt.at(-1).annotations, undefined);
+
+    // All-skipped items must reject instead of falling back to input.prompt
+    const onlySkipped = [{ kind: 'context', source: 'plan-mode', form: 'notice', text: 'SKIP_ME' }];
+    await assert.rejects(
+      () => codex.startTurn({ cwd: root, permission: 'default', prompt: 'LEAKED_PROMPT', items: onlySkipped }, { emit() {}, request: async () => ({ supported: false }) }).done,
+      /no deliverable items/i,
+    );
+    await assert.rejects(
+      () => claude.startTurn({ cwd: root, permission: 'default', prompt: 'LEAKED_PROMPT', items: onlySkipped }, { emit() {}, request: async () => ({ supported: false }) }).done,
+      /no deliverable items/i,
+    );
+    await assert.rejects(
+      () => agy.startTurn({ cwd: root, permission: 'default', prompt: 'LEAKED_PROMPT', items: onlySkipped }, { emit() {}, request: async () => ({ supported: false }) }).done,
+      /no deliverable items/i,
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('TurnInputItem CR edge cases: multi-message image renumbering, XML escaping, sibling tags, and null source', async () => {
+  const {
+    formatContextItemText,
+    isSingleXmlElement,
+    mapMessagesToTurnItems,
+    renderDefaultTurnPrompt,
+  } = await import('../packages/dsh-hybrid-agent-loop/src/turn-input.mjs');
+  const { formatExternalContextText } = await import('../packages/dsh-external-agent-providers/src/turn-input-format.mjs');
+
+  const opts = {
+    resolveFilePath: a => a?.savedPath,
+    resolveImagePath: a => a?.savedPath,
+    createInputError: r => new Error(r),
+  };
+
+  // 1. Multi-message image renumbering
+  const multiImgItems = mapMessagesToTurnItems([
+    { source: { kind: 'user' }, content: [{ type: 'text', text: 'First' }, { type: 'image', attachment: { savedPath: '/tmp/1.png' } }] },
+    { source: { kind: 'user' }, content: [{ type: 'text', text: 'Second' }, { type: 'image', attachment: { savedPath: '/tmp/2.png' } }] },
+  ], opts);
+  const rendered = renderDefaultTurnPrompt(multiImgItems);
+  assert.equal(rendered.attachments.length, 2);
+  assert.match(rendered.prompt, /First\n\n\[Image 1\]\n\nSecond\n\n\[Image 2\]/);
+
+  // 2. Legacy message without `source` defaults to user
+  const legacyItems = mapMessagesToTurnItems([{ content: [{ type: 'text', text: 'legacy prompt' }] }], opts);
+  assert.deepEqual(legacyItems, [{ kind: 'user', text: 'legacy prompt' }]);
+
+  // 3. Sibling and self-closing XML tags are handled accurately
+  assert.equal(isSingleXmlElement('<b>a</b> raw <b>b</b>'), false);
+  assert.equal(isSingleXmlElement('<system-reminder>a</system-reminder>\nraw\n<system-reminder>b</system-reminder>', 'system-reminder'), false);
+  assert.equal(isSingleXmlElement('<system-reminder><b>ok</b></system-reminder>', 'system-reminder'), true);
+  assert.equal(isSingleXmlElement('<note><note x="1"/>inner</note>'), true);
+  assert.equal(isSingleXmlElement('<note x="1"/> raw </note>'), false);
+  assert.equal(isSingleXmlElement('<note x="1"/>'), true);
+
+  // 4. XML attribute escaping for &, ", <, > in both turn-input and provider helper
+  const tricky = { source: 'session-reference', form: 'recall', label: 'Fix a > b & "c" < d', text: '<b>a</b> raw <b>b</b>' };
+  const expectedAttr = 'label="Fix a &gt; b &amp; &quot;c&quot; &lt; d"';
+  assert.match(formatContextItemText(tricky), new RegExp(expectedAttr));
+  assert.match(formatExternalContextText(tricky), new RegExp(expectedAttr));
+});
