@@ -5776,7 +5776,7 @@ test('Codex, Claude, and Antigravity drivers apply provider-specific TurnInputIt
       { kind: 'user', text: 'USER_REQUEST' },
     ];
 
-    // Codex: skips baseline AGENTS.md, keeps baseline CLAUDE.md and non-baseline AGENTS.md delta
+    // Codex: skips all agent-instructions, plan-mode, and skill-catalog
     const codexLog = join(root, 'codex.json');
     const fakeCodex = join(root, 'codex.mjs');
     writeFileSync(fakeCodex, `#!${process.execPath}
@@ -5823,9 +5823,12 @@ createInterface({ input: process.stdin }).on('line', line => {
     console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: 'ok', session_id: 'c1' }));
   }
 });`, { mode: 0o755 });
+    // Claude Case 1: leading /dsh-doc as first deliverable block deduplicates mounted skill-invocation
     const claude = createClaudeDriver({ binaryPath: fakeClaude });
-    const claudeItems = [
-      ...items.slice(0, -1),
+    const claudeDirectItems = [
+      { kind: 'context', source: 'agent-instructions', form: 'instructions', baseline: true, paths: ['CLAUDE.md'], text: '<system-reminder>CLAUDE_ONLY</system-reminder>' },
+      { kind: 'context', source: 'plan-mode', form: 'notice', text: 'PLAN_NOTICE' },
+      { kind: 'context', source: 'skill-catalog', form: 'catalog', text: '<system-reminder>CATALOG</system-reminder>' },
       { kind: 'user', text: '/dsh-doc USER_REQUEST' },
       { kind: 'context', source: 'skill-invocation', form: 'instructions', label: 'dsh-doc', text: '<skill_content name="dsh-doc">NATIVE_SKILL_BODY</skill_content>' },
       { kind: 'context', source: 'skill-invocation', form: 'instructions', label: 'private-only', text: '<skill_content name="private-only">PRIVATE_SKILL_BODY</skill_content>' },
@@ -5835,9 +5838,35 @@ createInterface({ input: process.stdin }).on('line', line => {
         cwd: root,
         permission: 'default',
         prompt: 'fallback',
-        items: claudeItems,
+        items: claudeDirectItems,
         skills: [{ name: 'dsh-doc', description: 'docs', content: '# docs' }],
-        mcpServers: { dsh_host: { command: 'node', args: [] } },
+      },
+      { emit() {}, request: async () => ({ supported: false }) },
+    ).done;
+    const claudeDirect = JSON.parse(readFileSync(claudeLog, 'utf8'));
+    assert.ok(Array.isArray(claudeDirect));
+    const directTexts = claudeDirect.map(b => b.text);
+    assert.equal(directTexts.some(t => t.includes('CLAUDE_ONLY')), false);
+    assert.equal(directTexts.some(t => t.includes('PLAN_NOTICE')), false);
+    assert.equal(directTexts.some(t => t.includes('CATALOG')), false);
+    assert.equal(directTexts.some(t => t.includes('NATIVE_SKILL_BODY')), false, 'Claude skips leading /skill already mounted natively');
+    assert.equal(directTexts.some(t => t.includes('PRIVATE_SKILL_BODY') && t.startsWith('<system-reminder>')), true);
+    assert.equal(directTexts[0], '/dsh-doc USER_REQUEST');
+
+    // Claude Case 2: with preceding handoff/context or multiple user items, retains skill-invocation & wraps non-user blocks in <system-reminder>
+    const claudeMultiItems = [
+      ...items.slice(0, -1),
+      { kind: 'user', text: 'First question' },
+      { kind: 'user', text: '/dsh-doc USER_REQUEST' },
+      { kind: 'context', source: 'skill-invocation', form: 'instructions', label: 'dsh-doc', text: '<skill_content name="dsh-doc">NATIVE_SKILL_BODY</skill_content>' },
+    ];
+    await claude.startTurn(
+      {
+        cwd: root,
+        permission: 'default',
+        prompt: 'fallback',
+        items: claudeMultiItems,
+        skills: [{ name: 'dsh-doc', description: 'docs', content: '# docs' }],
       },
       { emit() {}, request: async () => ({ supported: false }) },
     ).done;
@@ -5846,10 +5875,7 @@ createInterface({ input: process.stdin }).on('line', line => {
     const claudeTexts = claudeContent.map(b => b.text);
     assert.equal(claudeTexts.some(t => t.includes('CLAUDE_ONLY')), false, 'Claude skips agent-instructions');
     assert.equal(claudeTexts.some(t => t.includes('AGENTS_ONLY')), false, 'Claude skips agent-instructions');
-    assert.equal(claudeTexts.some(t => t.includes('PLAN_NOTICE')), false);
-    assert.equal(claudeTexts.some(t => t.includes('CATALOG')), false);
-    assert.equal(claudeTexts.some(t => t.includes('NATIVE_SKILL_BODY')), false, 'Claude skips leading /skill already mounted natively');
-    assert.equal(claudeTexts.some(t => t.includes('PRIVATE_SKILL_BODY') && t.startsWith('<system-reminder>')), true, 'Claude retains unmounted skill-invocation wrapped in <system-reminder>');
+    assert.equal(claudeTexts.some(t => t.includes('NATIVE_SKILL_BODY')), true, 'Claude retains skill-invocation when /skill is not first deliverable block');
     assert.match(claudeTexts[0], /^<system-reminder>\n<conversation-handoff>prior<\/conversation-handoff>\n<\/system-reminder>$/);
     assert.equal(claudeTexts.some(t => /^<system-reminder>\n<dsh-context source="time-context" form="snapshot">\nTIME_NOW\n<\/dsh-context>\n<\/system-reminder>$/.test(t)), true);
     assert.equal(claudeTexts.includes('/dsh-doc USER_REQUEST'), true);
@@ -5883,7 +5909,62 @@ createInterface({ input: process.stdin }).on('line', line => {
     assert.equal(agyTexts.at(-1), 'USER_REQUEST');
     assert.deepEqual(agyPrompt[0].annotations, { audience: ['assistant'] });
     assert.equal(agyPrompt.at(-1).annotations, undefined);
+
+    // All-skipped items must reject instead of falling back to input.prompt
+    const onlySkipped = [{ kind: 'context', source: 'plan-mode', form: 'notice', text: 'SKIP_ME' }];
+    await assert.rejects(
+      () => codex.startTurn({ cwd: root, permission: 'default', prompt: 'LEAKED_PROMPT', items: onlySkipped }, { emit() {}, request: async () => ({ supported: false }) }).done,
+      /no deliverable items/i,
+    );
+    await assert.rejects(
+      () => claude.startTurn({ cwd: root, permission: 'default', prompt: 'LEAKED_PROMPT', items: onlySkipped }, { emit() {}, request: async () => ({ supported: false }) }).done,
+      /no deliverable items/i,
+    );
+    await assert.rejects(
+      () => agy.startTurn({ cwd: root, permission: 'default', prompt: 'LEAKED_PROMPT', items: onlySkipped }, { emit() {}, request: async () => ({ supported: false }) }).done,
+      /no deliverable items/i,
+    );
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('TurnInputItem CR edge cases: multi-message image renumbering, XML escaping, sibling tags, and null source', async () => {
+  const {
+    formatContextItemText,
+    isSingleXmlElement,
+    mapMessagesToTurnItems,
+    renderDefaultTurnPrompt,
+  } = await import('../packages/dsh-hybrid-agent-loop/src/turn-input.mjs');
+  const { formatExternalContextText } = await import('../packages/dsh-external-agent-providers/src/turn-input-format.mjs');
+
+  const opts = {
+    resolveFilePath: a => a?.savedPath,
+    resolveImagePath: a => a?.savedPath,
+    createInputError: r => new Error(r),
+  };
+
+  // 1. Multi-message image renumbering
+  const multiImgItems = mapMessagesToTurnItems([
+    { source: { kind: 'user' }, content: [{ type: 'text', text: 'First' }, { type: 'image', attachment: { savedPath: '/tmp/1.png' } }] },
+    { source: { kind: 'user' }, content: [{ type: 'text', text: 'Second' }, { type: 'image', attachment: { savedPath: '/tmp/2.png' } }] },
+  ], opts);
+  const rendered = renderDefaultTurnPrompt(multiImgItems);
+  assert.equal(rendered.attachments.length, 2);
+  assert.match(rendered.prompt, /First\n\n\[Image 1\]\n\nSecond\n\n\[Image 2\]/);
+
+  // 2. Legacy message without `source` defaults to user
+  const legacyItems = mapMessagesToTurnItems([{ content: [{ type: 'text', text: 'legacy prompt' }] }], opts);
+  assert.deepEqual(legacyItems, [{ kind: 'user', text: 'legacy prompt' }]);
+
+  // 3. Sibling XML tags are NOT misclassified as single root element
+  assert.equal(isSingleXmlElement('<b>a</b> raw <b>b</b>'), false);
+  assert.equal(isSingleXmlElement('<system-reminder>a</system-reminder>\nraw\n<system-reminder>b</system-reminder>', 'system-reminder'), false);
+  assert.equal(isSingleXmlElement('<system-reminder><b>ok</b></system-reminder>', 'system-reminder'), true);
+
+  // 4. XML attribute escaping for &, ", <, > in both turn-input and provider helper
+  const tricky = { source: 'session-reference', form: 'recall', label: 'Fix a > b & "c" < d', text: '<b>a</b> raw <b>b</b>' };
+  const expectedAttr = 'label="Fix a &gt; b &amp; &quot;c&quot; &lt; d"';
+  assert.match(formatContextItemText(tricky), new RegExp(expectedAttr));
+  assert.match(formatExternalContextText(tricky), new RegExp(expectedAttr));
 });

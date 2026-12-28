@@ -41,8 +41,9 @@ function isLiveSteerEligibleDecision(decision, message) {
   for (const entry of decision.messages) {
     if (entry?.id === message.id) {
       matched += 1;
-    } else if (entry?.source?.kind === 'user') {
-      return false;
+    } else {
+      const kind = typeof entry?.source?.kind === 'string' ? entry.source.kind.trim() : '';
+      if (!kind || kind === 'user' || kind === 'retry') return false;
     }
   }
   return matched === 1;
@@ -76,7 +77,7 @@ export function executionHost(params, StreamAttempt) {
       },
       admittedMessages(message) {
         return route.liveAdmission?.message === message && route.liveAdmission.decision?.kind === 'enter'
-          ? route.liveAdmission.decision.messages
+          ? [...route.liveAdmission.decision.messages]
           : [message];
       },
       acknowledge(message, admittedMessages) {

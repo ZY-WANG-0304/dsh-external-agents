@@ -10,6 +10,10 @@ import { execFile } from 'node:child_process';
 import { readFileSync, statSync } from 'node:fs';
 import { delimiter } from 'node:path';
 import { extractTextResult, formatPlanLines, inferActivityKind, normalizeStatus } from '../activity.mjs';
+import {
+  SKIPPED_EXTERNAL_CONTEXT_SOURCES,
+  formatExternalContextText,
+} from '../turn-input-format.mjs';
 import { findBinaryExecutable, searchPaths, spawnJsonLineProcess } from '../runtime-kit.mjs';
 
 const DEFAULT_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
@@ -89,18 +93,6 @@ function buildAcpPromptBlocks(promptText, attachments = [], supportsImage = true
   return [...imageBlocks, { type: 'text', text: combinedText }];
 }
 
-const ACP_XML_WRAPPED_RE = /^<([a-zA-Z][\w:-]*)(?:\s[^>]*)?>[\s\S]*<\/\1>$/;
-
-function formatAcpContextText(item) {
-  const trimmed = String(item.text || '').trim();
-  if (!trimmed) return '';
-  if (ACP_XML_WRAPPED_RE.test(trimmed)) return item.text;
-  const attrs = [`source="${String(item.source || 'unknown').replace(/"/g, '&quot;')}"`];
-  if (item.form) attrs.push(`form="${String(item.form).replace(/"/g, '&quot;')}"`);
-  if (item.label) attrs.push(`label="${String(item.label).replace(/"/g, '&quot;')}"`);
-  return `<dsh-context ${attrs.join(' ')}>\n${item.text}\n</dsh-context>`;
-}
-
 const ACP_ASSISTANT_ANNOTATIONS = Object.freeze({ audience: ['assistant'] });
 
 function markAcpAssistantBlocks(blocks) {
@@ -117,14 +109,8 @@ function buildAcpPromptBlocksFromItems(items, promptPrefixes, supportsImage) {
   for (const item of items) {
     if (!item || typeof item !== 'object') continue;
     if (item.kind === 'context') {
-      if (
-        item.source === 'plan-mode' ||
-        item.source === 'agent-instructions' ||
-        item.source === 'skill-catalog'
-      ) {
-        continue;
-      }
-      const formatted = formatAcpContextText(item);
+      if (SKIPPED_EXTERNAL_CONTEXT_SOURCES.has(item.source)) continue;
+      const formatted = formatExternalContextText(item);
       if (formatted || item.attachments?.length) {
         blocks.push(...markAcpAssistantBlocks(buildAcpPromptBlocks(formatted, item.attachments || [], supportsImage)));
       }
@@ -523,15 +509,16 @@ export function createAntigravityDriver(options = {}) {
             ? `${promptPrefixes.join('\n\n')}\n\n${input.prompt}`
             : input.prompt;
         const supportsImage = info?.agentCapabilities?.promptCapabilities?.image !== false;
-        const structuredBlocks =
-          Array.isArray(input.items) && input.items.length > 0
-            ? buildAcpPromptBlocksFromItems(input.items, promptPrefixes, supportsImage)
-            : [];
+        const hasStructuredItems = Array.isArray(input.items) && input.items.length > 0;
+        const promptBlocks = hasStructuredItems
+          ? buildAcpPromptBlocksFromItems(input.items, promptPrefixes, supportsImage)
+          : buildAcpPromptBlocks(promptText, input.attachments, supportsImage);
+        if (hasStructuredItems && promptBlocks.length === 0) {
+          throw new Error('Turn input contains no deliverable items after provider filtering');
+        }
         const result = await proc.rpc('session/prompt', {
           sessionId,
-          prompt: structuredBlocks.length > 0
-            ? structuredBlocks
-            : buildAcpPromptBlocks(promptText, input.attachments, supportsImage),
+          prompt: promptBlocks,
         });
         if (result?.usage) {
           const { inputTokens, outputTokens, cachedReadTokens, cachedWriteTokens } = result.usage;

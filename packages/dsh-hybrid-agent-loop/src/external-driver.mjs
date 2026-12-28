@@ -150,7 +150,7 @@ export function formatApprovalReason(req) {
  * and legacy `attachment.savedPath` fixtures.
  * @param {readonly any[]} messages
  * @param {any} [ctx]
- * @param {{ allowImages?: boolean; modelName?: string; skipSkillCatalog?: boolean }} [options]
+ * @param {{ allowImages?: boolean; modelName?: string }} [options]
  * @returns {{
  *   text: string;
  *   imagePaths: string[];
@@ -184,6 +184,9 @@ export function extractPromptPayload(messages, ctx, options = {}) {
     modelName: options.modelName ?? '',
   });
   const { prompt: text, attachments: imageAttachments } = renderDefaultTurnPrompt(items);
+  if (!text && imageAttachments.length === 0) {
+    throw new CliInputError('External input contains no deliverable text or images');
+  }
   const imagePaths = imageAttachments.map(item => item.path);
   return { text, imagePaths, imageAttachments, items };
 }

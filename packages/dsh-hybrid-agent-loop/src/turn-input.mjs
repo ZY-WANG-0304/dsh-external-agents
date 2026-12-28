@@ -15,7 +15,38 @@ export const KNOWN_CONTEXT_FORMS = Object.freeze(new Set([
   'recall',
 ]));
 
-const XML_WRAPPED_RE = /^<([a-zA-Z][\w:-]*)(?:\s[^>]*)?>[\s\S]*<\/\1>$/;
+const OPEN_TAG_RE = /^<([a-zA-Z][\w:-]*)(?:\s[^>]*)?>/;
+
+/**
+ * Return true iff `text` (trimmed) is wrapped by a single balanced top-level
+ * XML element (and matches `expectedTag` when given). Rejects sibling tags
+ * such as `<b>a</b> raw <b>b</b>`.
+ * @param {string} text
+ * @param {string} [expectedTag]
+ */
+export function isSingleXmlElement(text, expectedTag) {
+  const trimmed = String(text || '').trim();
+  const open = trimmed.match(OPEN_TAG_RE);
+  if (!open) return false;
+  const tag = open[1];
+  if (expectedTag && tag !== expectedTag) return false;
+  const closeToken = `</${tag}>`;
+  if (!trimmed.endsWith(closeToken)) return false;
+
+  const escaped = tag.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const tokenRe = new RegExp(`<(\\/)?${escaped}(?:\\s[^>]*)?>`, 'g');
+  let depth = 0;
+  let match;
+  while ((match = tokenRe.exec(trimmed)) !== null) {
+    const isClose = Boolean(match[1]);
+    depth += isClose ? -1 : 1;
+    if (depth === 0) {
+      return tokenRe.lastIndex === trimmed.length;
+    }
+    if (depth < 0) return false;
+  }
+  return false;
+}
 
 function uniqueNonEmptyStrings(list, pick) {
   if (!Array.isArray(list) || list.length === 0) return [];
@@ -130,10 +161,14 @@ export function mapMessagesToTurnItems(messages, options) {
 
   for (const message of messages || []) {
     if (!message || typeof message !== 'object') continue;
+    // Legacy/synthetic callers that omit `source` entirely are treated as user prompts;
+    // an explicit `source` object with a missing/blank `kind` maps to `'unknown'`.
     const sourceKind =
-      typeof message.source?.kind === 'string' && message.source.kind.trim()
-        ? message.source.kind.trim()
-        : 'unknown';
+      message.source == null
+        ? 'user'
+        : typeof message.source?.kind === 'string' && message.source.kind.trim()
+          ? message.source.kind.trim()
+          : 'unknown';
     const content = Array.isArray(message.content) ? message.content : [];
     const textParts = [];
     const attachments = [];
@@ -241,17 +276,27 @@ export function assembleTurnInputItems(params) {
 }
 
 /**
- * Format one `context` item for text-based rendering, preserving existing XML wrappers.
+ * Format one `context` item for text-based rendering, preserving existing single-root XML wrappers.
  * @param {{ source: string; form?: string; label?: string; text: string }} item
  */
 export function formatContextItemText(item) {
   const trimmed = String(item.text || '').trim();
   if (!trimmed) return '';
-  if (XML_WRAPPED_RE.test(trimmed)) return item.text;
+  if (isSingleXmlElement(trimmed)) return item.text;
   const attrs = [`source="${escapeXmlAttr(item.source)}"`];
   if (item.form) attrs.push(`form="${escapeXmlAttr(item.form)}"`);
   if (item.label) attrs.push(`label="${escapeXmlAttr(item.label)}"`);
   return `<dsh-context ${attrs.join(' ')}>\n${item.text}\n</dsh-context>`;
+}
+
+function renumberImagePlaceholders(text, offset, count) {
+  if (!text || offset <= 0 || count <= 0) return text;
+  return text.replace(/\[Image (\d+)\]/g, (full, rawIndex) => {
+    const idx = Number(rawIndex);
+    return Number.isSafeInteger(idx) && idx >= 1 && idx <= count
+      ? `[Image ${idx + offset}]`
+      : full;
+  });
 }
 
 /**
@@ -264,7 +309,7 @@ export function formatContextItemText(item) {
 export function renderDefaultTurnPrompt(items) {
   const leadSections = [];
   const contextSections = [];
-  const userParts = [];
+  const userEntries = [];
   const attachments = [];
   let hasUser = false;
   let hasRetry = false;
@@ -279,9 +324,12 @@ export function renderDefaultTurnPrompt(items) {
       ) {
         continue;
       }
-      const formatted = formatContextItemText(item);
+      const itemAttachments = Array.isArray(item.attachments) ? item.attachments : [];
+      const offset = attachments.length;
+      if (itemAttachments.length > 0) attachments.push(...itemAttachments);
+      const renumberedText = renumberImagePlaceholders(item.text, offset, itemAttachments.length);
+      const formatted = formatContextItemText({ ...item, text: renumberedText });
       if (formatted) contextSections.push(formatted);
-      if (Array.isArray(item.attachments)) attachments.push(...item.attachments);
       continue;
     }
     if (item.kind === 'prefix' || item.kind === 'handoff') {
@@ -290,8 +338,11 @@ export function renderDefaultTurnPrompt(items) {
     }
     if (item.kind === 'user') {
       hasUser = true;
-      if (typeof item.text === 'string' && item.text) userParts.push(item.text);
-      if (Array.isArray(item.attachments)) attachments.push(...item.attachments);
+      const itemAttachments = Array.isArray(item.attachments) ? item.attachments : [];
+      const offset = attachments.length;
+      if (itemAttachments.length > 0) attachments.push(...itemAttachments);
+      const renumberedText = renumberImagePlaceholders(item.text || '', offset, itemAttachments.length);
+      userEntries.push({ text: renumberedText, offset, imageCount: itemAttachments.length });
       continue;
     }
     if (item.kind === 'retry') {
@@ -300,6 +351,19 @@ export function renderDefaultTurnPrompt(items) {
   }
 
   const preamble = [...leadSections, ...contextSections];
+  const hasAnyUserText = userEntries.some(entry => entry.text.trim().length > 0);
+  const userParts = [];
+  if (hasAnyUserText) {
+    for (const entry of userEntries) {
+      if (entry.text) {
+        userParts.push(entry.text);
+      } else if (entry.imageCount > 0) {
+        for (let i = 1; i <= entry.imageCount; i += 1) {
+          userParts.push(`[Image ${entry.offset + i}]`);
+        }
+      }
+    }
+  }
   const userText = userParts.join('\n\n');
 
   let prompt;

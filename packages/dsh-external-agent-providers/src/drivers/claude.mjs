@@ -12,6 +12,11 @@ import { delimiter, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { extractTextResult, inferActivityKind } from '../activity.mjs';
 import {
+  SKIPPED_EXTERNAL_CONTEXT_SOURCES,
+  formatExternalContextText,
+  isSingleXmlElement,
+} from '../turn-input-format.mjs';
+import {
   findBinaryExecutable,
   searchPaths,
   spawnJsonLineProcess,
@@ -114,26 +119,18 @@ function buildClaudeUserContent(promptText, attachments = []) {
   return combinedText ? [...imageBlocks, { type: 'text', text: combinedText }] : imageBlocks;
 }
 
-const CLAUDE_XML_WRAPPED_RE = /^<([a-zA-Z][\w:-]*)(?:\s[^>]*)?>[\s\S]*<\/\1>$/;
-const CLAUDE_SYSTEM_REMINDER_RE = /^<system-reminder(?:\s[^>]*)?>[\s\S]*<\/system-reminder>$/;
 const CLAUDE_LEADING_SLASH_SKILL_RE = /^\/([A-Za-z0-9._:-]+)(?:$|\s)/;
 
 function wrapClaudeSystemReminder(text) {
   const trimmed = String(text || '').trim();
   if (!trimmed) return '';
-  if (CLAUDE_SYSTEM_REMINDER_RE.test(trimmed)) return text;
+  if (isSingleXmlElement(trimmed, 'system-reminder')) return text;
   return `<system-reminder>\n${text}\n</system-reminder>`;
 }
 
 function formatClaudeContextText(item) {
-  const trimmed = String(item.text || '').trim();
-  if (!trimmed) return '';
-  if (CLAUDE_SYSTEM_REMINDER_RE.test(trimmed)) return item.text;
-  if (CLAUDE_XML_WRAPPED_RE.test(trimmed)) return wrapClaudeSystemReminder(item.text);
-  const attrs = [`source="${String(item.source || 'unknown').replace(/"/g, '&quot;')}"`];
-  if (item.form) attrs.push(`form="${String(item.form).replace(/"/g, '&quot;')}"`);
-  if (item.label) attrs.push(`label="${String(item.label).replace(/"/g, '&quot;')}"`);
-  return `<system-reminder>\n<dsh-context ${attrs.join(' ')}>\n${item.text}\n</dsh-context>\n</system-reminder>`;
+  const formatted = formatExternalContextText(item);
+  return formatted ? wrapClaudeSystemReminder(formatted) : '';
 }
 
 function toClaudeBlocks(text, attachments = []) {
@@ -143,42 +140,52 @@ function toClaudeBlocks(text, attachments = []) {
 }
 
 function buildClaudeUserContentFromItems(items, { nativeSkillNames = new Set() } = {}) {
-  const leadingSlashSkills = new Set();
-  if (nativeSkillNames.size > 0) {
-    for (const item of items) {
-      if (item?.kind !== 'user' || typeof item.text !== 'string') continue;
-      const match = item.text.trimStart().match(CLAUDE_LEADING_SLASH_SKILL_RE);
-      if (match && nativeSkillNames.has(match[1])) {
-        leadingSlashSkills.add(match[1]);
-      }
-    }
-  }
   const blocks = [];
+  const leadingSlashSkills = new Set();
+  const userItems = items.filter(item => item?.kind === 'user');
+  const singleUserItem = userItems.length === 1 ? userItems[0] : null;
+  let sawDeliverableBeforeUser = false;
+
   for (const item of items) {
     if (!item || typeof item !== 'object') continue;
     if (item.kind === 'context') {
-      if (
-        item.source === 'plan-mode' ||
-        item.source === 'agent-instructions' ||
-        item.source === 'skill-catalog'
-      ) {
-        continue;
-      }
+      if (SKIPPED_EXTERNAL_CONTEXT_SOURCES.has(item.source)) continue;
       if (item.source === 'skill-invocation' && item.label && leadingSlashSkills.has(item.label)) continue;
       const formatted = formatClaudeContextText(item);
       if (formatted || item.attachments?.length) {
-        blocks.push(...toClaudeBlocks(formatted, item.attachments || []));
+        const ctxBlocks = toClaudeBlocks(formatted, item.attachments || []);
+        if (ctxBlocks.length > 0) {
+          if (blocks.length === 0 && singleUserItem) sawDeliverableBeforeUser = true;
+          blocks.push(...ctxBlocks);
+        }
       }
       continue;
     }
     if (item.kind === 'prefix' || item.kind === 'handoff') {
       if (typeof item.text === 'string' && item.text.trim()) {
+        if (blocks.length === 0 && singleUserItem) sawDeliverableBeforeUser = true;
         blocks.push({ type: 'text', text: wrapClaudeSystemReminder(item.text) });
       }
       continue;
     }
     if (item.kind === 'user') {
-      blocks.push(...toClaudeBlocks(item.text || '', item.attachments || []));
+      const userBlocks = toClaudeBlocks(item.text || '', item.attachments || []);
+      // Only skip a matching skill-invocation when this is the sole user item,
+      // appears as the very first deliverable block, and its emitted text still
+      // starts with `/<skill>` (not prefixed by an image fallback note).
+      if (
+        item === singleUserItem &&
+        !sawDeliverableBeforeUser &&
+        nativeSkillNames.size > 0 &&
+        userBlocks.length > 0
+      ) {
+        const firstText = userBlocks.find(b => b.type === 'text')?.text || '';
+        const match = firstText.trimStart().match(CLAUDE_LEADING_SLASH_SKILL_RE);
+        if (match && nativeSkillNames.has(match[1])) {
+          leadingSlashSkills.add(match[1]);
+        }
+      }
+      blocks.push(...userBlocks);
       continue;
     }
     if (item.kind === 'retry') {
@@ -542,15 +549,19 @@ export function createClaudeDriver(options = {}) {
           ? input.skills.map(skill => (typeof skill?.name === 'string' ? skill.name.trim() : '')).filter(Boolean)
           : [],
       );
-      const structuredContent =
-        Array.isArray(input.items) && input.items.length > 0
-          ? buildClaudeUserContentFromItems(input.items, { nativeSkillNames })
-          : null;
+      const hasStructuredItems = Array.isArray(input.items) && input.items.length > 0;
+      const content = hasStructuredItems
+        ? buildClaudeUserContentFromItems(input.items, { nativeSkillNames })
+        : buildClaudeUserContent(input.prompt, input.attachments);
+      if (hasStructuredItems && content === null) {
+        proc.fail(new Error('Turn input contains no deliverable items after provider filtering'));
+        return { done: proc.done.finally(cleanupMcpFile) };
+      }
       const sent = proc.writeLine({
         type: 'user',
         message: {
           role: 'user',
-          content: structuredContent ?? buildClaudeUserContent(input.prompt, input.attachments),
+          content,
         },
         parent_tool_use_id: null,
         session_id: '',

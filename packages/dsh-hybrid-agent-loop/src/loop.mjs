@@ -244,7 +244,9 @@ var ReactLoopInbox = class {
 	acknowledgeLive(message, turn, admittedMessages = [message]) {
 		const start = this.nextStep.indexOf(message);
 		if (start < 0) return;
-		const messagesToAppend = Array.isArray(admittedMessages) && admittedMessages.length > 0 ? admittedMessages : [message];
+		const messagesToAppend = Array.isArray(admittedMessages) && admittedMessages.some((entry) => entry?.id === message.id)
+			? admittedMessages
+			: [message];
 		this.session.append([
 			["agent/inbox/spliced", { target: "next-step", start, removedCount: 1, inserted: [], live: true }],
 			...messagesToAppend.map((entry) => ["user/message", entry, { surfaceOp: "append" }])
