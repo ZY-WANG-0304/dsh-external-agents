@@ -8,6 +8,53 @@ import { ToolCallRecovery } from '@deepseek-ai/dsh-session';
 import { canonicalHeader, headerEquals } from '@deepseek-ai/dsh-session-store';
 
 /**
+ * Normalize external plan/todo entries into DSH's `TodoItem[]` shape.
+ * @param {unknown} entries
+ * @returns {Array<{ content: string; status: 'pending' | 'in_progress' | 'completed' }>}
+ */
+function normalizeTodos(entries) {
+  if (!Array.isArray(entries)) return [];
+  const out = [];
+  for (const entry of entries) {
+    if (!entry || typeof entry !== 'object') continue;
+    const rawContent = entry.content ?? entry.step ?? entry.title ?? entry.text;
+    if (typeof rawContent !== 'string' || !rawContent.trim()) continue;
+    const rawStatus = String(entry.status ?? 'pending').toLowerCase().replace(/-/g, '_');
+    const status =
+      rawStatus === 'completed' || rawStatus === 'done'
+        ? 'completed'
+        : rawStatus === 'in_progress' || rawStatus === 'inprogress' || rawStatus === 'running'
+          ? 'in_progress'
+          : 'pending';
+    out.push({ content: rawContent.trim(), status });
+  }
+  return out;
+}
+
+/**
+ * Map terminal tool activity status to a granular DSH tool error code.
+ * @param {string | undefined} status
+ */
+function externalToolErrorCode(status) {
+  if (status === 'declined') return 'EXTERNAL_TOOL_DECLINED';
+  if (status === 'interrupted') return 'EXTERNAL_TOOL_INTERRUPTED';
+  return 'EXTERNAL_TOOL_FAILED';
+}
+
+/**
+ * Keep only plain JSON-serializable metadata for `tool/result.meta`.
+ * @param {unknown} value
+ */
+function sanitizeMeta(value) {
+  if (value === undefined || value === null) return undefined;
+  try {
+    return JSON.parse(JSON.stringify(value));
+  } catch {
+    return undefined;
+  }
+}
+
+/**
  * Stringify tool arguments deterministically as valid JSON text.
  * @param {unknown} value
  */
@@ -84,6 +131,19 @@ export function sessionProjection(params, host, resolvedModel) {
   let toolRecovery = null;
   let stopRecovery = null;
   const settledText = new Map();
+  let lastTodosJson = null;
+  let activeRetry = null;
+
+  const markRetryStarted = () => {
+    if (!activeRetry || activeRetry.started) return;
+    session.append('llm/retry-started', {
+      retryId: activeRetry.retryId,
+      turn,
+      step: activeRetry.step,
+      retry: activeRetry.retry,
+    });
+    activeRetry.started = true;
+  };
 
   const openStep = (messages = []) => {
     if (stepOpen) return;
@@ -99,6 +159,7 @@ export function sessionProjection(params, host, resolvedModel) {
     requestHeaderLogged = true;
     onStepChange(stepNumber);
     stepOpen = true;
+    activeRetry = null;
     toolRecovery = new ToolCallRecovery();
     stopRecovery = agent.ctx.on('session/event', (subject, event) => {
       if (subject === session) toolRecovery.observe(event);
@@ -107,25 +168,50 @@ export function sessionProjection(params, host, resolvedModel) {
 
   const ensureStreamStarted = () => {
     if (!stepOpen) openStep();
+    markRetryStarted();
     if (activeStream) return activeStream;
     activeStream = host.createStream(stepNumber);
     activeStream.start();
     return activeStream;
   };
 
-  const pushStreamText = (blockType, text, itemId, replace = false) => {
+  const pushStreamText = (blockType, text, itemId, replace = false, phase) => {
     const previous = itemId ? settledText.get(itemId) ?? '' : '';
     if (replace && previous && text.startsWith(previous)) text = text.slice(previous.length);
-    let block = itemId ? streamBlocks.find(entry => entry.itemId === itemId) : streamBlocks.at(-1);
+    // Separate Codex commentary from final answer into distinct steps so Chat's
+    // turn-process disclosure folds commentary cleanly and keeps final answer prominent.
+    if (
+      blockType === 'text' &&
+      phase === 'final' &&
+      streamBlocks.some(entry => entry.type === 'text' && entry.phase === 'commentary')
+    ) {
+      commitAssistantStep();
+      closeStep(false);
+    }
+    let block = itemId
+      ? streamBlocks.find(entry => entry.itemId === itemId && entry.type === blockType)
+      : streamBlocks.at(-1);
     if (!text && !(replace && block)) return;
     const stream = ensureStreamStarted();
     if (!block || block.type !== blockType || block.itemId !== itemId) {
-      block = { index: streamBlocks.length, type: blockType, itemId, text: '' };
+      block = { index: streamBlocks.length, type: blockType, itemId, phase, text: '' };
       streamBlocks.push(block);
       stream.push({ type: 'block-start', index: block.index, blockType });
+    } else if (phase && !block.phase) {
+      block.phase = phase;
     }
-    const delta = replace ? (text.startsWith(block.text) ? text.slice(block.text.length) : '') : text;
-    block.text = replace ? text : block.text + text;
+    let delta = '';
+    if (replace) {
+      if (text.startsWith(block.text)) {
+        delta = text.slice(block.text.length);
+      } else if (text !== block.text && block.text.length === 0) {
+        delta = text;
+      }
+      block.text = text;
+    } else {
+      delta = text;
+      block.text += text;
+    }
     if (delta) stream.push({
       type: blockType === 'reasoning' ? 'reasoning-delta' : 'text-delta',
       index: block.index,
@@ -133,7 +219,7 @@ export function sessionProjection(params, host, resolvedModel) {
     });
   };
 
-  const commitAssistantStep = ({ toolCalls = [], usage, interrupted = false, failed = false } = {}) => {
+  const commitAssistantStep = ({ toolCalls = [], usage, interrupted = false, failed = false, stopReason } = {}) => {
     if (!activeStream && !toolCalls.length && !usage) return;
     const stream = ensureStreamStarted();
     for (const { index, itemId, type, text } of streamBlocks) {
@@ -170,8 +256,10 @@ export function sessionProjection(params, host, resolvedModel) {
         usage: {
           inputTokens: usage.inputTokens ?? 0,
           outputTokens: usage.outputTokens ?? 0,
+          ...(usage.totalTokens !== undefined ? { totalTokens: usage.totalTokens } : {}),
           ...(usage.cacheReadTokens !== undefined ? { cacheReadTokens: usage.cacheReadTokens } : {}),
           ...(usage.cacheWriteTokens !== undefined ? { cacheWriteTokens: usage.cacheWriteTokens } : {}),
+          ...(usage.reasoningTokens !== undefined ? { reasoningTokens: usage.reasoningTokens } : {}),
         },
       });
     }
@@ -179,7 +267,11 @@ export function sessionProjection(params, host, resolvedModel) {
       type: 'finish',
       reason: interrupted
         ? { kind: 'aborted', failure: { message: 'Turn interrupted', code: 'ABORTED' } }
-        : failed ? { kind: 'error', failure: { message: 'External driver failed', code: 'UNKNOWN' } } : { kind: 'stop' },
+        : failed
+          ? { kind: 'error', failure: { message: 'External driver failed', code: 'UNKNOWN' } }
+          : stopReason === 'max-tokens'
+            ? { kind: 'max-tokens' }
+            : { kind: 'stop' },
     });
 
     const blocks = interrupted ? stream.interruptedBlocks() : stream.blocks();
@@ -250,8 +342,16 @@ export function sessionProjection(params, host, resolvedModel) {
   };
 
   const recordToolStart = entry => {
-    const { callId, toolName, argsJson } = entry;
+    // Preserve prior reasoning/commentary text in its own closed step before
+    // opening the tool step so parallel tool calls never overwrite the
+    // assistant-step node in DSH Chat UI (which keys by `${turn}:${step}`).
+    if (streamBlocks.length > 0) {
+      commitAssistantStep();
+      closeStep(false);
+    }
     if (!stepOpen) openStep();
+    markRetryStarted();
+    const { callId, toolName, argsJson } = entry;
     commitAssistantStep({ toolCalls: [entry] });
     session.append('tool/call', {
       turn,
@@ -274,6 +374,7 @@ export function sessionProjection(params, host, resolvedModel) {
       content: [{ type: 'text', text: String(summaryText) }],
       isError,
     });
+    const meta = sanitizeMeta(activity.meta);
     session.append(
       'tool/result',
       {
@@ -284,11 +385,12 @@ export function sessionProjection(params, host, resolvedModel) {
           ? {
               error: {
                 name: 'ExternalToolError',
-                code: 'EXTERNAL_TOOL_ERROR',
+                code: externalToolErrorCode(activity.activityStatus),
                 reason: String(summaryText).slice(0, 400),
               },
             }
           : {}),
+        ...(meta !== undefined ? { meta } : {}),
       },
       { surfaceOp: 'append' },
     );
@@ -297,22 +399,70 @@ export function sessionProjection(params, host, resolvedModel) {
     }
   };
 
+  const recordTodos = entries => {
+    const todos = normalizeTodos(entries);
+    if (todos.length === 0 && lastTodosJson === null) return;
+    const json = JSON.stringify(todos);
+    if (json === lastTodosJson) return;
+    lastTodosJson = json;
+    if (!stepOpen) openStep();
+    session.append('todo/write', { todos });
+  };
+
+  const recordRetry = info => {
+    if (!info || typeof info !== 'object') return;
+    if (!stepOpen) openStep();
+    const nextAttempt = activeRetry && activeRetry.step === stepNumber ? activeRetry.retry + 1 : 1;
+    const retryId = activeRetry && activeRetry.step === stepNumber
+      ? activeRetry.retryId
+      : `ext_retry_${turn}_${stepNumber}`;
+    const maxRetries = Number.isSafeInteger(info.maxRetries) && info.maxRetries >= nextAttempt
+      ? info.maxRetries
+      : Math.max(nextAttempt, 3);
+    const delayMs = Number.isSafeInteger(info.delayMs) && info.delayMs >= 0 ? info.delayMs : 0;
+    const message = String(info.message || info.error || 'External provider retry');
+    const code = typeof info.code === 'string' && info.code ? info.code : 'EXTERNAL_RETRY';
+    const failure = {
+      message,
+      code,
+      ...(Number.isSafeInteger(info.status) && info.status > 0 ? { status: info.status } : {}),
+    };
+    session.append('llm/retry', {
+      retryId,
+      turn,
+      step: stepNumber,
+      provider: selection.provider,
+      mode: 'normal',
+      policyKey: 'external',
+      retry: nextAttempt,
+      maxRetries,
+      delayMs,
+      failure,
+    });
+    activeRetry = { retryId, step: stepNumber, retry: nextAttempt, started: false };
+  };
+
   return {
     admit() { openStep(claimedMessages); },
     text: pushStreamText,
     describeTool,
     startTool: recordToolStart,
     completeTool: recordToolCompletion,
+    todos: recordTodos,
+    retry: recordRetry,
     updateWindow(size) {
       contextWindow = size;
       if (session.requestContext()?.contextWindow !== size) {
         session.append('request/context', { provider: selection.provider, model: selection.model, contextWindow: size });
       }
     },
-    finish(usage) {
-      commitAssistantStep({ usage });
+    finish(usage, stopReason) {
+      commitAssistantStep({ usage, stopReason });
       closeStep(false);
-      return { turnEndReason: { kind: 'completed' }, requestHeaderLogged };
+      return {
+        turnEndReason: stopReason === 'max-tokens' ? { kind: 'max-tokens' } : { kind: 'completed' },
+        requestHeaderLogged,
+      };
     },
     fail(usage, interrupted) {
       if (activeStream || usage) {
