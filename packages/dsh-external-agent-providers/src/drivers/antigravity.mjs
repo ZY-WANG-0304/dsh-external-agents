@@ -89,6 +89,64 @@ function buildAcpPromptBlocks(promptText, attachments = [], supportsImage = true
   return [...imageBlocks, { type: 'text', text: combinedText }];
 }
 
+const ACP_XML_WRAPPED_RE = /^<([a-zA-Z][\w:-]*)(?:\s[^>]*)?>[\s\S]*<\/\1>$/;
+
+function formatAcpContextText(item) {
+  const trimmed = String(item.text || '').trim();
+  if (!trimmed) return '';
+  if (ACP_XML_WRAPPED_RE.test(trimmed)) return item.text;
+  const attrs = [`source="${String(item.source || 'unknown').replace(/"/g, '&quot;')}"`];
+  if (item.form) attrs.push(`form="${String(item.form).replace(/"/g, '&quot;')}"`);
+  if (item.label) attrs.push(`label="${String(item.label).replace(/"/g, '&quot;')}"`);
+  return `<dsh-context ${attrs.join(' ')}>\n${item.text}\n</dsh-context>`;
+}
+
+const ACP_ASSISTANT_ANNOTATIONS = Object.freeze({ audience: ['assistant'] });
+
+function markAcpAssistantBlocks(blocks) {
+  return blocks.map(block => ({ ...block, annotations: ACP_ASSISTANT_ANNOTATIONS }));
+}
+
+function buildAcpPromptBlocksFromItems(items, promptPrefixes, supportsImage) {
+  const blocks = [];
+  for (const prefix of promptPrefixes) {
+    if (typeof prefix === 'string' && prefix) {
+      blocks.push({ type: 'text', text: prefix, annotations: ACP_ASSISTANT_ANNOTATIONS });
+    }
+  }
+  for (const item of items) {
+    if (!item || typeof item !== 'object') continue;
+    if (item.kind === 'context') {
+      if (
+        item.source === 'plan-mode' ||
+        item.source === 'agent-instructions' ||
+        item.source === 'skill-catalog'
+      ) {
+        continue;
+      }
+      const formatted = formatAcpContextText(item);
+      if (formatted || item.attachments?.length) {
+        blocks.push(...markAcpAssistantBlocks(buildAcpPromptBlocks(formatted, item.attachments || [], supportsImage)));
+      }
+      continue;
+    }
+    if (item.kind === 'prefix' || item.kind === 'handoff') {
+      if (typeof item.text === 'string' && item.text) {
+        blocks.push({ type: 'text', text: item.text, annotations: ACP_ASSISTANT_ANNOTATIONS });
+      }
+      continue;
+    }
+    if (item.kind === 'user') {
+      blocks.push(...buildAcpPromptBlocks(item.text || '', item.attachments || [], supportsImage));
+      continue;
+    }
+    if (item.kind === 'retry') {
+      blocks.push({ type: 'text', text: 'Continue.' });
+    }
+  }
+  return blocks;
+}
+
 const ACP_NON_MCP_MUTATING_KINDS = new Set(['execute', 'edit', 'delete']);
 
 function sameMcpArguments(left, right) {
@@ -465,9 +523,15 @@ export function createAntigravityDriver(options = {}) {
             ? `${promptPrefixes.join('\n\n')}\n\n${input.prompt}`
             : input.prompt;
         const supportsImage = info?.agentCapabilities?.promptCapabilities?.image !== false;
+        const structuredBlocks =
+          Array.isArray(input.items) && input.items.length > 0
+            ? buildAcpPromptBlocksFromItems(input.items, promptPrefixes, supportsImage)
+            : [];
         const result = await proc.rpc('session/prompt', {
           sessionId,
-          prompt: buildAcpPromptBlocks(promptText, input.attachments, supportsImage),
+          prompt: structuredBlocks.length > 0
+            ? structuredBlocks
+            : buildAcpPromptBlocks(promptText, input.attachments, supportsImage),
         });
         if (result?.usage) {
           const { inputTokens, outputTokens, cachedReadTokens, cachedWriteTokens } = result.usage;

@@ -60,3 +60,4 @@
         activateSkillGatedTools: true
         bridgeMcpTools: true
         bridgeSubagentTools: true
+        globalInstructions: false

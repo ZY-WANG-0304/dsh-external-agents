@@ -34,6 +34,20 @@ export function takeLiveAdmission(route, claimed, step) {
   if (claimed.length === 1 && admission.step === step && admission.eligibleNow()) return admission.decision;
 }
 
+function isLiveSteerEligibleDecision(decision, message) {
+  if (!decision || decision.kind !== 'enter' || decision.startsRequestSeries) return false;
+  if (!Array.isArray(decision.messages) || decision.messages.length === 0) return false;
+  let matched = 0;
+  for (const entry of decision.messages) {
+    if (entry?.id === message.id) {
+      matched += 1;
+    } else if (entry?.source?.kind === 'user') {
+      return false;
+    }
+  }
+  return matched === 1;
+}
+
 export function executionHost(params, StreamAttempt) {
   const { agent, turn, session, nextAttempt, nextRevision, dispatch, selection, route = {} } = params;
   return {
@@ -58,12 +72,20 @@ export function executionHost(params, StreamAttempt) {
         }
         if (signal.aborted || agent.inbox.nextStep[0] !== message) return false;
         route.liveAdmission = { message, decision, step, eligibleNow };
-        return step === agent.phase.step + 1 && decision.kind === 'enter' && !decision.startsRequestSeries &&
-          decision.messages.length === 1 && decision.messages[0] === message;
+        return step === agent.phase.step + 1 && isLiveSteerEligibleDecision(decision, message);
       },
-      acknowledge(message) {
+      admittedMessages(message) {
+        return route.liveAdmission?.message === message && route.liveAdmission.decision?.kind === 'enter'
+          ? route.liveAdmission.decision.messages
+          : [message];
+      },
+      acknowledge(message, admittedMessages) {
         delete route.liveAdmission;
-        agent.inbox.acknowledgeLive(message, turn);
+        const isDefault =
+          !Array.isArray(admittedMessages) ||
+          (admittedMessages.length === 1 && admittedMessages[0] === message);
+        if (isDefault) agent.inbox.acknowledgeLive(message, turn);
+        else agent.inbox.acknowledgeLive(message, turn, admittedMessages);
       },
       onDiscard: schedule => agent.ctx.on('agent/inbox/discarded', ({ agent: owner }) => {
         if (owner === agent) schedule();

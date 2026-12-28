@@ -11,6 +11,8 @@
  *   non-basic plugin prompt sections, and available DSH skills (including `dsh-doc`).
  */
 
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { PERSONA_PREFIX_SECTION, PERSONA_SUFFIX_SECTION, renderContextSnapshot, renderPrompt } from '@deepseek-ai/dsh-system-prompt';
 
 /**
@@ -122,6 +124,18 @@ function truncateText(text, maxChars) {
   const trimmed = String(text || '').trim();
   if (trimmed.length <= maxChars) return trimmed;
   return `${trimmed.slice(0, maxChars)}\n...(truncated)`;
+}
+
+function readGlobalDshInstructions(dshHome) {
+  if (!dshHome) return '';
+  const filePath = join(dshHome, 'AGENTS.md');
+  if (!existsSync(filePath)) return '';
+  try {
+    const content = readFileSync(filePath, 'utf8').trim();
+    return content ? truncateText(content, 4000) : '';
+  } catch {
+    return '';
+  }
 }
 
 /**
@@ -321,6 +335,13 @@ export async function buildDshHostEnvironmentBlock(params) {
 
   if (personaParts.length > 0) {
     lines.push('', 'Active DSH preset instructions:', ...personaParts);
+  }
+
+  if (params.globalInstructions === true) {
+    const globalInstructionsText = readGlobalDshInstructions(dshHome);
+    if (globalInstructionsText) {
+      lines.push('', `DSH global instructions (${join(dshHome, 'AGENTS.md')}):`, globalInstructionsText);
+    }
   }
 
   if (extraSections.length > 0) {
