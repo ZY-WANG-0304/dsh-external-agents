@@ -5971,3 +5971,26 @@ test('TurnInputItem CR edge cases: multi-message image renumbering, XML escaping
   assert.match(formatContextItemText(tricky), new RegExp(expectedAttr));
   assert.match(formatExternalContextText(tricky), new RegExp(expectedAttr));
 });
+
+test('batch import keeps separate workspace IDs for sources targeting the same directory', () => {
+  const client = readFileSync(new URL('../packages/dsh-external-session-import/client.js', import.meta.url), 'utf8');
+  let helpers;
+  const window = { __ModuleLoader__: { load({ factory }) {
+    helpers = factory(() => ({}));
+  } } };
+  // Expose the actual browser helpers only in this test.
+  new Function('window', client.replace("name: 'external-agent-session-import-client'",
+    'chooseDestination, importDestination'))(window);
+  const { chooseDestination, importDestination } = helpers;
+  const byPath = new Map([['/repo', [{ id: 'A' }, { id: 'B' }]]]);
+  let choices = chooseDestination(new Map(), '/one', '/repo', 'A');
+  choices = chooseDestination(choices, '/two', '/repo', 'B');
+  const resolve = (path, scopedId) => importDestination({ path, target: '/repo' }, choices, byPath, scopedId);
+  assert.deepEqual(resolve('/one'), { target: '/repo', workspaceId: 'A', manual: true });
+  assert.deepEqual(resolve('/two'), { target: '/repo', workspaceId: 'B', manual: true });
+  assert.deepEqual(resolve('/other'), { target: '/repo', workspaceId: 'A', manual: false });
+  assert.equal(resolve('/one', 'B').workspaceId, 'B');
+  choices = chooseDestination(choices, '/two', '/new', undefined);
+  assert.equal(resolve('/two').workspaceId, undefined);
+  assert.equal(resolve('/one').workspaceId, 'A');
+});
