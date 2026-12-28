@@ -5713,8 +5713,10 @@ rl.once('line', () => {
   process.stdout.write(JSON.stringify({ type: 'stream_event', parent_tool_use_id: 'sub_1', event: { type: 'message_start', message: { id: 'sub_msg_1' } } }) + '\\n');
   process.stdout.write(JSON.stringify({ type: 'stream_event', parent_tool_use_id: 'sub_1', event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'SUBAGENT_NOISE' } } }) + '\\n');
   process.stdout.write(JSON.stringify({ type: 'stream_event', event: { type: 'message_stop' } }) + '\\n');
-  // Final assistant message has block 0 (already streamed), block 1 (already streamed), and block 2 (unstreamed text)
-  process.stdout.write(JSON.stringify({ type: 'assistant', message: { id: 'msg_1', model: 'sonnet', content: [{ type: 'thinking', thinking: 'Think ' }, { type: 'text', text: 'Hello world' }, { type: 'text', text: '!' }] } }) + '\\n');
+  // Real Claude CLI emits single-element assistant events per completed block (sharing msg_1 with array idx=0)
+  process.stdout.write(JSON.stringify({ type: 'assistant', message: { id: 'msg_1', model: 'sonnet', content: [{ type: 'thinking', thinking: 'Think ' }] } }) + '\\n');
+  process.stdout.write(JSON.stringify({ type: 'assistant', message: { id: 'msg_1', model: 'sonnet', content: [{ type: 'text', text: 'Hello world' }] } }) + '\\n');
+  process.stdout.write(JSON.stringify({ type: 'assistant', message: { id: 'msg_1', model: 'sonnet', content: [{ type: 'text', text: '!' }] } }) + '\\n');
   process.stdout.write(JSON.stringify({ type: 'result', is_error: false, stop_reason: 'max_tokens', result: 'Hello world!', usage: { input_tokens: 10, output_tokens: 5 } }) + '\\n');
 });
 `,

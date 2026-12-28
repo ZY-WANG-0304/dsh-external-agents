@@ -323,10 +323,43 @@ export function createClaudeDriver(options = {}) {
       ];
 
       const messageUsage = new Map();
-      const streamedBlocks = new Set();
+      const streamedContent = new Map();
       const streamedMessageIds = new Map();
       let currentModel = '';
       let receivedText = false;
+
+      const recordStreamedBlock = (msgId, blockIdx, kind, deltaText) => {
+        if (!msgId) return;
+        let byIdx = streamedContent.get(msgId);
+        if (!byIdx) {
+          byIdx = new Map();
+          streamedContent.set(msgId, byIdx);
+        }
+        const entry = byIdx.get(blockIdx);
+        if (entry && entry.kind === kind) {
+          entry.text += deltaText;
+        } else {
+          byIdx.set(blockIdx, { kind, text: deltaText, matched: false });
+        }
+      };
+
+      const consumeStreamedBlock = (msgId, idx, kind, text) => {
+        if (!msgId) return false;
+        const byIdx = streamedContent.get(msgId);
+        if (!byIdx) return false;
+        const direct = byIdx.get(idx);
+        if (direct && !direct.matched && direct.kind === kind && direct.text === text) {
+          direct.matched = true;
+          return true;
+        }
+        for (const entry of byIdx.values()) {
+          if (!entry.matched && entry.kind === kind && entry.text === text) {
+            entry.matched = true;
+            return true;
+          }
+        }
+        return false;
+      };
 
       let proc;
       try {
@@ -401,14 +434,14 @@ export function createClaudeDriver(options = {}) {
                 const blockIdx = Number.isSafeInteger(ev.index) && ev.index >= 0 ? ev.index : 0;
                 const blockItemId = activeMsgId ? `${activeMsgId}:${blockIdx}` : undefined;
                 if (ev.delta.type === 'thinking_delta' && typeof ev.delta.thinking === 'string' && ev.delta.thinking) {
-                  if (blockItemId) streamedBlocks.add(`reasoning:${blockItemId}`);
+                  recordStreamedBlock(activeMsgId, blockIdx, 'reasoning', ev.delta.thinking);
                   sink.emit({
                     type: 'reasoning_delta',
                     text: ev.delta.thinking,
                     ...(blockItemId ? { itemId: blockItemId } : {}),
                   });
                 } else if (ev.delta.type === 'text_delta' && typeof ev.delta.text === 'string' && ev.delta.text) {
-                  if (blockItemId) streamedBlocks.add(`text:${blockItemId}`);
+                  recordStreamedBlock(activeMsgId, blockIdx, 'text', ev.delta.text);
                   sink.emit({
                     type: 'text_delta',
                     text: ev.delta.text,
@@ -430,7 +463,7 @@ export function createClaudeDriver(options = {}) {
                   msg.type === 'assistant' &&
                   item?.type === 'thinking' &&
                   typeof item.thinking === 'string' &&
-                  !(blockItemId && streamedBlocks.has(`reasoning:${blockItemId}`))
+                  !consumeStreamedBlock(msgId, idx, 'reasoning', item.thinking)
                 ) {
                   sink.emit({
                     type: 'reasoning_delta',
@@ -442,7 +475,7 @@ export function createClaudeDriver(options = {}) {
                   msg.type === 'assistant' &&
                   item?.type === 'text' &&
                   typeof item.text === 'string' &&
-                  !(blockItemId && streamedBlocks.has(`text:${blockItemId}`))
+                  !consumeStreamedBlock(msgId, idx, 'text', item.text)
                 ) {
                   sink.emit({
                     type: 'text_delta',
