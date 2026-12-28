@@ -12,6 +12,11 @@ import { delimiter, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { extractTextResult, inferActivityKind, normalizePlanTodos } from '../activity.mjs';
 import {
+  SKIPPED_EXTERNAL_CONTEXT_SOURCES,
+  formatExternalContextText,
+  isSingleXmlElement,
+} from '../turn-input-format.mjs';
+import {
   findBinaryExecutable,
   searchPaths,
   spawnJsonLineProcess,
@@ -112,6 +117,77 @@ function buildClaudeUserContent(promptText, attachments = []) {
     return combinedText;
   }
   return combinedText ? [...imageBlocks, { type: 'text', text: combinedText }] : imageBlocks;
+}
+
+const CLAUDE_LEADING_SLASH_SKILL_RE = /^\/([A-Za-z0-9._:-]+)(?:$|\s)/;
+
+function wrapClaudeSystemReminder(text) {
+  const trimmed = String(text || '').trim();
+  if (!trimmed) return '';
+  if (isSingleXmlElement(trimmed, 'system-reminder')) return text;
+  return `<system-reminder>\n${text}\n</system-reminder>`;
+}
+
+function formatClaudeContextText(item) {
+  const formatted = formatExternalContextText(item);
+  return formatted ? wrapClaudeSystemReminder(formatted) : '';
+}
+
+function toClaudeBlocks(text, attachments = []) {
+  const built = buildClaudeUserContent(text, attachments);
+  if (Array.isArray(built)) return built;
+  return built ? [{ type: 'text', text: built }] : [];
+}
+
+function buildClaudeUserContentFromItems(items, { nativeSkillNames = new Set() } = {}) {
+  const blocks = [];
+  const leadingSlashSkills = new Set();
+  const userItems = items.filter(item => item?.kind === 'user');
+  const singleUserItem = userItems.length === 1 ? userItems[0] : null;
+
+  for (const item of items) {
+    if (!item || typeof item !== 'object') continue;
+    if (item.kind === 'context') {
+      if (SKIPPED_EXTERNAL_CONTEXT_SOURCES.has(item.source)) continue;
+      if (item.source === 'skill-invocation' && item.label && leadingSlashSkills.has(item.label)) continue;
+      const formatted = formatClaudeContextText(item);
+      if (formatted || item.attachments?.length) {
+        blocks.push(...toClaudeBlocks(formatted, item.attachments || []));
+      }
+      continue;
+    }
+    if (item.kind === 'prefix' || item.kind === 'handoff') {
+      if (typeof item.text === 'string' && item.text.trim()) {
+        blocks.push({ type: 'text', text: wrapClaudeSystemReminder(item.text) });
+      }
+      continue;
+    }
+    if (item.kind === 'user') {
+      const userBlocks = toClaudeBlocks(item.text || '', item.attachments || []);
+      // Only skip a matching skill-invocation when this is the sole user item,
+      // appears as the very first deliverable block, and its first emitted block
+      // is text starting with `/<skill>` (not preceded by an image or fallback note).
+      if (
+        item === singleUserItem &&
+        blocks.length === 0 &&
+        nativeSkillNames.size > 0 &&
+        userBlocks[0]?.type === 'text'
+      ) {
+        const match = userBlocks[0].text.trimStart().match(CLAUDE_LEADING_SLASH_SKILL_RE);
+        if (match && nativeSkillNames.has(match[1])) {
+          leadingSlashSkills.add(match[1]);
+        }
+      }
+      blocks.push(...userBlocks);
+      continue;
+    }
+    if (item.kind === 'retry') {
+      blocks.push({ type: 'text', text: 'Continue.' });
+    }
+  }
+  if (blocks.length === 0) return null;
+  if (blocks.length === 1 && blocks[0].type === 'text') return blocks[0].text;
+  return blocks;
 }
 
 const INITIAL_CLAUDE_MODELS = [
@@ -556,9 +632,25 @@ export function createClaudeDriver(options = {}) {
         return { done: Promise.reject(error) };
       }
 
+      const nativeSkillNames = new Set(
+        Array.isArray(input.skills)
+          ? input.skills.map(skill => (typeof skill?.name === 'string' ? skill.name.trim() : '')).filter(Boolean)
+          : [],
+      );
+      const hasStructuredItems = Array.isArray(input.items) && input.items.length > 0;
+      const content = hasStructuredItems
+        ? buildClaudeUserContentFromItems(input.items, { nativeSkillNames })
+        : buildClaudeUserContent(input.prompt, input.attachments);
+      if (hasStructuredItems && content === null) {
+        proc.fail(new Error('Turn input contains no deliverable items after provider filtering'));
+        return { done: proc.done.finally(cleanupMcpFile) };
+      }
       const sent = proc.writeLine({
         type: 'user',
-        message: { role: 'user', content: buildClaudeUserContent(input.prompt, input.attachments) },
+        message: {
+          role: 'user',
+          content,
+        },
         parent_tool_use_id: null,
         session_id: '',
       });

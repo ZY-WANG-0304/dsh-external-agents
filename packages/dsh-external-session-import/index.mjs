@@ -647,16 +647,20 @@ export function apply(ctx) {
   });
 
   async function importSession(source, sessionId, workspace, signal, project, origin) {
-    const outcome = await ensureSession(source, sessionId, workspace?.path ?? project?.path, signal, origin);
+    const destination = workspace?.path ?? project?.path;
+    const outcome = await ensureSession(source, sessionId, destination, signal, origin);
     if (!workspace && !project) return outcome;
     signal.throwIfAborted();
     if (outcome.existing) {
-      let existingCwd = await localDirectory(ctx.agents.get(outcome.sessionId)?.meta?.cwd);
+      // Imported worktrees store the grouping directory in the header. The
+      // active execution directory may be a child and must not replace it.
+      const header = ctx.agents.get(outcome.sessionId)?.session?.header
+        ?? (await ctx.sessionPersistence.stat(outcome.sessionId))?.header;
+      const existingCwd = await localDirectory(header?.cwd);
       if (!existingCwd) {
-        const statEntry = await ctx.sessionPersistence.stat?.(outcome.sessionId).catch(() => null);
-        existingCwd = await localDirectory(statEntry?.header?.meta?.cwd ?? statEntry?.meta?.cwd);
+        throw new ImportError(409, 'Cannot verify the stored session directory.', 'workspace-unavailable');
       }
-      if (existingCwd && existingCwd !== (workspace?.path ?? project.path)) {
+      if (existingCwd !== destination) {
         throw new ImportError(400, 'The session working directory differs from the workspace path.', 'workspace-mismatch');
       }
     }

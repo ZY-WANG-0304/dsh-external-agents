@@ -10,6 +10,10 @@ import { execFile } from 'node:child_process';
 import { readFileSync, statSync } from 'node:fs';
 import { delimiter } from 'node:path';
 import { extractTextResult, formatPlanLines, inferActivityKind, normalizePlanTodos, normalizeStatus } from '../activity.mjs';
+import {
+  SKIPPED_EXTERNAL_CONTEXT_SOURCES,
+  formatExternalContextText,
+} from '../turn-input-format.mjs';
 import { findBinaryExecutable, searchPaths, spawnJsonLineProcess } from '../runtime-kit.mjs';
 
 const DEFAULT_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
@@ -87,6 +91,46 @@ function buildAcpPromptBlocks(promptText, attachments = [], supportsImage = true
     return imageBlocks;
   }
   return [...imageBlocks, { type: 'text', text: combinedText }];
+}
+
+const ACP_ASSISTANT_ANNOTATIONS = Object.freeze({ audience: ['assistant'] });
+
+function markAcpAssistantBlocks(blocks) {
+  return blocks.map(block => ({ ...block, annotations: ACP_ASSISTANT_ANNOTATIONS }));
+}
+
+function buildAcpPromptBlocksFromItems(items, promptPrefixes, supportsImage) {
+  const blocks = [];
+  for (const prefix of promptPrefixes) {
+    if (typeof prefix === 'string' && prefix) {
+      blocks.push({ type: 'text', text: prefix, annotations: ACP_ASSISTANT_ANNOTATIONS });
+    }
+  }
+  for (const item of items) {
+    if (!item || typeof item !== 'object') continue;
+    if (item.kind === 'context') {
+      if (SKIPPED_EXTERNAL_CONTEXT_SOURCES.has(item.source)) continue;
+      const formatted = formatExternalContextText(item);
+      if (formatted || item.attachments?.length) {
+        blocks.push(...markAcpAssistantBlocks(buildAcpPromptBlocks(formatted, item.attachments || [], supportsImage)));
+      }
+      continue;
+    }
+    if (item.kind === 'prefix' || item.kind === 'handoff') {
+      if (typeof item.text === 'string' && item.text) {
+        blocks.push({ type: 'text', text: item.text, annotations: ACP_ASSISTANT_ANNOTATIONS });
+      }
+      continue;
+    }
+    if (item.kind === 'user') {
+      blocks.push(...buildAcpPromptBlocks(item.text || '', item.attachments || [], supportsImage));
+      continue;
+    }
+    if (item.kind === 'retry') {
+      blocks.push({ type: 'text', text: 'Continue.' });
+    }
+  }
+  return blocks;
 }
 
 const ACP_NON_MCP_MUTATING_KINDS = new Set(['execute', 'edit', 'delete']);
@@ -465,9 +509,16 @@ export function createAntigravityDriver(options = {}) {
             ? `${promptPrefixes.join('\n\n')}\n\n${input.prompt}`
             : input.prompt;
         const supportsImage = info?.agentCapabilities?.promptCapabilities?.image !== false;
+        const hasStructuredItems = Array.isArray(input.items) && input.items.length > 0;
+        const promptBlocks = hasStructuredItems
+          ? buildAcpPromptBlocksFromItems(input.items, promptPrefixes, supportsImage)
+          : buildAcpPromptBlocks(promptText, input.attachments, supportsImage);
+        if (hasStructuredItems && promptBlocks.length === 0) {
+          throw new Error('Turn input contains no deliverable items after provider filtering');
+        }
         const result = await proc.rpc('session/prompt', {
           sessionId,
-          prompt: buildAcpPromptBlocks(promptText, input.attachments, supportsImage),
+          prompt: promptBlocks,
         });
         if (result?.usage) {
           const { inputTokens, outputTokens, totalTokens, cachedReadTokens, cachedWriteTokens, reasoningTokens } = result.usage;
