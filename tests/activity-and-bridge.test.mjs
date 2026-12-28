@@ -5683,11 +5683,16 @@ const rl = readline.createInterface({ input: process.stdin });
 rl.once('line', () => {
   process.stdout.write(JSON.stringify({ type: 'system', subtype: 'api_retry', attempt: 1, max_retries: 3, error_status: 429, retry_delay_ms: 1500 }) + '\\n');
   process.stdout.write(JSON.stringify({ type: 'stream_event', event: { type: 'message_start', message: { id: 'msg_1' } } }) + '\\n');
-  process.stdout.write(JSON.stringify({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'thinking_delta', thinking: 'Think ' } } }) + '\\n');
-  process.stdout.write(JSON.stringify({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: 'Hello ' } } }) + '\\n');
-  process.stdout.write(JSON.stringify({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: 'world' } } }) + '\\n');
-  process.stdout.write(JSON.stringify({ type: 'assistant', message: { id: 'msg_1', model: 'sonnet', content: [{ type: 'thinking', thinking: 'Think ' }, { type: 'text', text: 'Hello world' }] } }) + '\\n');
-  process.stdout.write(JSON.stringify({ type: 'result', is_error: false, stop_reason: 'max_tokens', result: 'Hello world', usage: { input_tokens: 10, output_tokens: 5 } }) + '\\n');
+  process.stdout.write(JSON.stringify({ type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: 'Think ' } } }) + '\\n');
+  process.stdout.write(JSON.stringify({ type: 'stream_event', event: { type: 'content_block_delta', index: 1, delta: { type: 'text_delta', text: 'Hello ' } } }) + '\\n');
+  process.stdout.write(JSON.stringify({ type: 'stream_event', event: { type: 'content_block_delta', index: 1, delta: { type: 'text_delta', text: 'world' } } }) + '\\n');
+  // Nested subagent stream_event must not overwrite root message tracking or leak into root transcript
+  process.stdout.write(JSON.stringify({ type: 'stream_event', parent_tool_use_id: 'sub_1', event: { type: 'message_start', message: { id: 'sub_msg_1' } } }) + '\\n');
+  process.stdout.write(JSON.stringify({ type: 'stream_event', parent_tool_use_id: 'sub_1', event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'SUBAGENT_NOISE' } } }) + '\\n');
+  process.stdout.write(JSON.stringify({ type: 'stream_event', event: { type: 'message_stop' } }) + '\\n');
+  // Final assistant message has block 0 (already streamed), block 1 (already streamed), and block 2 (unstreamed text)
+  process.stdout.write(JSON.stringify({ type: 'assistant', message: { id: 'msg_1', model: 'sonnet', content: [{ type: 'thinking', thinking: 'Think ' }, { type: 'text', text: 'Hello world' }, { type: 'text', text: '!' }] } }) + '\\n');
+  process.stdout.write(JSON.stringify({ type: 'result', is_error: false, stop_reason: 'max_tokens', result: 'Hello world!', usage: { input_tokens: 10, output_tokens: 5 } }) + '\\n');
 });
 `,
       { mode: 0o755 },
@@ -5698,11 +5703,45 @@ rl.once('line', () => {
       { cwd: root, permission: 'default', prompt: 'hi', signal: new AbortController().signal },
       { emit() {}, request: async () => ({ kind: 'approval', allow: true }) },
     );
-    assert.equal(events.filter(e => e.type === 'text_delta').map(e => e.text).join(''), 'Hello world');
+    assert.equal(events.filter(e => e.type === 'text_delta').map(e => e.text).join(''), 'Hello world!');
     assert.equal(events.filter(e => e.type === 'reasoning_delta').map(e => e.text).join(''), 'Think ');
     assert.equal(events.some(e => e.type === 'retry' && e.status === 429 && e.attempt === 1), true);
     assert.equal(events.some(e => e.type === 'finish' && e.reason === 'max-tokens'), true);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('external output projection: empty plan clears todos and Antigravity handles max_tokens & null usage fields', async () => {
+  const { runInvocation } = await import('../packages/dsh-hybrid-agent-loop/src/runtime.mjs');
+  const todoCalls = [];
+  await runInvocation(() => ({
+    driver: {
+      id: 'test-clear-todos',
+      startTurn(_input, sink) {
+        sink.emit({ type: 'activity', activity: { id: 'plan', kind: 'plan', toolName: 'plan', todos: [{ content: 'A', status: 'in_progress' }], activityStatus: 'reported' } });
+        sink.emit({ type: 'activity', activity: { id: 'plan', kind: 'plan', toolName: 'plan', todos: [], activityStatus: 'reported' } });
+        return { done: Promise.resolve() };
+      },
+    },
+    capabilities: { resume: false, fork: false, steer: false, mcpServers: false, skills: false, reasoningEffort: false, systemPromptAppend: false },
+    signal: new AbortController().signal,
+    plan: { mode: 'fresh' },
+    output: {
+      admit() {}, text() {}, describeTool(a) { return { callId: a.id, toolName: a.toolName, argsJson: '{}' }; },
+      startTool() {}, completeTool() {}, todos(entries) { todoCalls.push(entries); },
+      updateWindow() {}, finish() { return { turnEndReason: { kind: 'completed' }, requestHeaderLogged: true }; }, fail() {},
+    },
+    saveBinding() {},
+    prepareContributions: async () => ({
+      mcpServers: {}, systemPromptAppends: [], promptPrefixes: [], env: {}, skills: [], historyToolAvailable: false,
+      confirm() {}, async cleanup() {},
+    }),
+    policyMatches: () => true, checkOwner() {}, buildEffectivePrompt: () => 'hi', markFailed() {}, inject() {},
+    requestApproval: () => undefined, holdHostWork() {},
+    live: { lifetime: new AbortController().signal, head: () => undefined, admit: async () => false, acknowledge() {}, onDiscard: () => () => {}, report() {} },
+    liveEligible: () => false, livePayload: () => null, onSteerReady() {}, warn() {},
+    cwd: '/tmp', permission: 'default', planMode: false, imageAttachments: [],
+  }));
+  assert.deepEqual(todoCalls, [[{ content: 'A', status: 'in_progress' }], []]);
 });

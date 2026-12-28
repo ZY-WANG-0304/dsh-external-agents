@@ -75,13 +75,17 @@ function checkEvent(event) {
     assert.equal(typeof event.text, 'string', 'text');
     if (event.itemId !== undefined) assert.match(event.itemId, /\S/, 'itemId');
     if (event.replace !== undefined) assert.equal(typeof event.replace, 'boolean', 'replace');
+    if (event.type === 'text_delta' && event.phase !== undefined) {
+      assert.ok(event.phase === 'commentary' || event.phase === 'final', 'phase');
+    }
   }
   if (event.type === 'notice') assert.equal(typeof (event.text ?? event.message), 'string', 'notice');
   if (event.type === 'retry') {
     const retry = event.retry ?? event;
     if (retry.attempt !== undefined) assert.ok(Number.isSafeInteger(retry.attempt) && retry.attempt >= 1, 'attempt');
     if (retry.maxRetries !== undefined) assert.ok(Number.isSafeInteger(retry.maxRetries) && retry.maxRetries >= 1, 'maxRetries');
-    if (retry.delayMs !== undefined) assert.ok(Number.isSafeInteger(retry.delayMs) && retry.delayMs >= 0, 'delayMs');
+    if (retry.delayMs !== undefined) assert.ok(Number.isSafeInteger(retry.delayMs) && retry.delayMs >= 0 && retry.delayMs <= 2_147_483_647, 'delayMs');
+    if (retry.status !== undefined) assert.ok(Number.isSafeInteger(retry.status) && retry.status >= 100 && retry.status <= 599, 'status');
   }
   if (event.type === 'finish') {
     assert.ok(event.reason === 'stop' || event.reason === 'max-tokens' || event.reason === 'max_tokens', 'finish.reason');

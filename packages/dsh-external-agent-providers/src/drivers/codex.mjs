@@ -320,11 +320,15 @@ export function createCodexDriver(options = {}) {
         const activity = codexActivity(method, params);
         if (activity) sink.emit({ type: 'activity', activity });
         if (method === 'thread/tokenUsage/updated') return reportUsage(params);
-        if (
-          (method === 'item/reasoning/summaryTextDelta' || method === 'item/reasoning/textDelta') &&
-          typeof params.delta === 'string'
-        ) {
+        if (method === 'item/reasoning/summaryTextDelta' && typeof params.delta === 'string') {
           sink.emit({ type: 'reasoning_delta', text: params.delta, itemId: params.itemId });
+        }
+        if (method === 'item/reasoning/textDelta' && typeof params.delta === 'string') {
+          sink.emit({
+            type: 'reasoning_delta',
+            text: params.delta,
+            ...(params.itemId ? { itemId: `${params.itemId}:text` } : {}),
+          });
         }
         const item = params.item;
         if (item?.type === 'agentMessage' && item.id) {
@@ -340,12 +344,10 @@ export function createCodexDriver(options = {}) {
         if (method === 'turn/completed') {
           attempt = undefined;
           const { turn } = params;
-          if (turn?.status === 'max_tokens' || turn?.error?.codexErrorInfo === 'contextWindowExceeded') {
-            if (turn?.status === 'max_tokens') {
-              sink.emit({ type: 'finish', reason: 'max-tokens' });
-              proc.complete();
-              return;
-            }
+          if (turn?.status === 'max_tokens') {
+            sink.emit({ type: 'finish', reason: 'max-tokens' });
+            proc.complete();
+            return;
           }
           if (turn?.status !== 'completed') {
             const err = new Error(turn?.error?.message || `Codex turn ended with status ${turn?.status}`);

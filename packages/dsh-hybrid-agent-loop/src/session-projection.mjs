@@ -133,6 +133,7 @@ export function sessionProjection(params, host, resolvedModel) {
   const settledText = new Map();
   let lastTodosJson = null;
   let activeRetry = null;
+  let openToolCount = 0;
 
   const markRetryStarted = () => {
     if (!activeRetry || activeRetry.started) return;
@@ -160,6 +161,7 @@ export function sessionProjection(params, host, resolvedModel) {
     onStepChange(stepNumber);
     stepOpen = true;
     activeRetry = null;
+    openToolCount = 0;
     toolRecovery = new ToolCallRecovery();
     stopRecovery = agent.ctx.on('session/event', (subject, event) => {
       if (subject === session) toolRecovery.observe(event);
@@ -176,11 +178,14 @@ export function sessionProjection(params, host, resolvedModel) {
   };
 
   const pushStreamText = (blockType, text, itemId, replace = false, phase) => {
-    const previous = itemId ? settledText.get(itemId) ?? '' : '';
+    const settledKey = itemId ? `${blockType}:${itemId}` : undefined;
+    const previous = settledKey ? settledText.get(settledKey) ?? '' : '';
     if (replace && previous && text.startsWith(previous)) text = text.slice(previous.length);
-    // Separate Codex commentary from final answer into distinct steps so Chat's
-    // turn-process disclosure folds commentary cleanly and keeps final answer prominent.
+    // Separate Codex commentary from final answer into distinct steps when no
+    // tool calls are still open in this step, so Chat's turn-process disclosure
+    // folds commentary cleanly without violating V4 open-tool step invariants.
     if (
+      openToolCount === 0 &&
       blockType === 'text' &&
       phase === 'final' &&
       streamBlocks.some(entry => entry.type === 'text' && entry.phase === 'commentary')
@@ -204,8 +209,6 @@ export function sessionProjection(params, host, resolvedModel) {
     if (replace) {
       if (text.startsWith(block.text)) {
         delta = text.slice(block.text.length);
-      } else if (text !== block.text && block.text.length === 0) {
-        delta = text;
       }
       block.text = text;
     } else {
@@ -224,7 +227,10 @@ export function sessionProjection(params, host, resolvedModel) {
     const stream = ensureStreamStarted();
     for (const { index, itemId, type, text } of streamBlocks) {
       stream.push({ type: 'block-end', index, block: { type, text } });
-      if (itemId) settledText.set(itemId, (settledText.get(itemId) ?? '') + text);
+      if (itemId) {
+        const key = `${type}:${itemId}`;
+        settledText.set(key, (settledText.get(key) ?? '') + text);
+      }
     }
     let currentBlockIndex = streamBlocks.length - 1;
     streamBlocks.length = 0;
@@ -328,6 +334,8 @@ export function sessionProjection(params, host, resolvedModel) {
         stopRecovery = null;
       }
       toolRecovery = null;
+      activeRetry = null;
+      openToolCount = 0;
       session.append('step/end', { turn, step: stepNumber });
       stepOpen = false;
       stepNumber += 1;
@@ -343,9 +351,10 @@ export function sessionProjection(params, host, resolvedModel) {
 
   const recordToolStart = entry => {
     // Preserve prior reasoning/commentary text in its own closed step before
-    // opening the tool step so parallel tool calls never overwrite the
-    // assistant-step node in DSH Chat UI (which keys by `${turn}:${step}`).
-    if (streamBlocks.length > 0) {
+    // opening the tool step (only when no tools are already open in this step)
+    // so parallel tool calls never overwrite the assistant-step node in DSH Chat UI
+    // and never close a step with unresolved tool calls.
+    if (streamBlocks.length > 0 && openToolCount === 0) {
       commitAssistantStep();
       closeStep(false);
     }
@@ -353,6 +362,7 @@ export function sessionProjection(params, host, resolvedModel) {
     markRetryStarted();
     const { callId, toolName, argsJson } = entry;
     commitAssistantStep({ toolCalls: [entry] });
+    openToolCount += 1;
     session.append('tool/call', {
       turn,
       step: stepNumber,
@@ -364,6 +374,7 @@ export function sessionProjection(params, host, resolvedModel) {
 
   const recordToolCompletion = (entry, activity, allSettled) => {
     commitAssistantStep();
+    if (openToolCount > 0) openToolCount -= 1;
     const isError = activity.activityStatus !== 'completed' || activity.isError === true;
     const summaryText =
       activity.detail ||
@@ -419,13 +430,15 @@ export function sessionProjection(params, host, resolvedModel) {
     const maxRetries = Number.isSafeInteger(info.maxRetries) && info.maxRetries >= nextAttempt
       ? info.maxRetries
       : Math.max(nextAttempt, 3);
-    const delayMs = Number.isSafeInteger(info.delayMs) && info.delayMs >= 0 ? info.delayMs : 0;
+    const delayMs = Number.isSafeInteger(info.delayMs) && info.delayMs >= 0
+      ? Math.min(info.delayMs, 2_147_483_647)
+      : 0;
     const message = String(info.message || info.error || 'External provider retry');
     const code = typeof info.code === 'string' && info.code ? info.code : 'EXTERNAL_RETRY';
     const failure = {
       message,
       code,
-      ...(Number.isSafeInteger(info.status) && info.status > 0 ? { status: info.status } : {}),
+      ...(Number.isSafeInteger(info.status) && info.status >= 100 && info.status <= 599 ? { status: info.status } : {}),
     };
     session.append('llm/retry', {
       retryId,
