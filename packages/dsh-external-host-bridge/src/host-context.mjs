@@ -13,6 +13,7 @@
 
 import { closeSync, existsSync, openSync, readSync, statSync } from 'node:fs';
 import { join } from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 import { PERSONA_PREFIX_SECTION, PERSONA_SUFFIX_SECTION, renderContextSnapshot, renderPrompt } from '@deepseek-ai/dsh-system-prompt';
 
 /**
@@ -141,10 +142,10 @@ function readGlobalDshInstructions(dshHome) {
     fd = openSync(filePath, 'r');
     const buf = Buffer.allocUnsafe(readBytes);
     const actual = readSync(fd, buf, 0, readBytes, 0);
-    const content = buf.subarray(0, actual).toString('utf8').trim();
+    const content = new StringDecoder('utf8').write(buf.subarray(0, actual)).trim();
     if (!content) return '';
     const truncated = truncateText(content, MAX_GLOBAL_INSTRUCTIONS_CHARS);
-    return info.size > readBytes && !truncated.endsWith('...(truncated)')
+    return info.size > actual && !truncated.endsWith('...(truncated)')
       ? `${truncated}\n...(truncated)`
       : truncated;
   } catch {

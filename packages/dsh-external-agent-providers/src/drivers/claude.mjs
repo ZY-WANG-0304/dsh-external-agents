@@ -144,7 +144,6 @@ function buildClaudeUserContentFromItems(items, { nativeSkillNames = new Set() }
   const leadingSlashSkills = new Set();
   const userItems = items.filter(item => item?.kind === 'user');
   const singleUserItem = userItems.length === 1 ? userItems[0] : null;
-  let sawDeliverableBeforeUser = false;
 
   for (const item of items) {
     if (!item || typeof item !== 'object') continue;
@@ -153,17 +152,12 @@ function buildClaudeUserContentFromItems(items, { nativeSkillNames = new Set() }
       if (item.source === 'skill-invocation' && item.label && leadingSlashSkills.has(item.label)) continue;
       const formatted = formatClaudeContextText(item);
       if (formatted || item.attachments?.length) {
-        const ctxBlocks = toClaudeBlocks(formatted, item.attachments || []);
-        if (ctxBlocks.length > 0) {
-          if (blocks.length === 0 && singleUserItem) sawDeliverableBeforeUser = true;
-          blocks.push(...ctxBlocks);
-        }
+        blocks.push(...toClaudeBlocks(formatted, item.attachments || []));
       }
       continue;
     }
     if (item.kind === 'prefix' || item.kind === 'handoff') {
       if (typeof item.text === 'string' && item.text.trim()) {
-        if (blocks.length === 0 && singleUserItem) sawDeliverableBeforeUser = true;
         blocks.push({ type: 'text', text: wrapClaudeSystemReminder(item.text) });
       }
       continue;
@@ -171,16 +165,15 @@ function buildClaudeUserContentFromItems(items, { nativeSkillNames = new Set() }
     if (item.kind === 'user') {
       const userBlocks = toClaudeBlocks(item.text || '', item.attachments || []);
       // Only skip a matching skill-invocation when this is the sole user item,
-      // appears as the very first deliverable block, and its emitted text still
-      // starts with `/<skill>` (not prefixed by an image fallback note).
+      // appears as the very first deliverable block, and its first emitted block
+      // is text starting with `/<skill>` (not preceded by an image or fallback note).
       if (
         item === singleUserItem &&
-        !sawDeliverableBeforeUser &&
+        blocks.length === 0 &&
         nativeSkillNames.size > 0 &&
-        userBlocks.length > 0
+        userBlocks[0]?.type === 'text'
       ) {
-        const firstText = userBlocks.find(b => b.type === 'text')?.text || '';
-        const match = firstText.trimStart().match(CLAUDE_LEADING_SLASH_SKILL_RE);
+        const match = userBlocks[0].text.trimStart().match(CLAUDE_LEADING_SLASH_SKILL_RE);
         if (match && nativeSkillNames.has(match[1])) {
           leadingSlashSkills.add(match[1]);
         }
