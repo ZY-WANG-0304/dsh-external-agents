@@ -103,6 +103,8 @@
 
 使用 Node.js `^24.22.3 || >=26.13.1`。在 DSH **插件**页安装并启用 `dsh-external-agents@rc`，重启当前 Profile。也可以在 DSH 0.4.x 的 Profile 目录中任选一条命令安装。
 
+插件 0.4.0-rc.2 候选版本已将宿主提供的依赖标记为可选 peer，并使用 npm 默认依赖解析运行打包后的 Web 测试。下方兼容参数适用于插件 0.4.0-rc.1。
+
 在由 DSH 提供运行时依赖的 Profile 中，以下命令使用 `--legacy-peer-deps` 避免 npm 另装一套宿主依赖。在 DSH 0.4.0-rc.1 的 Web 测试中，省略该选项后创建会话会报 `Agent preset binding requires a scoped context`。
 
 ```bash

@@ -18,5 +18,6 @@ done
 cp tests/fixtures/packed-driver.mjs "$root/check/"
 (cd "$root/check" && node --test packed-driver.mjs)
 ln -s "$DSH_MODULES_DIR" "$root/node_modules"
-DSH_HOME="$root/home" DSH_PACKED_SUITE="$root/packed" node --test --test-name-pattern='^DSH app-boot' "$root/tests/bundle-boot.test.mjs"
+DSH_HOME="$root/home" DSH_PACKED_SUITE="$root/packed" node --test --test-name-pattern='^DSH (app-boot|web-app bridges)' "$root/tests/bundle-boot.test.mjs"
 test -f "$root/packed/boot-ok" || { echo 'Packed boot test did not run' >&2; exit 1; }
+test -f "$root/packed/web-ok" || { echo 'Packed Web test did not run' >&2; exit 1; }
