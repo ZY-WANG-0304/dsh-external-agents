@@ -10,7 +10,7 @@ import { readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { createInterface } from 'node:readline';
-import { extractTextResult, inferActivityKind } from '../activity.mjs';
+import { extractTextResult, inferActivityKind, normalizePlanTodos } from '../activity.mjs';
 import {
   findBinaryExecutable,
   searchPaths,
@@ -288,6 +288,7 @@ export function createClaudeDriver(options = {}) {
       const args = [
         '-p',
         '--verbose',
+        '--include-partial-messages',
         '--input-format',
         'stream-json',
         '--output-format',
@@ -322,6 +323,9 @@ export function createClaudeDriver(options = {}) {
       ];
 
       const messageUsage = new Map();
+      const streamedTextIds = new Set();
+      const streamedThinkingIds = new Set();
+      let streamedMessageId;
       let currentModel = '';
       let receivedText = false;
 
@@ -381,28 +385,58 @@ export function createClaudeDriver(options = {}) {
               return;
             }
 
+            if (msg.type === 'stream_event' && msg.event && typeof msg.event === 'object') {
+              const ev = msg.event;
+              if (ev.type === 'message_start' && typeof ev.message?.id === 'string') {
+                streamedMessageId = ev.message.id;
+              } else if (ev.type === 'content_block_delta' && ev.delta && typeof ev.delta === 'object') {
+                if (ev.delta.type === 'thinking_delta' && typeof ev.delta.thinking === 'string' && ev.delta.thinking) {
+                  if (streamedMessageId) streamedThinkingIds.add(streamedMessageId);
+                  sink.emit({
+                    type: 'reasoning_delta',
+                    text: ev.delta.thinking,
+                    ...(streamedMessageId ? { itemId: streamedMessageId } : {}),
+                  });
+                } else if (ev.delta.type === 'text_delta' && typeof ev.delta.text === 'string' && ev.delta.text) {
+                  if (streamedMessageId) streamedTextIds.add(streamedMessageId);
+                  sink.emit({
+                    type: 'text_delta',
+                    text: ev.delta.text,
+                    ...(streamedMessageId ? { itemId: streamedMessageId } : {}),
+                  });
+                  receivedText = true;
+                }
+              }
+              return;
+            }
+
             if (msg.type === 'user' || msg.type === 'assistant') {
+              const msgId = msg.message?.id;
+              const alreadyStreamedThinking = Boolean(msgId && streamedThinkingIds.has(msgId));
+              const alreadyStreamedText = Boolean(msgId && streamedTextIds.has(msgId));
               for (const item of msg.message?.content || []) {
                 if (
                   msg.type === 'assistant' &&
                   item?.type === 'thinking' &&
-                  typeof item.thinking === 'string'
+                  typeof item.thinking === 'string' &&
+                  !alreadyStreamedThinking
                 ) {
                   sink.emit({
                     type: 'reasoning_delta',
                     text: item.thinking,
-                    itemId: msg.message?.id,
+                    ...(msgId ? { itemId: msgId } : {}),
                   });
                 }
                 if (
                   msg.type === 'assistant' &&
                   item?.type === 'text' &&
-                  typeof item.text === 'string'
+                  typeof item.text === 'string' &&
+                  !alreadyStreamedText
                 ) {
                   sink.emit({
                     type: 'text_delta',
                     text: item.text,
-                    itemId: msg.message?.id,
+                    ...(msgId ? { itemId: msgId } : {}),
                   });
                   receivedText = true;
                 }
@@ -412,16 +446,25 @@ export function createClaudeDriver(options = {}) {
             }
 
             if (msg.type === 'system' && msg.subtype === 'api_retry') {
-              const attempt = msg.attempt ?? '?';
-              const maxRetries = msg.max_retries ?? '?';
-              const status = msg.error_status ? `HTTP ${msg.error_status}` : (msg.error || 'retry');
-              const delaySec =
-                typeof msg.retry_delay_ms === 'number'
-                  ? ` (${Math.round(msg.retry_delay_ms / 1000)}s)`
-                  : '';
+              const attempt = Number.isSafeInteger(msg.attempt) && msg.attempt >= 1 ? msg.attempt : 1;
+              const maxRetries = Number.isSafeInteger(msg.max_retries) && msg.max_retries >= attempt
+                ? msg.max_retries
+                : Math.max(attempt, 3);
+              const status = Number.isSafeInteger(msg.error_status) && msg.error_status > 0
+                ? msg.error_status
+                : undefined;
+              const delayMs = Number.isSafeInteger(msg.retry_delay_ms) && msg.retry_delay_ms >= 0
+                ? msg.retry_delay_ms
+                : 0;
+              const label = status ? `HTTP ${status}` : (msg.error || 'transient error');
               sink.emit({
-                type: 'notice',
-                text: `\n[Claude API ${status} — retrying ${attempt}/${maxRetries}${delaySec}]\n`,
+                type: 'retry',
+                attempt,
+                maxRetries,
+                delayMs,
+                ...(status ? { status } : {}),
+                code: status === 429 ? 'RATE_LIMITED' : 'CLAUDE_API_RETRY',
+                message: `Claude API ${label} — retrying ${attempt}/${maxRetries}`,
               });
             }
 
@@ -446,11 +489,19 @@ export function createClaudeDriver(options = {}) {
                 if (Number.isSafeInteger(contextWindow) && contextWindow > 0) usage.contextWindow = contextWindow;
                 if (Object.keys(usage).length) sink.emit({ type: 'usage', usage });
               }
-              if (msg.is_error) {
-                throw new Error(msg.result || msg.errors?.join('\n') || 'Claude execution failed');
+              const isMaxTokens = msg.stop_reason === 'max_tokens' || msg.subtype === 'error_max_tokens';
+              if (msg.is_error && !isMaxTokens) {
+                const err = new Error(msg.result || msg.errors?.join('\n') || 'Claude execution failed');
+                if (typeof msg.subtype === 'string' && msg.subtype) {
+                  err.code = `CLAUDE_${msg.subtype.toUpperCase()}`;
+                }
+                throw err;
               }
               if (!receivedText && typeof msg.result === 'string' && msg.result) {
                 sink.emit({ type: 'text_delta', text: msg.result });
+              }
+              if (isMaxTokens) {
+                sink.emit({ type: 'finish', reason: 'max-tokens' });
               }
               helpers.complete();
             }
@@ -495,11 +546,13 @@ export function claudeActivity(item) {
   if (item.type !== 'tool_use' || !item.id) return undefined;
   const toolName = String(item.name || 'tool');
   const input = item.input && typeof item.input === 'object' ? item.input : {};
+  const todos = /^todowrite$/i.test(toolName) ? normalizePlanTodos(input.todos) : [];
   return {
     id: String(item.id),
     kind: inferActivityKind(toolName),
     toolName,
     arguments: input,
+    ...(todos.length > 0 ? { todos } : {}),
     text: input.command || input.file_path || input.description || toolName,
     activityStatus: 'running',
   };

@@ -9,7 +9,7 @@ import { requireForkChild } from './fork.mjs';
 import { execFile } from 'node:child_process';
 import { readFileSync, statSync } from 'node:fs';
 import { delimiter } from 'node:path';
-import { extractTextResult, formatPlanLines, inferActivityKind, normalizeStatus } from '../activity.mjs';
+import { extractTextResult, formatPlanLines, inferActivityKind, normalizePlanTodos, normalizeStatus } from '../activity.mjs';
 import { findBinaryExecutable, searchPaths, spawnJsonLineProcess } from '../runtime-kit.mjs';
 
 const DEFAULT_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
@@ -470,18 +470,29 @@ export function createAntigravityDriver(options = {}) {
           prompt: buildAcpPromptBlocks(promptText, input.attachments, supportsImage),
         });
         if (result?.usage) {
-          const { inputTokens, outputTokens, cachedReadTokens, cachedWriteTokens } = result.usage;
+          const { inputTokens, outputTokens, totalTokens, cachedReadTokens, cachedWriteTokens, reasoningTokens } = result.usage;
           sink.emit({
             type: 'usage',
-            usage: { inputTokens, outputTokens, cacheReadTokens: cachedReadTokens, cacheWriteTokens: cachedWriteTokens },
+            usage: {
+              inputTokens,
+              outputTokens,
+              ...(totalTokens !== undefined ? { totalTokens } : {}),
+              cacheReadTokens: cachedReadTokens,
+              cacheWriteTokens: cachedWriteTokens,
+              ...(reasoningTokens !== undefined ? { reasoningTokens } : {}),
+            },
           });
         }
         if (result?.stopReason === 'cancelled') {
           throw new DOMException('Antigravity cancelled turn', 'AbortError');
         }
         if (!result?.stopReason) throw new Error('Antigravity session/prompt response missing stopReason');
-        if (result.stopReason !== 'end_turn') {
-          throw new Error(`Antigravity stopped early: ${result.stopReason}`);
+        if (result.stopReason === 'max_tokens') {
+          sink.emit({ type: 'finish', reason: 'max-tokens' });
+        } else if (result.stopReason !== 'end_turn') {
+          const err = new Error(`Antigravity stopped early: ${result.stopReason}`);
+          err.code = `ACP_${String(result.stopReason).toUpperCase()}`;
+          throw err;
         }
         if (!supportsNativeSystemPromptAppend && systemPromptAppend) {
           legacyGuidance.set(legacyKey, systemPromptAppend);
@@ -505,11 +516,13 @@ export function createAntigravityDriver(options = {}) {
 export function acpActivity(update) {
   if (!update || typeof update !== 'object') return undefined;
   if (update.sessionUpdate === 'plan') {
+    const todos = normalizePlanTodos(update.entries);
     return {
       id: 'plan',
       kind: 'plan',
       toolName: 'plan',
       arguments: { entries: update.entries ?? [] },
+      ...(todos.length > 0 ? { todos } : {}),
       text: 'Task plan',
       detail: formatPlanLines(update.entries),
       activityStatus: 'reported',
@@ -527,7 +540,7 @@ export function acpActivity(update) {
     : undefined;
   const status = normalizeStatus(
     update.status,
-    update.sessionUpdate === 'tool_call' ? 'running' : 'reported',
+    'running',
   );
   return {
     id: String(update.toolCallId),
