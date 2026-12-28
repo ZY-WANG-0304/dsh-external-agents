@@ -476,10 +476,10 @@ export function createAntigravityDriver(options = {}) {
             usage: {
               inputTokens,
               outputTokens,
-              ...(totalTokens !== undefined ? { totalTokens } : {}),
+              ...(Number.isSafeInteger(totalTokens) && totalTokens >= 0 ? { totalTokens } : {}),
               cacheReadTokens: cachedReadTokens,
               cacheWriteTokens: cachedWriteTokens,
-              ...(reasoningTokens !== undefined ? { reasoningTokens } : {}),
+              ...(Number.isSafeInteger(reasoningTokens) && reasoningTokens >= 0 ? { reasoningTokens } : {}),
             },
           });
         }

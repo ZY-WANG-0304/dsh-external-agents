@@ -323,9 +323,8 @@ export function createClaudeDriver(options = {}) {
       ];
 
       const messageUsage = new Map();
-      const streamedTextIds = new Set();
-      const streamedThinkingIds = new Set();
-      let streamedMessageId;
+      const streamedBlocks = new Set();
+      const streamedMessageIds = new Map();
       let currentModel = '';
       let receivedText = false;
 
@@ -387,22 +386,33 @@ export function createClaudeDriver(options = {}) {
 
             if (msg.type === 'stream_event' && msg.event && typeof msg.event === 'object') {
               const ev = msg.event;
-              if (ev.type === 'message_start' && typeof ev.message?.id === 'string') {
-                streamedMessageId = ev.message.id;
+              const streamKey = msg.parent_tool_use_id ?? '__root__';
+              if (ev.type === 'message_start') {
+                const nextId = typeof ev.message?.id === 'string' && ev.message.id ? ev.message.id : undefined;
+                if (nextId) streamedMessageIds.set(streamKey, nextId);
+                else streamedMessageIds.delete(streamKey);
+              } else if (ev.type === 'message_stop') {
+                streamedMessageIds.delete(streamKey);
               } else if (ev.type === 'content_block_delta' && ev.delta && typeof ev.delta === 'object') {
+                // Only stream root-agent deltas into the main assistant transcript so
+                // nested subagent partial streams do not collide with the root message.
+                if (msg.parent_tool_use_id != null) return;
+                const activeMsgId = streamedMessageIds.get(streamKey);
+                const blockIdx = Number.isSafeInteger(ev.index) && ev.index >= 0 ? ev.index : 0;
+                const blockItemId = activeMsgId ? `${activeMsgId}:${blockIdx}` : undefined;
                 if (ev.delta.type === 'thinking_delta' && typeof ev.delta.thinking === 'string' && ev.delta.thinking) {
-                  if (streamedMessageId) streamedThinkingIds.add(streamedMessageId);
+                  if (blockItemId) streamedBlocks.add(`reasoning:${blockItemId}`);
                   sink.emit({
                     type: 'reasoning_delta',
                     text: ev.delta.thinking,
-                    ...(streamedMessageId ? { itemId: streamedMessageId } : {}),
+                    ...(blockItemId ? { itemId: blockItemId } : {}),
                   });
                 } else if (ev.delta.type === 'text_delta' && typeof ev.delta.text === 'string' && ev.delta.text) {
-                  if (streamedMessageId) streamedTextIds.add(streamedMessageId);
+                  if (blockItemId) streamedBlocks.add(`text:${blockItemId}`);
                   sink.emit({
                     type: 'text_delta',
                     text: ev.delta.text,
-                    ...(streamedMessageId ? { itemId: streamedMessageId } : {}),
+                    ...(blockItemId ? { itemId: blockItemId } : {}),
                   });
                   receivedText = true;
                 }
@@ -412,31 +422,32 @@ export function createClaudeDriver(options = {}) {
 
             if (msg.type === 'user' || msg.type === 'assistant') {
               const msgId = msg.message?.id;
-              const alreadyStreamedThinking = Boolean(msgId && streamedThinkingIds.has(msgId));
-              const alreadyStreamedText = Boolean(msgId && streamedTextIds.has(msgId));
-              for (const item of msg.message?.content || []) {
+              const content = Array.isArray(msg.message?.content) ? msg.message.content : [];
+              for (let idx = 0; idx < content.length; idx += 1) {
+                const item = content[idx];
+                const blockItemId = msgId ? `${msgId}:${idx}` : undefined;
                 if (
                   msg.type === 'assistant' &&
                   item?.type === 'thinking' &&
                   typeof item.thinking === 'string' &&
-                  !alreadyStreamedThinking
+                  !(blockItemId && streamedBlocks.has(`reasoning:${blockItemId}`))
                 ) {
                   sink.emit({
                     type: 'reasoning_delta',
                     text: item.thinking,
-                    ...(msgId ? { itemId: msgId } : {}),
+                    ...(blockItemId ? { itemId: blockItemId } : {}),
                   });
                 }
                 if (
                   msg.type === 'assistant' &&
                   item?.type === 'text' &&
                   typeof item.text === 'string' &&
-                  !alreadyStreamedText
+                  !(blockItemId && streamedBlocks.has(`text:${blockItemId}`))
                 ) {
                   sink.emit({
                     type: 'text_delta',
                     text: item.text,
-                    ...(msgId ? { itemId: msgId } : {}),
+                    ...(blockItemId ? { itemId: blockItemId } : {}),
                   });
                   receivedText = true;
                 }
@@ -450,11 +461,11 @@ export function createClaudeDriver(options = {}) {
               const maxRetries = Number.isSafeInteger(msg.max_retries) && msg.max_retries >= attempt
                 ? msg.max_retries
                 : Math.max(attempt, 3);
-              const status = Number.isSafeInteger(msg.error_status) && msg.error_status > 0
+              const status = Number.isSafeInteger(msg.error_status) && msg.error_status >= 100 && msg.error_status <= 599
                 ? msg.error_status
                 : undefined;
               const delayMs = Number.isSafeInteger(msg.retry_delay_ms) && msg.retry_delay_ms >= 0
-                ? msg.retry_delay_ms
+                ? Math.min(msg.retry_delay_ms, 2_147_483_647)
                 : 0;
               const label = status ? `HTTP ${status}` : (msg.error || 'transient error');
               sink.emit({

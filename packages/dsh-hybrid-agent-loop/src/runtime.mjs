@@ -199,9 +199,9 @@ export async function runInvocation(prepare, reprepared = false) {
                 : activity.kind === 'plan'
                   ? (activity.arguments?.todos ?? activity.arguments?.plan ?? activity.arguments?.entries)
                   : undefined;
-            if (Array.isArray(planEntries) && planEntries.length > 0 && typeof output.todos === 'function') {
+            if (Array.isArray(planEntries) && typeof output.todos === 'function') {
               output.todos(planEntries);
-              if (activity.activityStatus === 'reported') return;
+              if (activity.activityStatus === 'reported' && (planEntries.length > 0 || activity.kind === 'plan')) return;
             }
             // Do not fabricate a fake tool call for provider-internal context compaction.
             if (activity.kind === 'compaction') {
