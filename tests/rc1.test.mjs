@@ -310,7 +310,8 @@ test('external admission: ordered attachment references, atomic admission and im
   await agent.whenIdle();
   assert.equal(admitted, true);
   assert.match(calls[0][0], /^  start\n\n\[Image 1\]\n\n\[File: .*\]\n\nend  $/);
-  assert.deepEqual(calls[1], ['', calls[0][1]]);
+  assert.deepEqual(calls[1].slice(0, 2), ['', calls[0][1]]);
+  assert.deepEqual(calls[1][2], [{ kind: 'user', text: '', attachments: calls[0][1] }]);
 });
 
 test('legacy binding cannot claim a later turn or a future sequence', () => {
@@ -549,10 +550,11 @@ createInterface({ input: process.stdin }).on('line', line => {
     assert.deepEqual(requests('thread/resume').map(params => params.threadId), ['original', 'original']);
     const turns = requests('turn/start');
     assert.equal(turns.length, 3);
-    const prompt = turns[2].input[0].text;
-    assert.deepEqual(prompt.match(/BASE70|WORK71|INSPECT72/g), ['WORK71', 'INSPECT72']);
-    if (fault === 'exit') assert.match(prompt, /PARTIAL71/);
-    assert.match(prompt, /Current user request:\nINSPECT72$/);
+    const inputTexts = turns[2].input.filter(block => block.type === 'text').map(block => block.text);
+    const combinedPrompt = inputTexts.join('\n\n');
+    assert.deepEqual(combinedPrompt.match(/BASE70|WORK71|INSPECT72/g), ['WORK71', 'INSPECT72']);
+    if (fault === 'exit') assert.match(combinedPrompt, /PARTIAL71/);
+    assert.equal(inputTexts.at(-1), 'INSPECT72');
     const confirmed = readCliBinding(restored.agent.session);
     assert.ok(!confirmed.unconfirmed && confirmed.syncedUpToSeq > watermark);
     assert.equal(confirmed.externalTurnId, 'turn-3');
@@ -1881,5 +1883,165 @@ test('deprecated agents config is accepted and warns only when non-empty', async
       await ctx.fiber.dispose();
       rmSync(root, { recursive: true, force: true });
     }
+  }
+});
+
+test('TurnInputItem integration: pre-step context, empty retry, context-only wakeup, and live steer with accompanying context', async t => {
+  const startInputs = [];
+  const steerCalls = [];
+  const ready = Promise.withResolvers();
+  const done = Promise.withResolvers();
+  let turnIndex = 0;
+
+  const { ctx, agent } = await harness(t, (input, sink) => {
+    turnIndex += 1;
+    startInputs.push({ prompt: input.prompt, items: input.items, attachments: input.attachments });
+    sink.emit({ type: 'session_bound', sessionId: 'S-items' });
+    if (turnIndex === 1) {
+      ready.resolve();
+      return {
+        done: done.promise,
+        steer(text, attachments, items) {
+          steerCalls.push({ text, attachments, items });
+          return true;
+        },
+      };
+    }
+    return { done: Promise.resolve() };
+  });
+
+  ctx.on('agent/pre-step', async ({ messages }, next) => {
+    const decision = await next();
+    if (decision.kind !== 'enter') return decision;
+    const first = messages[0];
+    // Turn 1: attach time-context + plan-mode
+    if (first?.content?.[0]?.text === 'HELLO') {
+      return {
+        ...decision,
+        messages: [
+          ...decision.messages,
+          createUserMessage({
+            source: { kind: 'time-context', form: 'snapshot', sections: [{ name: 'time-context', text: 'T=1' }] },
+            content: [{ type: 'text', text: 'T=1' }],
+          }),
+          createUserMessage({
+            source: { kind: 'plan-mode', form: 'notice', summary: 'Plan' },
+            content: [{ type: 'text', text: 'PLAN_SKIPPED' }],
+          }),
+        ],
+      };
+    }
+    // Live steer: rewrite original user message keeping its id, plus append recall context
+    if (first?.content?.[0]?.text === 'STEER_RAW') {
+      const rewritten = { ...first, content: [{ type: 'text', text: 'STEER_REWRITTEN' }] };
+      const recall = createUserMessage({
+        source: { kind: 'session-reference', form: 'recall', references: [{ label: 'PrevSession' }] },
+        content: [{ type: 'text', text: 'RECALL_BODY' }],
+      });
+      return { ...decision, messages: [rewritten, recall] };
+    }
+    return decision;
+  });
+
+  // 1. Turn 1 with pre-step context + live steer with rewritten message & accompanying context
+  agent.followup(user('HELLO'));
+  await ready.promise;
+  const steerMsg = user('STEER_RAW');
+  agent.steer(steerMsg);
+  await tick();
+  done.resolve();
+  await agent.whenIdle();
+
+  assert.equal(startInputs.length, 1);
+  assert.equal(Object.isFrozen(startInputs[0].items), true);
+  assert.deepEqual(
+    startInputs[0].items.map(i => (i.kind === 'context' ? `${i.kind}:${i.source}` : i.kind)),
+    ['user', 'context:time-context', 'context:plan-mode'],
+  );
+  assert.doesNotMatch(startInputs[0].prompt, /PLAN_SKIPPED/);
+  assert.match(startInputs[0].prompt, /<dsh-context source="time-context" form="snapshot">\nT=1\n<\/dsh-context>\n\nCurrent user request:\nHELLO$/);
+
+  assert.equal(steerCalls.length, 1);
+  assert.deepEqual(
+    steerCalls[0].items.map(i => (i.kind === 'context' ? `${i.kind}:${i.source}:${i.label}` : `${i.kind}:${i.text}`)),
+    ['user:STEER_REWRITTEN', 'context:session-reference:PrevSession'],
+  );
+
+  // Verify atomic session log commit for live steer: spliced + rewritten user/message + recall user/message
+  const events = agent.session.snapshotEvents();
+  const spliceIdx = events.findIndex(e => e.type === 'agent/inbox/spliced' && e.data.live === true);
+  assert.ok(spliceIdx >= 0);
+  assert.equal(events[spliceIdx + 1].type, 'user/message');
+  assert.equal(events[spliceIdx + 1].data.id, steerMsg.id);
+  assert.equal(events[spliceIdx + 1].data.content[0].text, 'STEER_REWRITTEN');
+  assert.equal(events[spliceIdx + 2].type, 'user/message');
+  assert.equal(events[spliceIdx + 2].data.source.kind, 'session-reference');
+
+  // 2. Empty retry message succeeds instead of throwing CliInputError
+  agent.followup(createUserMessage({ source: { kind: 'retry' }, content: [] }));
+  await agent.whenIdle();
+  assert.equal(agent.session.snapshotEvents().at(-1).data.reason.kind, 'completed');
+  assert.equal(startInputs.at(-1).prompt, 'Continue.');
+  assert.deepEqual(startInputs.at(-1).items, [{ kind: 'retry' }]);
+
+  // 3. Pure context wakeup (e.g. schedule) succeeds without Current user request:
+  agent.followup(createUserMessage({
+    source: { kind: 'schedule', form: 'notice', summary: 'Cron tick' },
+    content: [{ type: 'text', text: 'Run scheduled report' }],
+  }));
+  await agent.whenIdle();
+  assert.equal(agent.session.snapshotEvents().at(-1).data.reason.kind, 'completed');
+  assert.doesNotMatch(startInputs.at(-1).prompt, /Current user request:/);
+  assert.deepEqual(startInputs.at(-1).items, [{
+    kind: 'context',
+    source: 'schedule',
+    form: 'notice',
+    summary: 'Cron tick',
+    text: 'Run scheduled report',
+  }]);
+});
+
+test('buildDshHostEnvironmentBlock injects $DSH_HOME/AGENTS.md only when globalInstructions is enabled', async () => {
+  const { buildDshHostEnvironmentBlock } = await import('../packages/dsh-external-host-bridge/src/host-context.mjs');
+  const root = mkdtempSync(join(tmpdir(), 'dsh-global-inst-'));
+  try {
+    writeFileSync(join(root, 'AGENTS.md'), 'GLOBAL_DSH_RULE_42: Always verify before handoff.\n');
+    const hostCtx = {
+      get(key) {
+        if (key === 'profileContext') return { home: root, name: 'web' };
+        return undefined;
+      },
+    };
+    const baseParams = {
+      hostCtx,
+      parentAgent: { session: {} },
+      turnContext: { agentPresetId: 'standard', permission: 'default', planMode: false, cwd: root },
+      toolStep: null,
+      bridgedTools: [],
+      mcpToDsh: new Map(),
+      dshToMcp: new Map(),
+      mcpServerName: 'dsh_host',
+      mcpBridged: false,
+    };
+    const offBlock = await buildDshHostEnvironmentBlock(baseParams);
+    assert.doesNotMatch(offBlock, /GLOBAL_DSH_RULE_42/);
+    const onBlock = await buildDshHostEnvironmentBlock({ ...baseParams, globalInstructions: true });
+    assert.match(onBlock, /DSH global instructions/);
+    assert.match(onBlock, /GLOBAL_DSH_RULE_42/);
+
+    // Minimal preset never injects globalInstructions
+    const minimalBlock = await buildDshHostEnvironmentBlock({
+      ...baseParams,
+      turnContext: { ...baseParams.turnContext, agentPresetId: 'minimal' },
+      globalInstructions: true,
+    });
+    assert.equal(minimalBlock, '');
+
+    // Oversized AGENTS.md is safely truncated
+    writeFileSync(join(root, 'AGENTS.md'), 'X'.repeat(5000));
+    const truncatedBlock = await buildDshHostEnvironmentBlock({ ...baseParams, globalInstructions: true });
+    assert.match(truncatedBlock, /\.\.\.\(truncated\)/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
   }
 });

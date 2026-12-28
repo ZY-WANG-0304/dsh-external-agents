@@ -268,7 +268,19 @@ export async function runInvocation(prepare, reprepared = false) {
     const runDriverTurn = async owner => {
       const { mode, contributions, signal: driverSignal } = owner;
       const combinedSystemPromptAppend = contributions.systemPromptAppends.join('\n\n');
-      const promptText = buildEffectivePrompt(mode, contributions, combinedSystemPromptAppend);
+      const built = buildEffectivePrompt(mode, contributions, combinedSystemPromptAppend);
+      const isStructured = built && typeof built === 'object';
+      const promptText = isStructured ? built.prompt : built;
+      const turnAttachments = isStructured ? (built.attachments ?? imageAttachments) : imageAttachments;
+      const turnItems = isStructured && Array.isArray(built.items)
+        ? built.items
+        : Object.freeze([
+            Object.freeze({
+              kind: 'user',
+              text: typeof promptText === 'string' ? promptText : '',
+              ...(turnAttachments?.length ? { attachments: Object.freeze([...turnAttachments]) } : {}),
+            }),
+          ]);
       signal.throwIfAborted();
       if (!policyMatches()) throw new Error('External execution policy changed during preparation');
       checkOwner();
@@ -286,7 +298,8 @@ export async function runInvocation(prepare, reprepared = false) {
             ? { systemPromptAppend: combinedSystemPromptAppend }
             : {}),
           prompt: promptText,
-          attachments: imageAttachments,
+          attachments: turnAttachments,
+          items: turnItems,
           externalSessionId: mode === 'resume' ? plan.externalSessionId : undefined,
           ...(mode === 'fork' ? { forkFromSessionId: plan.forkFromSessionId, forkAtTurnId: plan.forkAtTurnId } : {}),
           mcpServers: contributions.mcpServers,
@@ -336,8 +349,8 @@ export async function runInvocation(prepare, reprepared = false) {
 
       let attemptLive;
       if (!driverSignal.aborted && capabilities.steer && typeof turnHandle?.steer === 'function') {
-        attemptLive = liveSteering(live, turnHandle, driverSignal, owner.hostSignal, liveEligible, message => {
-          const payload = livePayload(message);
+        attemptLive = liveSteering(live, turnHandle, driverSignal, owner.hostSignal, liveEligible, messages => {
+          const payload = livePayload(messages);
           if (payload) owner.markStarted();
           return payload;
         });
