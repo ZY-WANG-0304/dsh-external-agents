@@ -6,8 +6,21 @@ import { runInvocation } from './runtime.mjs';
 import { sessionProjection } from './session-projection.mjs';
 import { HISTORY_TOOL_NAME, buildBudgetedHandoff } from './handoff-budget.mjs';
 import { normalizeCapabilities } from './registry.mjs';
+import {
+  assembleTurnInputItems,
+  mapMessagesToTurnItems,
+  renderDefaultTurnPrompt,
+} from './turn-input.mjs';
 
 export { CLI_BINDING_RECORD_TYPE, readCliBinding } from './binding-store.mjs';
+export {
+  KNOWN_CONTEXT_FORMS,
+  assembleTurnInputItems,
+  extractContextMetadata,
+  formatContextItemText,
+  mapMessagesToTurnItems,
+  renderDefaultTurnPrompt,
+} from './turn-input.mjs';
 
 export class CliPermissionError extends Error {}
 
@@ -110,19 +123,6 @@ export function resolveAgentPresetId(ctx, agent, session) {
 }
 
 /**
- * Infer an image MIME type from a filename or path extension when attachment metadata omits it.
- * @param {string} [hint]
- */
-function inferImageMediaType(hint) {
-  const normalized = String(hint || '').toLowerCase();
-  if (normalized.endsWith('.png')) return 'image/png';
-  if (normalized.endsWith('.jpg') || normalized.endsWith('.jpeg')) return 'image/jpeg';
-  if (normalized.endsWith('.webp')) return 'image/webp';
-  if (normalized.endsWith('.gif')) return 'image/gif';
-  return undefined;
-}
-
-/**
  * Format a concise approval reason string for DSH's native approval card, including
  * bounded operation details (`req.detail`) since DSH's approval UI only renders `toolName`
  * and `reason`.
@@ -144,17 +144,21 @@ export function formatApprovalReason(req) {
 }
 
 /**
- * Extract plain user text and normalized local image attachments from a batch of UserMessages.
+ * Extract normalized `TurnInputItem[]`, backward-compatible default prompt text,
+ * and flattened local image attachments from a batch of DSH UserMessages.
  * Supports both real DSH `ctx.attachments` durable references (`imageHostPath` / `fileHostPath`)
  * and legacy `attachment.savedPath` fixtures.
  * @param {readonly any[]} messages
  * @param {any} [ctx]
- * @returns {{ text: string; imagePaths: string[]; imageAttachments: Array<{ path: string; mediaType?: string; name?: string }> }}
+ * @param {{ allowImages?: boolean; modelName?: string; skipSkillCatalog?: boolean }} [options]
+ * @returns {{
+ *   text: string;
+ *   imagePaths: string[];
+ *   imageAttachments: Array<{ path: string; mediaType?: string; name?: string }>;
+ *   items: readonly any[];
+ * }}
  */
-export function extractPromptPayload(messages, ctx) {
-  const textParts = [];
-  const imagePaths = [];
-  const imageAttachments = [];
+export function extractPromptPayload(messages, ctx, options = {}) {
   const attachmentsService = ctx?.get?.('attachments');
 
   const resolveHostPath = (attachment, resolver) => {
@@ -172,31 +176,16 @@ export function extractPromptPayload(messages, ctx) {
       : undefined;
   };
 
-  for (const message of messages) {
-    if (!message || !Array.isArray(message.content)) continue;
-    for (const block of message.content) {
-      if (block?.type === 'text' && typeof block.text === 'string') {
-        textParts.push(block.text);
-      } else if (block?.type === 'file') {
-        const hostPath = resolveHostPath(block.attachment, 'fileHostPath');
-        if (!hostPath) throw new CliInputError('Cannot resolve file attachment', message);
-        textParts.push(`[File: ${block.attachment.name || hostPath} at ${hostPath}]`);
-      } else if (block?.type === 'image') {
-        const hostPath = resolveHostPath(block.attachment, 'imageHostPath');
-        if (!hostPath) throw new CliInputError('Cannot resolve image attachment', message);
-        const name = typeof block.attachment.name === 'string' ? block.attachment.name : undefined;
-        const mediaType = (typeof block.attachment.mediaType === 'string' && block.attachment.mediaType) ||
-          inferImageMediaType(name) || inferImageMediaType(hostPath);
-        imagePaths.push(hostPath);
-        textParts.push({ image: imagePaths.length });
-        imageAttachments.push({ path: hostPath, ...(mediaType ? { mediaType } : {}), ...(name ? { name } : {}) });
-      }
-    }
-  }
-  const mixed = textParts.some(part => typeof part === 'string' && part.trim());
-  const text = mixed ? textParts.map(part => typeof part === 'string' ? part : `[Image ${part.image}]`).join('\n\n') : '';
-  if (!text && !imagePaths.length) throw new CliInputError('External input contains no text or images');
-  return { text, imagePaths, imageAttachments };
+  const items = mapMessagesToTurnItems(messages, {
+    resolveFilePath: attachment => resolveHostPath(attachment, 'fileHostPath'),
+    resolveImagePath: attachment => resolveHostPath(attachment, 'imageHostPath'),
+    createInputError: (reason, message) => new CliInputError(reason, message),
+    allowImages: options.allowImages ?? true,
+    modelName: options.modelName ?? '',
+  });
+  const { prompt: text, attachments: imageAttachments } = renderDefaultTurnPrompt(items);
+  const imagePaths = imageAttachments.map(item => item.path);
+  return { text, imagePaths, imageAttachments, items };
 }
 
 /**
@@ -260,14 +249,13 @@ function prepareInvocation(params, host) {
   }
 
   const resolvedModel = externalAgents.resolveModel(selection.provider, selection.model);
-  const extract = messages => {
-    const payload = extractPromptPayload(messages, ctx);
-    if (payload.imageAttachments.length && !resolvedModel.inputModalities?.includes('image')) {
-      throw new CliInputError(`Model ${selection.model} does not support images`,
-        messages.find(message => message.content?.some(block => block.type === 'image')));
-    }
-    return payload;
-  };
+  const allowImages = Boolean(resolvedModel.inputModalities?.includes('image'));
+  const extract = (messages, renderOptions = {}) =>
+    extractPromptPayload(messages, ctx, {
+      allowImages,
+      modelName: selection.model,
+      ...renderOptions,
+    });
   const admit = () => {
     try {
       return extract(claimedMessages);
@@ -279,7 +267,7 @@ function prepareInvocation(params, host) {
       throw new Error('Pre-step produced invalid external input', { cause: error });
     }
   };
-  const { text: userPrompt, imageAttachments } = admit();
+  const { text: userPrompt, imageAttachments, items: messageItems } = admit();
   const policyMatches = () => {
     const policy = resolveCliExecutionPolicy(ctx, session);
     return policy.permission === permission && policy.cwd === cwd &&
@@ -330,26 +318,26 @@ function prepareInvocation(params, host) {
                   : 'Incremental conversation update since your last turn in this DSH session (handled by another model / native DSH):',
             })
           : '';
-    const promptSections = [];
-    if (combinedSystemPromptAppend && !capabilities.systemPromptAppend) {
-      promptSections.push(combinedSystemPromptAppend);
-    }
-    if (contributions.promptPrefixes.length > 0) {
-      promptSections.push(contributions.promptPrefixes.join('\n\n'));
-    }
-    if (priorHandoff) {
-      promptSections.push(priorHandoff);
-    }
-    return promptSections.length > 0
-      ? `${promptSections.join('\n\n')}\n\nCurrent user request:\n${userPrompt}`
-      : userPrompt;
+    const handoffMode = mode === 'fresh' ? 'fresh' : mode === 'fork' ? 'fork' : 'incremental';
+    const items = assembleTurnInputItems({
+      combinedSystemPromptAppend,
+      supportsSystemPromptAppend: Boolean(capabilities.systemPromptAppend),
+      promptPrefixes: contributions.promptPrefixes,
+      handoffMode,
+      priorHandoff,
+      messageItems,
+    });
+    const { prompt, attachments } = renderDefaultTurnPrompt(items);
+    return { prompt, attachments, items };
   };
 
   return {
     driver, capabilities, signal, plan, checkOwner, buildEffectivePrompt, policyMatches,
     cwd, modelArg, reasoningArg, permission, planMode, imageAttachments,
     output: sessionProjection(params, host, resolvedModel),
-    live: host.live, liveEligible, livePayload: message => extract([message]), onSteerReady, markFailed: host.markFailed,
+    live: host.live, liveEligible,
+    livePayload: messages => extract(Array.isArray(messages) ? messages : [messages]),
+    onSteerReady, markFailed: host.markFailed,
     inject: context => agent.inject(context),
     warn: (...args) => ctx.logger?.warn(...args),
     holdHostWork: operation => externalAgents.holdHostWork?.(session.id, cwd, operation),

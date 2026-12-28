@@ -114,6 +114,82 @@ function buildClaudeUserContent(promptText, attachments = []) {
   return combinedText ? [...imageBlocks, { type: 'text', text: combinedText }] : imageBlocks;
 }
 
+const CLAUDE_XML_WRAPPED_RE = /^<([a-zA-Z][\w:-]*)(?:\s[^>]*)?>[\s\S]*<\/\1>$/;
+const CLAUDE_SYSTEM_REMINDER_RE = /^<system-reminder(?:\s[^>]*)?>[\s\S]*<\/system-reminder>$/;
+const CLAUDE_LEADING_SLASH_SKILL_RE = /^\/([A-Za-z0-9._:-]+)(?:$|\s)/;
+
+function wrapClaudeSystemReminder(text) {
+  const trimmed = String(text || '').trim();
+  if (!trimmed) return '';
+  if (CLAUDE_SYSTEM_REMINDER_RE.test(trimmed)) return text;
+  return `<system-reminder>\n${text}\n</system-reminder>`;
+}
+
+function formatClaudeContextText(item) {
+  const trimmed = String(item.text || '').trim();
+  if (!trimmed) return '';
+  if (CLAUDE_SYSTEM_REMINDER_RE.test(trimmed)) return item.text;
+  if (CLAUDE_XML_WRAPPED_RE.test(trimmed)) return wrapClaudeSystemReminder(item.text);
+  const attrs = [`source="${String(item.source || 'unknown').replace(/"/g, '&quot;')}"`];
+  if (item.form) attrs.push(`form="${String(item.form).replace(/"/g, '&quot;')}"`);
+  if (item.label) attrs.push(`label="${String(item.label).replace(/"/g, '&quot;')}"`);
+  return `<system-reminder>\n<dsh-context ${attrs.join(' ')}>\n${item.text}\n</dsh-context>\n</system-reminder>`;
+}
+
+function toClaudeBlocks(text, attachments = []) {
+  const built = buildClaudeUserContent(text, attachments);
+  if (Array.isArray(built)) return built;
+  return built ? [{ type: 'text', text: built }] : [];
+}
+
+function buildClaudeUserContentFromItems(items, { nativeSkillNames = new Set() } = {}) {
+  const leadingSlashSkills = new Set();
+  if (nativeSkillNames.size > 0) {
+    for (const item of items) {
+      if (item?.kind !== 'user' || typeof item.text !== 'string') continue;
+      const match = item.text.trimStart().match(CLAUDE_LEADING_SLASH_SKILL_RE);
+      if (match && nativeSkillNames.has(match[1])) {
+        leadingSlashSkills.add(match[1]);
+      }
+    }
+  }
+  const blocks = [];
+  for (const item of items) {
+    if (!item || typeof item !== 'object') continue;
+    if (item.kind === 'context') {
+      if (
+        item.source === 'plan-mode' ||
+        item.source === 'agent-instructions' ||
+        item.source === 'skill-catalog'
+      ) {
+        continue;
+      }
+      if (item.source === 'skill-invocation' && item.label && leadingSlashSkills.has(item.label)) continue;
+      const formatted = formatClaudeContextText(item);
+      if (formatted || item.attachments?.length) {
+        blocks.push(...toClaudeBlocks(formatted, item.attachments || []));
+      }
+      continue;
+    }
+    if (item.kind === 'prefix' || item.kind === 'handoff') {
+      if (typeof item.text === 'string' && item.text.trim()) {
+        blocks.push({ type: 'text', text: wrapClaudeSystemReminder(item.text) });
+      }
+      continue;
+    }
+    if (item.kind === 'user') {
+      blocks.push(...toClaudeBlocks(item.text || '', item.attachments || []));
+      continue;
+    }
+    if (item.kind === 'retry') {
+      blocks.push({ type: 'text', text: 'Continue.' });
+    }
+  }
+  if (blocks.length === 0) return null;
+  if (blocks.length === 1 && blocks[0].type === 'text') return blocks[0].text;
+  return blocks;
+}
+
 const INITIAL_CLAUDE_MODELS = [
   { id: 'sonnet', name: 'Claude Sonnet', reasoningEfforts: ['low', 'medium', 'high'] },
   { id: 'opus', name: 'Claude Opus', reasoningEfforts: ['low', 'medium', 'high', 'max'] },
@@ -461,9 +537,21 @@ export function createClaudeDriver(options = {}) {
         return { done: Promise.reject(error) };
       }
 
+      const nativeSkillNames = new Set(
+        Array.isArray(input.skills)
+          ? input.skills.map(skill => (typeof skill?.name === 'string' ? skill.name.trim() : '')).filter(Boolean)
+          : [],
+      );
+      const structuredContent =
+        Array.isArray(input.items) && input.items.length > 0
+          ? buildClaudeUserContentFromItems(input.items, { nativeSkillNames })
+          : null;
       const sent = proc.writeLine({
         type: 'user',
-        message: { role: 'user', content: buildClaudeUserContent(input.prompt, input.attachments) },
+        message: {
+          role: 'user',
+          content: structuredContent ?? buildClaudeUserContent(input.prompt, input.attachments),
+        },
         parent_tool_use_id: null,
         session_id: '',
       });

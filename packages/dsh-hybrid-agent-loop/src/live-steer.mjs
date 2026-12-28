@@ -26,23 +26,27 @@ export function liveSteering(host, handle, signal, admissionSignal, eligibleNow,
   }
 
   async function deliver(message, cutoff) {
+    let admittedMessages = [message];
     try {
       if (!eligibleNow()) return;
       const admission = host.admit(message, admissionSignal, eligibleNow);
       if (!await Promise.race([admission, cutoff])) return;
       if (!active() || !accepting || host.head() !== message || !eligibleNow()) return;
-      const payload = extract(message);
+      admittedMessages = host.admittedMessages?.(message) ?? [message];
+      const payload = extract(admittedMessages);
       if (!payload || !active() || !accepting || host.head() !== message) return;
-      const { text, imageAttachments } = payload;
+      const { text, imageAttachments, items } = payload;
       // Race the actual driver result, without an async wrapper that could
       // move an already settled ACK past the end of the turn.
-      const ack = handle.steer(text, imageAttachments);
+      const ack = items !== undefined
+        ? handle.steer(text, imageAttachments, items)
+        : handle.steer(text, imageAttachments);
       if (await Promise.race([ack, cutoff]) === false) return;
     } catch { return; }
 
     // Cancellation stops new offers. The Inbox still owns the exact occurrence
     // and ignores ACKs for cleared, removed or edited messages.
-    if (!closed && !host.lifetime.aborted) host.acknowledge(message);
+    if (!closed && !host.lifetime.aborted) host.acknowledge(message, admittedMessages);
   }
 
   function pump() {

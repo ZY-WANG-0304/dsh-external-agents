@@ -64,11 +64,20 @@ export function collectSessionSurfaceItems(session, afterSeq) {
   return items;
 }
 
+const SKIPPED_HISTORY_SOURCES = new Set([
+  'runtime-context',
+  'agent-instructions',
+  'skill-catalog',
+  'time-context',
+  'tmux-context',
+  'plan-mode',
+]);
+
 export function historyTurns(entries) {
   const turns = [];
   let current, hostTurn;
   for (const { seq, message, turn } of entries) {
-    if (!message || message.source?.kind === 'runtime-context') continue;
+    if (!message || SKIPPED_HISTORY_SOURCES.has(message.source?.kind)) continue;
     const { role } = message;
     if (!['user', 'assistant', 'tool'].includes(role)) continue;
     const content = Array.isArray(message.content) ? message.content : [];
