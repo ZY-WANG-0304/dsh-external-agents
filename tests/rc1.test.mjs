@@ -2029,6 +2029,19 @@ test('buildDshHostEnvironmentBlock injects $DSH_HOME/AGENTS.md only when globalI
     const onBlock = await buildDshHostEnvironmentBlock({ ...baseParams, globalInstructions: true });
     assert.match(onBlock, /DSH global instructions/);
     assert.match(onBlock, /GLOBAL_DSH_RULE_42/);
+
+    // Minimal preset never injects globalInstructions
+    const minimalBlock = await buildDshHostEnvironmentBlock({
+      ...baseParams,
+      turnContext: { ...baseParams.turnContext, agentPresetId: 'minimal' },
+      globalInstructions: true,
+    });
+    assert.equal(minimalBlock, '');
+
+    // Oversized AGENTS.md is safely truncated
+    writeFileSync(join(root, 'AGENTS.md'), 'X'.repeat(5000));
+    const truncatedBlock = await buildDshHostEnvironmentBlock({ ...baseParams, globalInstructions: true });
+    assert.match(truncatedBlock, /\.\.\.\(truncated\)/);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
