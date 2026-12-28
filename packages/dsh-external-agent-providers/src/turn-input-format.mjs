@@ -8,7 +8,7 @@ export const SKIPPED_EXTERNAL_CONTEXT_SOURCES = Object.freeze(new Set([
   'skill-catalog',
 ]));
 
-const OPEN_TAG_RE = /^<([a-zA-Z][\w:-]*)(?:\s[^>]*)?>/;
+const OPEN_TAG_RE = /^<([a-zA-Z][\w:-]*)(?:\s[^>]*)?\/?>/;
 
 export function escapeXmlAttr(value) {
   return String(value)
@@ -21,7 +21,7 @@ export function escapeXmlAttr(value) {
 /**
  * Return true iff `text` (trimmed) is wrapped by one balanced top-level XML
  * element (and matches `expectedTag` when specified). Rejects sibling tags
- * such as `<b>a</b> raw <b>b</b>`.
+ * such as `<b>a</b> raw <b>b</b>` and handles self-closing `<tag .../>`.
  * @param {string} text
  * @param {string} [expectedTag]
  */
@@ -31,15 +31,19 @@ export function isSingleXmlElement(text, expectedTag) {
   if (!open) return false;
   const tag = open[1];
   if (expectedTag && tag !== expectedTag) return false;
+  if (open[0].endsWith('/>')) {
+    return open[0].length === trimmed.length;
+  }
   const closeToken = `</${tag}>`;
   if (!trimmed.endsWith(closeToken)) return false;
 
   const escaped = tag.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const tokenRe = new RegExp(`<(\\/)?${escaped}(?:\\s[^>]*)?>`, 'g');
+  const tokenRe = new RegExp(`<(?:(\\/)${escaped}\\s*|${escaped}(?:\\s[^>]*)?\\/??)>`, 'g');
   let depth = 0;
   let match;
   while ((match = tokenRe.exec(trimmed)) !== null) {
     const isClose = Boolean(match[1]);
+    if (!isClose && match[0].endsWith('/>')) continue;
     depth += isClose ? -1 : 1;
     if (depth === 0) {
       return tokenRe.lastIndex === trimmed.length;

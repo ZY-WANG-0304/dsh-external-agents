@@ -5957,10 +5957,13 @@ test('TurnInputItem CR edge cases: multi-message image renumbering, XML escaping
   const legacyItems = mapMessagesToTurnItems([{ content: [{ type: 'text', text: 'legacy prompt' }] }], opts);
   assert.deepEqual(legacyItems, [{ kind: 'user', text: 'legacy prompt' }]);
 
-  // 3. Sibling XML tags are NOT misclassified as single root element
+  // 3. Sibling and self-closing XML tags are handled accurately
   assert.equal(isSingleXmlElement('<b>a</b> raw <b>b</b>'), false);
   assert.equal(isSingleXmlElement('<system-reminder>a</system-reminder>\nraw\n<system-reminder>b</system-reminder>', 'system-reminder'), false);
   assert.equal(isSingleXmlElement('<system-reminder><b>ok</b></system-reminder>', 'system-reminder'), true);
+  assert.equal(isSingleXmlElement('<note><note x="1"/>inner</note>'), true);
+  assert.equal(isSingleXmlElement('<note x="1"/> raw </note>'), false);
+  assert.equal(isSingleXmlElement('<note x="1"/>'), true);
 
   // 4. XML attribute escaping for &, ", <, > in both turn-input and provider helper
   const tricky = { source: 'session-reference', form: 'recall', label: 'Fix a > b & "c" < d', text: '<b>a</b> raw <b>b</b>' };
