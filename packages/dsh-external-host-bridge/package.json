@@ -1,6 +1,6 @@
 {
   "name": "dsh-external-host-bridge",
-  "version": "0.4.0-rc.1",
+  "version": "0.4.0-rc.2",
   "type": "module",
   "description": "Unified DSH host bridge for external coding agents: dynamically bridges Preset & user-installed DSH tools via dsh_host MCP and injects incremental DSH host/preset/skill environment context",
   "license": "MIT",
@@ -53,13 +53,21 @@
     "access": "public"
   },
   "peerDependencies": {
-    "dsh-hybrid-agent-loop": "0.4.0-rc.1",
+    "dsh-hybrid-agent-loop": "0.4.0-rc.2",
     "@deepseek-ai/cordis": "^4.1.0",
     "@deepseek-ai/dsh-llm": ">=0.4.0-rc.1 <0.5.0-0",
     "@deepseek-ai/dsh-session-store": ">=0.4.0-rc.1 <0.5.0-0",
     "@deepseek-ai/dsh-system-prompt": ">=0.4.0-rc.1 <0.5.0-0",
     "@deepseek-ai/dsh-tools": ">=0.4.0-rc.1 <0.5.0-0",
     "@deepseek-ai/schemastery": "^3.19.0"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/cordis": { "optional": true },
+    "@deepseek-ai/dsh-llm": { "optional": true },
+    "@deepseek-ai/dsh-session-store": { "optional": true },
+    "@deepseek-ai/dsh-system-prompt": { "optional": true },
+    "@deepseek-ai/dsh-tools": { "optional": true },
+    "@deepseek-ai/schemastery": { "optional": true }
   },
   "engines": {
     "node": "^24.22.3 || >=26.13.1",

@@ -103,6 +103,8 @@ Choose the plugin for the DSH version in your profile. The table shows the suppo
 
 Use Node.js `^24.22.3 || >=26.13.1`. Install and enable `dsh-external-agents@rc` in **Plugins** and restart your profile. Alternatively, run one of these commands in the DSH 0.4.x profile directory.
 
+The 0.4.0-rc.2 candidate marks host-provided peers as optional. Its packed Web test uses default npm peer resolution. The workaround below applies to plugin 0.4.0-rc.1.
+
 For profiles where DSH supplies the runtime dependencies, `--legacy-peer-deps` keeps npm from installing a second copy of the host packages. In the DSH 0.4.0-rc.1 Web test, omitting this flag caused session creation to fail with `Agent preset binding requires a scoped context`.
 
 ```bash
