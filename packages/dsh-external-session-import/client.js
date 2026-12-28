@@ -114,6 +114,7 @@ window.__ModuleLoader__.load({
       '.dsh-import-destination{position:relative;margin-left:auto;max-width:61%;min-width:0;font-size:12px;color:var(--dsw-alias-label-secondary)}',
       '.dsh-import-destination>button{display:flex;align-items:center;gap:4px;max-width:100%;background:none;border:0;color:inherit;font:inherit;cursor:pointer;border-radius:5px;padding:2px 5px}',
       '.dsh-import-destination>button span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
+      '.dsh-import-menu:not(:popover-open){display:none}',
       '.dsh-import-menu{position:fixed;inset:auto;margin:0;box-sizing:border-box;display:flex;flex-direction:column;gap:1px;width:min(308px,90vw);padding:5px;border:0;border-radius:var(--dsw-radius-lg,12px);background:var(--dsw-menu-surface-fill,var(--dsw-alias-bg-layer-1,Canvas));backdrop-filter:var(--dsw-menu-backdrop-filter,none);color:var(--dsw-alias-label-primary);--dsw-elevation-stroke-color:var(--dsw-alias-border-l1);box-shadow:var(--dsw-elevation-prominent,0 0 0 0.5px var(--dsw-alias-border-l2,var(--dsw-alias-border-l3,rgba(128,128,128,.25))),0 8px 28px rgba(0,0,0,.14));overflow-y:auto;overflow-x:hidden;font-family:var(--dsw-font-family,inherit);--dsh-scrollbar-thumb:var(--dsw-alias-scrollbar-bg-l2);--dsh-scrollbar-thumb-hover:var(--dsw-alias-scrollbar-hover-l2)}',
       '.dsh-import-menu button{display:flex;align-items:center;gap:8px;width:100%;min-height:30px;padding:5px 8px;background:transparent;color:inherit;font:inherit;font-size:13px;line-height:18px;border:none;text-align:left;cursor:pointer;border-radius:var(--dsw-radius-md,8px);outline:none;transition:background-color .12s ease}',
       '.dsh-import-menu button:hover,.dsh-import-menu button:focus-visible,.dsh-import-destination>button:hover{background:var(--dsw-alias-interactive-bg-hover)}',
@@ -252,6 +253,19 @@ window.__ModuleLoader__.load({
       return (head || slash) + '…' + tail;
     }
 
+    // Catalog paths can be shared by several workspaces. Keep each source's
+    // explicit destination together, projecting only paths for catalog queries.
+    function chooseDestination(previous, sourcePath, target, id) {
+      return new Map(previous).set(sourcePath, { target, id });
+    }
+
+    function importDestination(row, choices, byPath, scopedId) {
+      const choice = choices.get(row.path);
+      const target = choice?.target ?? row.target;
+      const workspaceId = scopedId ?? choice?.id ?? byPath.get(target)?.[0]?.id;
+      return { target, workspaceId, manual: !!choice };
+    }
+
     function Destination({ group, byPath, selectedWorkspace, value, change, disabled, t }) {
       const menu = useRef(null);
       const id = useId();
@@ -261,7 +275,7 @@ window.__ModuleLoader__.load({
       const others = [...byPath.keys()].filter(path => path !== group.path && !plan.candidates.includes(path));
       const own = byPath.get(group.path) ?? [];
       if (target === group.path && own.length < 2 && !plan.candidates.length && !others.length) return null;
-      const current = selectedWorkspace(target);
+      const current = selectedWorkspace(target, group.path);
       const sharedTarget = byPath.get(target)?.length > 1;
       const action = t('Choose destination workspace for ', '选择导入工作区 · ') + group.title;
       const label = target === group.path
@@ -326,8 +340,8 @@ window.__ModuleLoader__.load({
       const [focusedPath, setFocusedPath] = useState('');
       const [workspaces, setWorkspaces] = useState([]);
       const historyPaths = useRef(new Set());
-      // Catalog grouping is by path. Each group also needs a stable workspace ID.
-      const [destinationIds, setDestinationIds] = useState(new Map());
+      const [choices, setChoices] = useState(new Map());
+      const overrides = useMemo(() => new Map([...choices].map(([path, choice]) => [path, choice.target])), [choices]);
       const byPath = useMemo(() => {
         const index = new Map();
         for (const w of workspaces) {
@@ -336,12 +350,11 @@ window.__ModuleLoader__.load({
         }
         return index;
       }, [workspaces]);
-      function selectedWorkspace(path) {
-        const id = workspace?.workspaceId ?? destinationIds.get(path);
+      function selectedWorkspace(path, sourcePath) {
+        const id = workspace?.workspaceId ?? choices.get(sourcePath)?.id;
         const matches = byPath.get(path);
         return id ? matches?.find(w => w.id === id) : matches?.[0];
       }
-      const [overrides, setOverrides] = useState(new Map());
       const [summary, setSummary] = useState({});
       const commands = useRef(Promise.resolve());
       const [pendingChoice, setPendingChoice] = useState(0);
@@ -561,8 +574,7 @@ window.__ModuleLoader__.load({
             }
             for await (const row of selected()) {
               const projectId = row.id;
-              const target = overrides.get(row.path) ?? row.target;
-              const destinationId = workspace?.workspaceId ?? destinationIds.get(target) ?? selectedWorkspace(target)?.id;
+              const destination = importDestination(row, choices, byPath, workspace?.workspaceId);
               const update = change => updateSource(item.id, source => {
                 const projects = [...source.projects];
                 let index = projects.findIndex(p => p.id === projectId);
@@ -575,7 +587,7 @@ window.__ModuleLoader__.load({
                 for await (const session of selected(projectId)) {
                   let result;
                   try {
-                    result = await request('import', { body: { source: item.id, sessionId: session.id, projectId, key, target, workspaceId: destinationId, manual: overrides.has(row.path) }, signal });
+                    result = await request('import', { body: { source: item.id, sessionId: session.id, projectId, key, ...destination }, signal });
                     const { workspaceId, reusedWorkspace } = result;
                     update(p => ({ ...p, workspaceId, reusedWorkspace: p.reusedWorkspace ?? reusedWorkspace, importError: undefined }));
                     await call('select', { project: projectId, session: session.id, checked: false, imported: true });
@@ -645,8 +657,7 @@ window.__ModuleLoader__.load({
       }
 
       function regroup(group, path, id) {
-        if (id) setDestinationIds(previous => new Map(previous).set(path, id));
-        setOverrides(previous => new Map(previous).set(group.path, path));
+        setChoices(previous => chooseDestination(previous, group.path, path, id));
         setCollapsed(previous => {
           const next = new Set(previous);
           next.delete(path);
@@ -667,7 +678,7 @@ window.__ModuleLoader__.load({
         const expanded = branch && !collapsed.has(group.path);
         const child = !!group.parent;
         const active = !branch && group.path === focusedPath;
-        const name = selectedWorkspace(group.path)?.title;
+        const name = byPath.get(group.path)?.length === 1 ? byPath.get(group.path)[0].title : undefined;
         const title = branch ? name || group.path.split(/[\\/]/).pop() || group.path : group.title;
         const toggle = () => setCollapsed(previous => {
           const next = new Set(previous);
@@ -709,18 +720,22 @@ window.__ModuleLoader__.load({
           const members = g.members.map(m => sourceById.get(m.source)?.projects.find(p => p.id === m.project));
           const ready = members.find(p => p?.workspaceId);
           const problem = members.find(p => p?.importError)?.importError || g.members.find(m => m.error)?.error;
-          const destination = selectedWorkspace(g.path)?.title || g.title;
           const shared = !workspace && byPath.get(g.path)?.length > 1;
+          const targets = shared ? new Set(g.members.map(m => selectedWorkspace(g.path, m.path ?? g.path))) : null;
+          const mixed = targets?.size > 1;
+          const destination = selectedWorkspace(g.path, g.members[0]?.path ?? g.path)?.title || g.title;
           return h('div', { key: JSON.stringify(['group', g.path]), 'data-cursor':JSON.stringify(row.cursor), className: 'dsh-import-group', title: g.path },
-            h('span', {className:'dsh-import-group-name'}, shared ? t(`Import into “${destination}”`, `导入到「${destination}」`) : destination), h('small', null, shared ? t(`(${g.count})`, `${g.count} 条会话`) : g.count),
+            h('span', {className:'dsh-import-group-name'}, mixed ? t('Multiple destination workspaces', '分别导入多个工作区') : shared ? t(`Import into “${destination}”`, `导入到「${destination}」`) : destination), h('small', null, shared ? t(`(${g.count})`, `${g.count} 条会话`) : g.count),
             problem && h('small', {className:'dsh-import-error',title:problem}, problem),
-            ready && h(Button, { size:'sm', variant:'ghost', disabled:saving,
+            ready && !mixed && h(Button, { size:'sm', variant:'ghost', disabled:saving,
               onClick: () => run('opening', () => openWorkspace(ready.workspaceId)) }, t('Open workspace','打开工作区')));
         }
         const item = sourceById.get(row.source);
         if (!item?.enabled) return null;
         const directory = row.path?.split(/[\\/]/).filter(Boolean).pop() || row.path;
-        const metadata = [directory, row.updatedAt && formatDate(row.updatedAt)].filter(Boolean).join(' · ');
+        const target = overrides.get(row.path) ?? row.cursor?.path ?? row.path;
+        const dest = !workspace && byPath.get(target)?.length > 1 && selectedWorkspace(target, row.path);
+        const metadata = [dest && (dest.title || dest.id), directory, row.updatedAt && formatDate(row.updatedAt)].filter(Boolean).join(' · ');
         const result = item.projects.find(p => p.id === row.project)?.results.get(row.id);
         const sessionId = result?.sessionId || row.importedId;
         return h('div', { key: JSON.stringify([row.source,row.project,row.id]), 'data-cursor':JSON.stringify(row.cursor), className:'dsh-import-row dsh-import-child', 'data-failed':result?.error && result === located ? '' : undefined, title:row.path },
