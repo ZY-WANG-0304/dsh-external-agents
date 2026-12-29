@@ -15,6 +15,82 @@ export const KNOWN_CONTEXT_FORMS = Object.freeze(new Set([
   'recall',
 ]));
 
+export const RELAY_CONTEXT_SOURCES = Object.freeze(new Set([
+  'agent-message',
+  'team-message',
+  'subagent-settled',
+]));
+
+export const NOTICE_CONTEXT_SOURCES = Object.freeze(new Set([
+  'schedule',
+  'webhook',
+  'goal',
+  'action-cards',
+  'user-question-reply',
+  'external-background-task',
+]));
+
+export const HOST_ONLY_CONTEXT_SOURCES = Object.freeze(new Set([
+  'runtime-context',
+  'ptc-mode',
+  'tool-registry',
+]));
+
+/**
+ * Determine the semantic XML wrapper tag for a `context` TurnInputItem.
+ * @param {{ source?: string; form?: string }} item
+ * @returns {'dsh-relay' | 'dsh-notice' | 'dsh-context'}
+ */
+export function classifyContextTag(item) {
+  const source = typeof item?.source === 'string' ? item.source : '';
+  const form = typeof item?.form === 'string' ? item.form : '';
+  if (form === 'relay' || RELAY_CONTEXT_SOURCES.has(source)) return 'dsh-relay';
+  if (form === 'notice' || NOTICE_CONTEXT_SOURCES.has(source)) return 'dsh-notice';
+  return 'dsh-context';
+}
+
+/**
+ * Protocol-level filter for `TurnInputItem[]` applied before handing items to a
+ * driver (never applied to durable session log `claimedMessages`).
+ *
+ * - `plan-mode`: skipped by default because every external driver receives `input.planMode`.
+ * - `agent-instructions`: skips only root `baseline: true` snapshots (external CLIs read root
+ *   AGENTS.md / CLAUDE.md natively); non-baseline subdirectory deltas are preserved.
+ * - `skill-catalog`: skipped ONLY when `skipSkillCatalog` is true (i.e. host bridge or native
+ *   skills already delivered the skill catalog for this turn), so `minimal` preset / bridge-off
+ *   turns still see the host skill catalog.
+ * - Host-native-only sources (`runtime-context`, `ptc-mode`, `tool-registry`): skipped by default.
+ *
+ * @param {readonly any[]} items
+ * @param {{
+ *   skipPlanMode?: boolean;
+ *   skipBaselineInstructions?: boolean;
+ *   skipSkillCatalog?: boolean;
+ *   skipHostOnlySources?: boolean;
+ * }} [options]
+ * @returns {readonly any[]}
+ */
+export function filterTurnInputItems(items, options = {}) {
+  const {
+    skipPlanMode = true,
+    skipBaselineInstructions = true,
+    skipSkillCatalog = false,
+    skipHostOnlySources = true,
+  } = options;
+  const filtered = [];
+  for (const item of items || []) {
+    if (!item || typeof item !== 'object') continue;
+    if (item.kind === 'context') {
+      if (skipPlanMode && item.source === 'plan-mode') continue;
+      if (skipBaselineInstructions && item.source === 'agent-instructions' && item.baseline === true) continue;
+      if (skipSkillCatalog && item.source === 'skill-catalog') continue;
+      if (skipHostOnlySources && HOST_ONLY_CONTEXT_SOURCES.has(item.source)) continue;
+    }
+    filtered.push(item);
+  }
+  return Object.freeze(filtered);
+}
+
 const OPEN_TAG_RE = /^<([a-zA-Z][\w:-]*)(?:\s[^>]*)?\/?>/;
 
 /**
@@ -259,7 +335,11 @@ export function assembleTurnInputItems(params) {
     handoffMode = 'fresh',
     priorHandoff = '',
     messageItems = [],
+    filterOptions,
   } = params;
+  const effectiveMessageItems = filterOptions
+    ? filterTurnInputItems(messageItems, filterOptions)
+    : messageItems;
   const items = [];
 
   if (combinedSystemPromptAppend && !supportsSystemPromptAppend) {
@@ -273,24 +353,34 @@ export function assembleTurnInputItems(params) {
   if (priorHandoff) {
     items.push(freezeItem({ kind: 'handoff', mode: handoffMode, text: priorHandoff }));
   }
-  for (const item of messageItems) {
+  for (const item of effectiveMessageItems) {
     items.push(item);
   }
   return Object.freeze(items);
 }
 
 /**
- * Format one `context` item for text-based rendering, preserving existing single-root XML wrappers.
- * @param {{ source: string; form?: string; label?: string; text: string }} item
+ * Format one `context` item for text-based rendering.
+ * - For `dsh-notice` / `dsh-relay`, preserves the text verbatim ONLY when its root
+ *   element is already `<dsh-notice>` / `<dsh-relay>`; otherwise wraps it even if the
+ *   payload carries a generic `<system-reminder>` wrapper, and includes `summary`.
+ * - For ordinary `dsh-context`, preserves any existing single-root XML wrapper.
+ * @param {{ source: string; form?: string; label?: string; summary?: string; text: string }} item
  */
 export function formatContextItemText(item) {
   const trimmed = String(item.text || '').trim();
   if (!trimmed) return '';
-  if (isSingleXmlElement(trimmed)) return item.text;
+  const tag = classifyContextTag(item);
+  if (tag === 'dsh-context') {
+    if (isSingleXmlElement(trimmed)) return item.text;
+  } else if (isSingleXmlElement(trimmed, tag)) {
+    return item.text;
+  }
   const attrs = [`source="${escapeXmlAttr(item.source)}"`];
   if (item.form) attrs.push(`form="${escapeXmlAttr(item.form)}"`);
   if (item.label) attrs.push(`label="${escapeXmlAttr(item.label)}"`);
-  return `<dsh-context ${attrs.join(' ')}>\n${item.text}\n</dsh-context>`;
+  if (tag !== 'dsh-context' && item.summary) attrs.push(`summary="${escapeXmlAttr(item.summary)}"`);
+  return `<${tag} ${attrs.join(' ')}>\n${item.text}\n</${tag}>`;
 }
 
 function renumberImagePlaceholders(text, offset, count) {
@@ -317,17 +407,13 @@ export function renderDefaultTurnPrompt(items) {
   const attachments = [];
   let hasUser = false;
   let hasRetry = false;
+  let hasActionableNotice = false;
 
   for (const item of items || []) {
     if (!item || typeof item !== 'object') continue;
     if (item.kind === 'context') {
-      if (
-        item.source === 'plan-mode' ||
-        item.source === 'agent-instructions' ||
-        item.source === 'skill-catalog'
-      ) {
-        continue;
-      }
+      const tag = classifyContextTag(item);
+      if (tag === 'dsh-notice' || tag === 'dsh-relay') hasActionableNotice = true;
       const itemAttachments = Array.isArray(item.attachments) ? item.attachments : [];
       const offset = attachments.length;
       if (itemAttachments.length > 0) attachments.push(...itemAttachments);
@@ -381,7 +467,13 @@ export function renderDefaultTurnPrompt(items) {
       prompt = preamble.length > 0 ? preamble.join('\n\n') : '';
     }
   } else if (preamble.length > 0) {
-    prompt = hasRetry ? `${preamble.join('\n\n')}\n\nContinue.` : preamble.join('\n\n');
+    if (hasRetry) {
+      prompt = `${preamble.join('\n\n')}\n\nContinue.`;
+    } else if (hasActionableNotice) {
+      prompt = `${preamble.join('\n\n')}\n\nRespond to the host notification or relay above.`;
+    } else {
+      prompt = preamble.join('\n\n');
+    }
   } else if (hasRetry) {
     prompt = 'Continue.';
   } else {

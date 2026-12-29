@@ -261,6 +261,16 @@ export async function runInvocation(prepare, reprepared = false) {
             }
             return;
           }
+          case 'task_started':
+          case 'task_updated':
+          case 'task_notification': {
+            const task = event.task ?? event;
+            if (typeof task.taskId !== 'string' || !task.taskId.trim()) return;
+            if (typeof output.backgroundTask === 'function') {
+              output.backgroundTask(event.type, task);
+            }
+            return;
+          }
           default:
             return;
         }
@@ -387,7 +397,7 @@ export async function runInvocation(prepare, reprepared = false) {
           const payload = livePayload(messages);
           if (payload) owner.markStarted();
           return payload;
-        });
+        }, { safeNoticeSteer: Boolean(capabilities.safeNoticeSteer) });
         onSteerReady?.(attemptLive.offer);
       } else {
         onSteerReady?.(null);

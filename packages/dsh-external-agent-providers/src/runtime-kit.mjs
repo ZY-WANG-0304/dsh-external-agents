@@ -333,6 +333,7 @@ export function spawnJsonLineProcess(options) {
     rpc,
     complete,
     fail,
+    detachTurn() { signal?.removeEventListener('abort', onAbort); },
     stop: onAbort,
   };
 }

@@ -3,6 +3,7 @@
  * Zero `@deepseek-ai/*` imports.
  */
 
+import { backgroundSessions } from './background.mjs';
 import { createClaudeSkillHome, removeSkillRoot } from '../skill-delivery.mjs';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -12,7 +13,6 @@ import { delimiter, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { extractTextResult, inferActivityKind, normalizePlanTodos } from '../activity.mjs';
 import {
-  SKIPPED_EXTERNAL_CONTEXT_SOURCES,
   formatExternalContextText,
   isSingleXmlElement,
 } from '../turn-input-format.mjs';
@@ -148,7 +148,6 @@ function buildClaudeUserContentFromItems(items, { nativeSkillNames = new Set() }
   for (const item of items) {
     if (!item || typeof item !== 'object') continue;
     if (item.kind === 'context') {
-      if (SKIPPED_EXTERNAL_CONTEXT_SOURCES.has(item.source)) continue;
       if (item.source === 'skill-invocation' && item.label && leadingSlashSkills.has(item.label)) continue;
       const formatted = formatClaudeContextText(item);
       if (formatted || item.attachments?.length) {
@@ -275,6 +274,7 @@ function probeClaudeModels(resolveBinary, onUpdate, onDone) {
  * @param {{ binaryPath?: string }} [options]
  */
 export function createClaudeDriver(options = {}) {
+  const background = backgroundSessions();
   let configuredBinaryPath = typeof options.binaryPath === 'string' ? options.binaryPath.trim() : '';
   const resolveBinary = () => findBinaryExecutable('claude', configuredBinaryPath || undefined);
 
@@ -289,7 +289,9 @@ export function createClaudeDriver(options = {}) {
       shortLabel: 'Claude',
       iconKey: 'claude',
     },
+    ...background.api,
     capabilities: {
+      backgroundEvents: true,
       resume: true,
       fork: true,
       forkAtTurn: false,
@@ -438,6 +440,9 @@ export function createClaudeDriver(options = {}) {
       };
 
       let proc;
+      const tasks = background.turn(sink, taskId => proc.writeLine({
+        type: 'control_request', request_id: randomUUID(), request: { subtype: 'stop_task', task_id: taskId },
+      }));
       try {
         if (input.skills?.length) skillHome = createClaudeSkillHome(input.skills, { ...process.env, ...input.env });
         proc = spawnJsonLineProcess({
@@ -447,7 +452,14 @@ export function createClaudeDriver(options = {}) {
           env: skillHome ? { ...input.env, CLAUDE_CONFIG_DIR: skillHome } : input.env,
           signal: input.signal,
           onMessage: async (msg, helpers) => {
+            if (tasks.id && msg.session_id && msg.session_id !== tasks.id) return;
+            if (tasks.detached) {
+              const event = claudeBackgroundTaskEvent(msg);
+              if (event) tasks.emit(event);
+              return;
+            }
             if (typeof msg.session_id === 'string' && msg.session_id) {
+              tasks.id = msg.session_id;
               sink.emit({ type: 'session_bound', sessionId: msg.session_id });
             }
 
@@ -588,6 +600,11 @@ export function createClaudeDriver(options = {}) {
               });
             }
 
+            const bgTaskEvent = claudeBackgroundTaskEvent(msg);
+            if (bgTaskEvent) {
+              tasks.emit(bgTaskEvent);
+            }
+
             if (msg.type === 'assistant' && msg.message) {
               if (msg.message.usage) messageUsage.set(msg.message.id ?? messageUsage.size, msg.message.usage);
               currentModel = msg.message.model || currentModel;
@@ -623,7 +640,7 @@ export function createClaudeDriver(options = {}) {
               if (isMaxTokens) {
                 sink.emit({ type: 'finish', reason: 'max-tokens' });
               }
-              helpers.complete();
+              tasks.finish(proc);
             }
           },
         });
@@ -659,7 +676,7 @@ export function createClaudeDriver(options = {}) {
       }));
 
       return {
-        done: proc.done.finally(cleanupMcpFile),
+        done: tasks.watch(proc).finally(cleanupMcpFile),
       };
     },
   };
@@ -692,4 +709,72 @@ export function claudeActivity(item) {
     text: input.command || input.file_path || input.description || toolName,
     activityStatus: 'running',
   };
+}
+
+function normalizeClaudeTaskKind(raw) {
+  const value = String(raw || '').toLowerCase();
+  if (value === 'local_bash' || value === 'bash' || value === 'shell' || value === 'command') return 'shell';
+  if (value === 'local_agent' || value === 'agent' || value === 'subagent') return 'agent';
+  if (value === 'monitor' || value === 'watch') return 'monitor';
+  return 'other';
+}
+
+function normalizeClaudeTaskTerminalStatus(raw) {
+  const value = String(raw || '').toLowerCase();
+  if (value === 'failed' || value === 'error') return 'failed';
+  if (value === 'killed' || value === 'stopped' || value === 'cancelled' || value === 'canceled') return 'killed';
+  if (value === 'interrupted' || value === 'aborted') return 'interrupted';
+  return 'completed';
+}
+
+/**
+ * Normalize Claude Code `stream-json` system background task notifications into
+ * standard `task_started` / `task_updated` / `task_notification` protocol events.
+ * @param {any} msg
+ */
+export function claudeBackgroundTaskEvent(msg) {
+  if (!msg || typeof msg !== 'object' || msg.type !== 'system') return undefined;
+  const taskId = typeof msg.task_id === 'string' && msg.task_id.trim()
+    ? msg.task_id.trim()
+    : (typeof msg.taskId === 'string' && msg.taskId.trim() ? msg.taskId.trim() : '');
+  if (!taskId) return undefined;
+  const awaited = typeof msg.awaited === 'boolean' ? msg.awaited : undefined;
+
+  if (msg.subtype === 'task_started') {
+    return {
+      type: 'task_started',
+      taskId,
+      kind: normalizeClaudeTaskKind(msg.task_type ?? msg.kind),
+      description: String(msg.description || msg.prompt || taskId),
+      ...(awaited !== undefined ? { awaited } : {}),
+    };
+  }
+  if (msg.subtype === 'task_progress' || msg.subtype === 'task_updated') {
+    const detail = typeof msg.summary === 'string' && msg.summary
+      ? msg.summary
+      : (typeof msg.detail === 'string' && msg.detail ? msg.detail : undefined);
+    return {
+      type: 'task_updated',
+      taskId,
+      status: 'running',
+      ...(typeof msg.description === 'string' ? { description: msg.description } : {}),
+      ...(detail ? { detail } : {}),
+      ...(awaited !== undefined ? { awaited } : {}),
+    };
+  }
+  if (msg.subtype === 'task_notification') {
+    const summary = typeof msg.summary === 'string' && msg.summary
+      ? msg.summary
+      : (typeof msg.output === 'string' && msg.output ? msg.output : undefined);
+    return {
+      type: 'task_notification',
+      taskId,
+      ...(msg.task_type || msg.kind ? { kind: normalizeClaudeTaskKind(msg.task_type ?? msg.kind) } : {}),
+      ...(typeof msg.description === 'string' ? { description: msg.description } : {}),
+      status: normalizeClaudeTaskTerminalStatus(msg.status),
+      ...(awaited !== undefined ? { awaited } : {}),
+      ...(summary ? { summary } : {}),
+    };
+  }
+  return undefined;
 }

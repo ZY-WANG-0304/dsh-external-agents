@@ -1957,10 +1957,15 @@ test('TurnInputItem integration: pre-step context, empty retry, context-only wak
   assert.equal(Object.isFrozen(startInputs[0].items), true);
   assert.deepEqual(
     startInputs[0].items.map(i => (i.kind === 'context' ? `${i.kind}:${i.source}` : i.kind)),
-    ['user', 'context:time-context', 'context:plan-mode'],
+    ['user', 'context:time-context'],
   );
   assert.doesNotMatch(startInputs[0].prompt, /PLAN_SKIPPED/);
   assert.match(startInputs[0].prompt, /<dsh-context source="time-context" form="snapshot">\nT=1\n<\/dsh-context>\n\nCurrent user request:\nHELLO$/);
+  // Protocol filtering only affects driver delivery; durable session log still preserves plan-mode
+  assert.equal(
+    agent.session.snapshotEvents().some(e => e.type === 'user/message' && e.data?.source?.kind === 'plan-mode'),
+    true,
+  );
 
   assert.equal(steerCalls.length, 1);
   assert.deepEqual(
@@ -2045,4 +2050,41 @@ test('buildDshHostEnvironmentBlock injects $DSH_HOME/AGENTS.md only when globalI
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('background: native job stop targets the bound driver and one terminal callback wakes the idle agent', async t => {
+  const { default: LocalJobs } = await import('@deepseek-ai/dsh-jobs-local');
+  const { ctx, agent } = await harness(t, () => assert.fail('unexpected route'));
+  await ctx.plugin(LocalJobs, {});
+  ctx.jobs.attachController("test");
+  let emit, calls = 0;
+  const stops = [];
+  ctx.externalAgents.registerDriver({
+    contractVersion: 1, id: 'worker', provider: { id: 'worker', displayName: 'Worker' },
+    capabilities: { backgroundEvents: true, resume: true },
+    subscribeBackgroundEvents(id, callback) { emit = callback; },
+    cancelBackgroundTask(id, taskId) { stops.push([id, taskId]); return true; },
+    startTurn(input, sink) {
+      sink.emit({ type: 'session_bound', sessionId: 'external' });
+      if (++calls === 1) sink.emit({ type: 'task_started', taskId: 'one', description: 'worker' });
+      else sink.emit({ type: 'task_updated', taskId: 'one', status: 'running' });
+      sink.emit({ type: 'text_delta', text: 'ok' });
+      return { done: Promise.resolve() };
+    },
+  });
+  agent.model.select({ provider: 'worker', model: 'default' });
+  agent.followup(user('go'));
+  await agent.whenIdle();
+  const [job] = ctx.jobs.list(agent.id);
+  assert.ok(job);
+  ctx.jobs.kill(job.id, agent.id);
+  assert.deepEqual(stops, [['external', 'one']]);
+  assert.equal(ctx.jobs.get(job.id, agent.id).status, 'stopping');
+  const event = { type: 'task_notification', taskId: 'one', status: 'killed' };
+  assert.equal(emit(event), true);
+  assert.equal(emit(event), false);
+  await agent.whenIdle();
+  assert.equal(calls, 2);
+  assert.equal(ctx.jobs.get(job.id, agent.id).status, 'killed');
+  assert.equal(ctx.jobs.list(agent.id).length, 1);
 });

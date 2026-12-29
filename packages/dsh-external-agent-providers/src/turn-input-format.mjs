@@ -1,14 +1,33 @@
 /**
  * Shared zero-@deepseek-ai/* TurnInputItem formatting helpers for built-in external drivers.
+ * Context filtering is owned by the protocol layer (`dsh-hybrid-agent-loop/src/turn-input.mjs`);
+ * provider formatters faithfully render every `context` item delivered in `input.items`.
  */
 
-export const SKIPPED_EXTERNAL_CONTEXT_SOURCES = Object.freeze(new Set([
-  'plan-mode',
-  'agent-instructions',
-  'skill-catalog',
+const RELAY_CONTEXT_SOURCES = Object.freeze(new Set([
+  'agent-message',
+  'team-message',
+  'subagent-settled',
+]));
+
+const NOTICE_CONTEXT_SOURCES = Object.freeze(new Set([
+  'schedule',
+  'webhook',
+  'goal',
+  'action-cards',
+  'user-question-reply',
+  'external-background-task',
 ]));
 
 const OPEN_TAG_RE = /^<([a-zA-Z][\w:-]*)(?:\s[^>]*)?\/?>/;
+
+export function classifyExternalContextTag(item) {
+  const source = typeof item?.source === 'string' ? item.source : '';
+  const form = typeof item?.form === 'string' ? item.form : '';
+  if (form === 'relay' || RELAY_CONTEXT_SOURCES.has(source)) return 'dsh-relay';
+  if (form === 'notice' || NOTICE_CONTEXT_SOURCES.has(source)) return 'dsh-notice';
+  return 'dsh-context';
+}
 
 export function escapeXmlAttr(value) {
   return String(value)
@@ -54,15 +73,24 @@ export function isSingleXmlElement(text, expectedTag) {
 }
 
 /**
- * Format one `context` TurnInputItem into text, preserving an existing single-root XML wrapper.
- * @param {{ source?: string; form?: string; label?: string; text?: string }} item
+ * Format one `context` TurnInputItem into text.
+ * - For `dsh-notice` / `dsh-relay`, preserves verbatim only when already rooted in `<dsh-notice>` / `<dsh-relay>`,
+ *   wrapping even `<system-reminder>` payloads so external agents can distinguish async notices/relays.
+ * - For ordinary `dsh-context`, preserves any existing single-root XML wrapper.
+ * @param {{ source?: string; form?: string; label?: string; summary?: string; text?: string }} item
  */
 export function formatExternalContextText(item) {
   const trimmed = String(item?.text || '').trim();
   if (!trimmed) return '';
-  if (isSingleXmlElement(trimmed)) return item.text;
+  const tag = classifyExternalContextTag(item);
+  if (tag === 'dsh-context') {
+    if (isSingleXmlElement(trimmed)) return item.text;
+  } else if (isSingleXmlElement(trimmed, tag)) {
+    return item.text;
+  }
   const attrs = [`source="${escapeXmlAttr(item.source || 'unknown')}"`];
   if (item.form) attrs.push(`form="${escapeXmlAttr(item.form)}"`);
   if (item.label) attrs.push(`label="${escapeXmlAttr(item.label)}"`);
-  return `<dsh-context ${attrs.join(' ')}>\n${item.text}\n</dsh-context>`;
+  if (tag !== 'dsh-context' && item.summary) attrs.push(`summary="${escapeXmlAttr(item.summary)}"`);
+  return `<${tag} ${attrs.join(' ')}>\n${item.text}\n</${tag}>`;
 }

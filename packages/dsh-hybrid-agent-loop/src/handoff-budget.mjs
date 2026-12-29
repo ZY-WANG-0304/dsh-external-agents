@@ -18,8 +18,8 @@
  *      pointer so the agent can pull omitted turns on demand.
  */
 
-import { collectSessionSurfaceItems, historyTurns, sliceTurns } from './history.mjs';
-export { collectSessionSurfaceItems };
+import { collectActiveBackgroundTasks, collectSessionSurfaceItems, historyTurns, sliceTurns } from './history.mjs';
+export { collectActiveBackgroundTasks, collectSessionSurfaceItems };
 
 export const DEFAULT_HANDOFF_TOKEN_CAP = 16000;
 export const MIN_HANDOFF_TOKEN_CAP = 1024;
@@ -174,10 +174,44 @@ export function groupItemsIntoTurns(items) {
   return historyTurns(items).map(summarizeTurn);
 }
 
+const RELAY_HISTORY_SOURCES = new Set(['agent-message', 'team-message', 'subagent-settled']);
+const NOTICE_HISTORY_SOURCES = new Set([
+  'schedule',
+  'webhook',
+  'goal',
+  'action-cards',
+  'user-question-reply',
+  'external-background-task',
+]);
+
+function formatUserRoleLabel(item) {
+  const kind = item.sourceKind;
+  if (!kind || kind === 'user') return 'User';
+  if (kind === 'compact-checkpoint') return '[Compacted Summary]';
+  if (kind === 'session-reference' || item.sourceForm === 'recall') return '[Recalled Session]';
+  if (item.sourceForm === 'relay' || RELAY_HISTORY_SOURCES.has(kind)) return `[Relay (${kind})]`;
+  if (item.sourceForm === 'notice' || NOTICE_HISTORY_SOURCES.has(kind)) return `[Notice (${kind})]`;
+  return `[Context (${kind})]`;
+}
+
+function formatActiveBackgroundTasksBlock(tasks) {
+  if (!Array.isArray(tasks) || tasks.length === 0) return '';
+  const lines = ['<active-background-tasks>'];
+  for (const task of tasks) {
+    const waitLabel = task.awaited ? 'awaited' : 'detached';
+    const desc = task.description ? ` — ${truncateHeadTail(task.description, 160)}` : '';
+    const detail = task.detail ? ` (${truncateHeadTail(task.detail, 120)})` : '';
+    lines.push(`- [${task.engine}/${task.kind}] ${task.taskId} (${task.status}, ${waitLabel})${desc}${detail}`);
+  }
+  lines.push('</active-background-tasks>');
+  return lines.join('\n');
+}
+
 function formatTurn(turn, { maxMessageChars, maxToolOutputChars }) {
   return turn.items.map(item => {
     if (item.role === 'user' || item.role === 'assistant') {
-      return `${item.role === 'user' ? 'User' : 'Assistant'}: ${truncateHeadTail(item.text, maxMessageChars)}`;
+      const roleLabel = item.role === 'user' ? formatUserRoleLabel(item) : 'Assistant';
+      return `${roleLabel}: ${truncateHeadTail(item.text, maxMessageChars)}`;
     }
     const status = item.hasResult === false ? 'unknown' : item.isError ? 'error' : 'ok';
     const label = item.role === 'call' ? 'Activity' : 'Result';
@@ -224,12 +258,20 @@ export function buildBudgetedHandoff(session, options = {}) {
   const pinnedRecentTurns = Math.max(1, options.pinnedRecentTurns ?? DEFAULT_PINNED_RECENT_TURNS);
   const charBudget = computeHandoffCharBudget(options);
 
+  const activeBgTasks = collectActiveBackgroundTasks(session, {
+    ...(options.bootId !== undefined ? { bootId: options.bootId } : {}),
+    ...(options.throughSeq !== undefined ? { throughSeq: options.throughSeq } : {}),
+  });
+  const bgTasksBlock = formatActiveBackgroundTasksBlock(activeBgTasks);
+
   const allTurns = historyTurns(collectSessionSurfaceItems(session));
   const turns = sliceTurns(allTurns, typeof afterSeq === 'number' ? afterSeq + 1 : undefined, options.throughSeq)
     .map(summarizeTurn);
   if (turns.length === 0) {
     return {
-      text: '',
+      text: bgTasksBlock
+        ? ['<conversation-handoff>', header, bgTasksBlock, '</conversation-handoff>'].join('\n')
+        : '',
       totalTurns: 0,
       includedTurns: 0,
       omittedRanges: [],
@@ -266,8 +308,11 @@ export function buildBudgetedHandoff(session, options = {}) {
     }
   }
   if (remainingChars >= 0) {
+    const out = ['<conversation-handoff>', header, formattedTurns.join('\n\n')];
+    if (bgTasksBlock) out.push(bgTasksBlock);
+    out.push('</conversation-handoff>');
     return {
-      text: ['<conversation-handoff>', header, formattedTurns.join('\n\n'), '</conversation-handoff>'].join('\n'),
+      text: out.join('\n'),
       totalTurns: turns.length,
       includedTurns: turns.length,
       omittedRanges: [],
@@ -380,6 +425,7 @@ export function buildBudgetedHandoff(session, options = {}) {
     );
   }
   lines.push(bodyBlocks.join('\n\n'));
+  if (bgTasksBlock) lines.push(bgTasksBlock);
   lines.push('</conversation-handoff>');
 
   return {

@@ -16,12 +16,15 @@
  */
 
 import { assertValidDriver } from './driver-v1.mjs';
+import { createBackgroundEventHub } from './background-events.mjs';
+import { createHostJobsMirror } from './host-jobs-mirror.mjs';
+import { readCliBinding, saveBackgroundTaskRecord } from './binding-store.mjs';
 import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { Service } from '@deepseek-ai/cordis';
-import { LlmAdapter, LlmError, ReasoningEffortId } from '@deepseek-ai/dsh-llm';
+import { LlmAdapter, LlmError, ReasoningEffortId, createUserMessage } from '@deepseek-ai/dsh-llm';
 import {
   findBinaryExecutable,
   searchPaths,
@@ -354,6 +357,8 @@ export function normalizeCapabilities(rawCapabilities) {
     fork: Boolean(cap.fork),
     forkAtTurn: Boolean(cap.forkAtTurn),
     steer: Boolean(cap.steer),
+    safeNoticeSteer: Boolean(cap.safeNoticeSteer),
+    backgroundEvents: Boolean(cap.backgroundEvents),
     mcpServers: Boolean(cap.mcpServers),
     skills: cap.skills === true,
     reasoningEffort: Boolean(cap.reasoningEffort),
@@ -781,6 +786,40 @@ export class ExternalAgentsService extends Service {
     this.driversById = new Map();
     /** @type {Map<string, DriverRecord>} keyed by driver.provider.id */
     this.driversByProvider = new Map();
+    this.hostJobsMirror = createHostJobsMirror({
+      getJobs: () => ctx.get?.('jobs'),
+      warn: (...args) => ctx.logger?.warn?.(...args),
+    });
+    this.backgroundEvents = createBackgroundEventHub({
+      getAgent: (sessionId) => ctx.get?.('agents')?.get?.(sessionId),
+      isArchived: (sessionId) => Boolean(ctx.get?.('workspaceRegistry')?.archivedSessionIds?.includes(sessionId)),
+      readBinding: (session, engine) => readCliBinding(session, engine),
+      saveTaskRecord: (session, record) => saveBackgroundTaskRecord(session, record),
+      onTaskEvent: ({ sessionId, engine, eventType, task, externalSessionId, driver }) => {
+        this.hostJobsMirror.observe({
+          sessionId,
+          engine,
+          eventType,
+          task,
+          suppressHostDelivery: true,
+          onCancel: typeof driver?.cancelBackgroundTask === 'function'
+            ? (reason) => driver.cancelBackgroundTask(externalSessionId, task.taskId, reason)
+            : undefined,
+        });
+      },
+      createMessage: (input) => createUserMessage(input),
+      warn: (...args) => ctx.logger?.warn?.(...args),
+    });
+    ctx.on('agent/disposed', ({ agent }) => {
+      if (agent?.id) {
+        this.backgroundEvents.disposeSession(agent.id);
+        this.hostJobsMirror.disposeSession(agent.id);
+      }
+    });
+    ctx.effect(() => () => {
+      this.backgroundEvents.disposeAll();
+      this.hostJobsMirror.disposeAll();
+    }, 'externalAgents: background-events');
     /** @type {Set<any>} */
     this.contributors = new Set();
     this.sessionImporters = new Map();
@@ -1541,6 +1580,8 @@ export class ExternalAgentsService extends Service {
         if (this.driversByProvider.get(providerId) === record) {
           this.driversByProvider.delete(providerId);
         }
+        this.backgroundEvents.disposeDriver(driverId);
+        this.hostJobsMirror.disposeDriver(driverId);
         if (registered) {
           hostCtx.emit('external-agent/driver-changed', {
             action: 'unregistered',
@@ -1611,6 +1652,14 @@ export class ExternalAgentsService extends Service {
     this.unfinishedHostWork.add(entry);
     const release = () => this.unfinishedHostWork.delete(entry);
     operation.then(release, release);
+  }
+
+  subscribeBackgroundEvents(sessionId, driver, externalSessionId) {
+    return this.backgroundEvents.ensureSubscribed(sessionId, driver, externalSessionId);
+  }
+
+  mirrorBackgroundTask(params) {
+    return this.hostJobsMirror.observe(params);
   }
 
   checkHostWork(sessionId, cwd) {

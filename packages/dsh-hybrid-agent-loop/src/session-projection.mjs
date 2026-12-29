@@ -6,6 +6,8 @@ import {
 } from '@deepseek-ai/dsh-llm';
 import { ToolCallRecovery } from '@deepseek-ai/dsh-session';
 import { canonicalHeader, headerEquals } from '@deepseek-ai/dsh-session-store';
+import { readLatestTaskRecord } from './background-events.mjs';
+import { readCliBinding, saveBackgroundTaskRecord } from './binding-store.mjs';
 
 /**
  * Normalize external plan/todo entries into DSH's `TodoItem[]` shape.
@@ -455,6 +457,52 @@ export function sessionProjection(params, host, resolvedModel) {
     activeRetry = { retryId, step: stepNumber, retry: nextAttempt, started: false };
   };
 
+
+  const recordBackgroundTask = (eventType, task) => {
+    const taskId = typeof task?.taskId === 'string' ? task.taskId.trim() : '';
+    if (!taskId) return;
+    const engine = params.expectedDriver?.id || selection.provider;
+    const prev = readLatestTaskRecord(session, engine, taskId);
+    if (prev && prev.status !== 'running') return;
+    const status =
+      eventType === 'task_notification'
+        ? (typeof task.status === 'string' ? task.status : 'completed')
+        : (typeof task.status === 'string' ? task.status : (prev?.status ?? 'running'));
+    const awaited =
+      typeof task.awaited === 'boolean' ? task.awaited : (prev?.awaited ?? false);
+    const kind =
+      typeof task.kind === 'string' && task.kind ? task.kind : (prev?.kind ?? 'other');
+    const description =
+      typeof task.description === 'string' ? task.description : (prev?.description ?? '');
+    const detail =
+      typeof task.detail === 'string' ? task.detail.slice(0, 400) : prev?.detail;
+    const summary =
+      typeof task.summary === 'string' ? task.summary.slice(0, 400) : prev?.summary;
+    const record = {
+      engine,
+      turn,
+      taskId,
+      kind,
+      description,
+      status,
+      awaited,
+      ...(detail ? { detail } : {}),
+      ...(summary ? { summary } : {}),
+    };
+    const driver = params.expectedDriver;
+    const externalId = readCliBinding(session, engine)?.externalSessionId;
+    saveBackgroundTaskRecord(session, record);
+    params.ctx?.get?.('externalAgents')?.mirrorBackgroundTask?.({
+      sessionId: session.id,
+      engine,
+      eventType,
+      task: record,
+      suppressHostDelivery: true,
+      onCancel: externalId && driver?.cancelBackgroundTask
+        ? reason => driver.cancelBackgroundTask(externalId, taskId, reason) : undefined,
+    });
+  };
+
   return {
     admit() { openStep(claimedMessages); },
     text: pushStreamText,
@@ -463,6 +511,7 @@ export function sessionProjection(params, host, resolvedModel) {
     completeTool: recordToolCompletion,
     todos: recordTodos,
     retry: recordRetry,
+    backgroundTask: recordBackgroundTask,
     updateWindow(size) {
       contextWindow = size;
       if (session.requestContext()?.contextWindow !== size) {
