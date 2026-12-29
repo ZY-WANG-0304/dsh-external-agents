@@ -11,6 +11,10 @@ import { createInterface } from 'node:readline';
 import { codexActivity } from '../activity.mjs';
 import { createSkillRoot, removeSkillRoot } from '../skill-delivery.mjs';
 import {
+  SKIPPED_EXTERNAL_CONTEXT_SOURCES,
+  formatExternalContextText,
+} from '../turn-input-format.mjs';
+import {
   findBinaryExecutable,
   searchPaths,
   spawnJsonLineProcess,
@@ -68,6 +72,35 @@ function buildCodexInput(text, attachments = []) {
     return imageBlocks;
   }
   return [{ type: 'text', text: combinedText }, ...imageBlocks];
+}
+
+function buildCodexInputFromItems(items) {
+  const blocks = [];
+  for (const item of items) {
+    if (!item || typeof item !== 'object') continue;
+    if (item.kind === 'context') {
+      if (SKIPPED_EXTERNAL_CONTEXT_SOURCES.has(item.source)) continue;
+      const formatted = formatExternalContextText(item);
+      if (formatted || item.attachments?.length) {
+        blocks.push(...buildCodexInput(formatted, item.attachments || []));
+      }
+      continue;
+    }
+    if (item.kind === 'prefix' || item.kind === 'handoff') {
+      if (typeof item.text === 'string' && item.text) {
+        blocks.push({ type: 'text', text: item.text });
+      }
+      continue;
+    }
+    if (item.kind === 'user') {
+      blocks.push(...buildCodexInput(item.text || '', item.attachments || []));
+      continue;
+    }
+    if (item.kind === 'retry') {
+      blocks.push({ type: 'text', text: 'Continue.' });
+    }
+  }
+  return blocks;
 }
 
 /**
@@ -537,9 +570,16 @@ export function createCodexDriver(options = {}) {
         activeThreadId = thread.thread.id;
         for (const turn of thread.thread.turns ?? []) replayedTurns.add(turn.id);
         sink.emit({ type: 'session_bound', sessionId: activeThreadId });
+        const hasStructuredItems = Array.isArray(input.items) && input.items.length > 0;
+        const turnInput = hasStructuredItems
+          ? buildCodexInputFromItems(input.items)
+          : buildCodexInput(input.prompt, input.attachments || []);
+        if (hasStructuredItems && turnInput.length === 0) {
+          throw new Error('Turn input contains no deliverable items after provider filtering');
+        }
         const baseTurnParams = {
           threadId: activeThreadId,
-          input: buildCodexInput(input.prompt, input.attachments || []),
+          input: turnInput,
           ...(input.reasoningEffort ? { effort: input.reasoningEffort } : {}),
         };
         const resolvedModel = input.model || thread?.model || thread?.thread?.model;
@@ -581,12 +621,17 @@ export function createCodexDriver(options = {}) {
 
       return {
         done,
-        steer: async (steerText, steerImagePaths = []) => {
+        steer: async (steerText, steerImagePaths = [], steerItems) => {
           if (!activeThreadId || !activeTurnId) return false;
+          const hasStructuredSteer = Array.isArray(steerItems) && steerItems.length > 0;
+          const steerInput = hasStructuredSteer
+            ? buildCodexInputFromItems(steerItems)
+            : buildCodexInput(steerText, steerImagePaths);
+          if (hasStructuredSteer && steerInput.length === 0) return false;
           await proc.rpc('turn/steer', {
             threadId: activeThreadId,
             expectedTurnId: activeTurnId,
-            input: buildCodexInput(steerText, steerImagePaths),
+            input: steerInput,
           });
           return true;
         },

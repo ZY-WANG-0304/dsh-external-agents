@@ -37,10 +37,16 @@ export {
 } from './registry.mjs';
 export {
   CLI_BINDING_RECORD_TYPE,
+  KNOWN_CONTEXT_FORMS,
+  assembleTurnInputItems,
   buildHandoffSummary,
   executeExternalCliTurn,
+  extractContextMetadata,
   extractPromptPayload,
+  formatContextItemText,
+  mapMessagesToTurnItems,
   readCliBinding,
+  renderDefaultTurnPrompt,
   resolveCliExecutionPolicy,
 } from './external-driver.mjs';
 export {

@@ -22,6 +22,20 @@ import {
 import { AssistantStreamAttempt } from './assistant-stream.mjs';
 import { HISTORY_TOOL_NAME, buildBudgetedHandoff } from './handoff-budget.mjs';
 import { normalizeCapabilities } from './registry.mjs';
+import {
+  assembleTurnInputItems,
+  mapMessagesToTurnItems,
+  renderDefaultTurnPrompt,
+} from './turn-input.mjs';
+
+export {
+  KNOWN_CONTEXT_FORMS,
+  assembleTurnInputItems,
+  extractContextMetadata,
+  formatContextItemText,
+  mapMessagesToTurnItems,
+  renderDefaultTurnPrompt,
+} from './turn-input.mjs';
 
 /** Durable ignorable plugin record type for external CLI session bindings. */
 export const CLI_BINDING_RECORD_TYPE = 'plugin:dsh-external-agents/cli-binding';
@@ -158,19 +172,6 @@ export function resolveAgentPresetId(ctx, agent, session) {
 }
 
 /**
- * Infer an image MIME type from a filename or path extension when attachment metadata omits it.
- * @param {string} [hint]
- */
-function inferImageMediaType(hint) {
-  const normalized = String(hint || '').toLowerCase();
-  if (normalized.endsWith('.png')) return 'image/png';
-  if (normalized.endsWith('.jpg') || normalized.endsWith('.jpeg')) return 'image/jpeg';
-  if (normalized.endsWith('.webp')) return 'image/webp';
-  if (normalized.endsWith('.gif')) return 'image/gif';
-  return undefined;
-}
-
-/**
  * Format a concise approval reason string for DSH's native approval card, including
  * bounded operation details (`req.detail`) since DSH's approval UI only renders `toolName`
  * and `reason`.
@@ -192,24 +193,28 @@ export function formatApprovalReason(req) {
 }
 
 /**
- * Extract plain user text and normalized local image attachments from a batch of UserMessages.
+ * Extract normalized `TurnInputItem[]`, backward-compatible default prompt text,
+ * and flattened local image attachments from a batch of UserMessages.
  * Supports both real DSH `ctx.attachments` durable references (`imageHostPath` / `fileHostPath`)
  * and legacy `attachment.savedPath` fixtures.
  * @param {readonly any[]} messages
  * @param {any} [ctx]
- * @returns {{ text: string; imagePaths: string[]; imageAttachments: Array<{ path: string; mediaType?: string; name?: string }> }}
+ * @param {{ allowImages?: boolean; modelName?: string }} [options]
+ * @returns {{
+ *   text: string;
+ *   imagePaths: string[];
+ *   imageAttachments: Array<{ path: string; mediaType?: string; name?: string }>;
+ *   items: readonly any[];
+ * }}
  */
-export function extractPromptPayload(messages, ctx) {
-  const textParts = [];
-  const imagePaths = [];
-  const imageAttachments = [];
+export function extractPromptPayload(messages, ctx, options = {}) {
   const attachmentsService = ctx?.get?.('attachments');
 
-  const resolveFileHostPath = (attachment) => {
+  const resolveHostPath = (attachment, resolver) => {
     if (!attachment || typeof attachment !== 'object') return undefined;
-    if (typeof attachmentsService?.fileHostPath === 'function') {
+    if (typeof attachmentsService?.[resolver] === 'function') {
       try {
-        const hostPath = attachmentsService.fileHostPath(attachment);
+        const hostPath = attachmentsService[resolver](attachment);
         if (typeof hostPath === 'string' && hostPath) return hostPath;
       } catch {
         // Fall through to savedPath fallback for synthetic/legacy fixtures.
@@ -220,55 +225,19 @@ export function extractPromptPayload(messages, ctx) {
       : undefined;
   };
 
-  const resolveImageHostPath = (attachment) => {
-    if (!attachment || typeof attachment !== 'object') return undefined;
-    if (typeof attachmentsService?.imageHostPath === 'function') {
-      try {
-        const hostPath = attachmentsService.imageHostPath(attachment);
-        if (typeof hostPath === 'string' && hostPath) return hostPath;
-      } catch {
-        // Fall through to savedPath fallback for synthetic/legacy fixtures.
-      }
-    }
-    return typeof attachment.savedPath === 'string' && attachment.savedPath
-      ? attachment.savedPath
-      : undefined;
-  };
-
-  for (const message of messages) {
-    if (!message || !Array.isArray(message.content)) continue;
-    if (message.source?.kind === 'runtime-context') continue;
-    for (const block of message.content) {
-      if (block?.type === 'text' && typeof block.text === 'string') {
-        const trimmed = block.text.trim();
-        if (trimmed) textParts.push(trimmed);
-      } else if (block?.type === 'file' && block.attachment) {
-        const hostPath = resolveFileHostPath(block.attachment);
-        if (hostPath) {
-          textParts.push(`[File: ${block.attachment.name || hostPath} at ${hostPath}]`);
-        }
-      } else if (block?.type === 'image' && block.attachment) {
-        const hostPath = resolveImageHostPath(block.attachment);
-        if (hostPath) {
-          const mediaType =
-            (typeof block.attachment.mediaType === 'string' && block.attachment.mediaType) ||
-            inferImageMediaType(block.attachment.name) ||
-            inferImageMediaType(hostPath);
-          const name =
-            typeof block.attachment.name === 'string' && block.attachment.name
-              ? block.attachment.name
-              : undefined;
-          imagePaths.push(hostPath);
-          imageAttachments.push({
-            path: hostPath,
-            ...(mediaType ? { mediaType } : {}),
-            ...(name ? { name } : {}),
-          });
-        }
-      }
-    }
+  const items = mapMessagesToTurnItems(messages, {
+    resolveFilePath: (attachment) => resolveHostPath(attachment, 'fileHostPath'),
+    resolveImagePath: (attachment) => resolveHostPath(attachment, 'imageHostPath'),
+    createInputError: (reason) => new Error(reason),
+    allowImages: options.allowImages ?? true,
+    modelName: options.modelName ?? '',
+  });
+  const { prompt: text, attachments: imageAttachments } = renderDefaultTurnPrompt(items);
+  if (!text && imageAttachments.length === 0) {
+    throw new Error('External input contains no deliverable text or images');
   }
-  return { text: textParts.join('\n\n'), imagePaths, imageAttachments };
+  const imagePaths = imageAttachments.map((item) => item.path);
+  return { text, imagePaths, imageAttachments, items };
 }
 
 /**
@@ -450,7 +419,7 @@ export async function executeExternalCliTurn(params) {
   }
   const engine = driver.id;
 
-  const { text: userPrompt, imageAttachments } = extractPromptPayload(claimedMessages, ctx);
+  const { text: userPrompt, imageAttachments, items: messageItems } = extractPromptPayload(claimedMessages, ctx);
   const { permission, cwd } = resolveCliExecutionPolicy(ctx, session);
   const planMode = resolvePlanModeActive(ctx, agent, session);
   const agentPresetId = resolveAgentPresetId(ctx, agent, session);
@@ -545,22 +514,20 @@ export async function executeExternalCliTurn(params) {
                   : 'Incremental conversation update since your last turn in this DSH session (handled by another model / native DSH):',
             })
           : '';
-    const promptSections = [];
-    if (combinedSystemPromptAppend && !capabilities.systemPromptAppend) {
-      promptSections.push(combinedSystemPromptAppend);
-    }
-    if (contributions.promptPrefixes.length > 0) {
-      promptSections.push(contributions.promptPrefixes.join('\n\n'));
-    }
-    if (priorHandoff) {
-      promptSections.push(priorHandoff);
-    }
-    return promptSections.length > 0
-      ? `${promptSections.join('\n\n')}\n\nCurrent user request:\n${userPrompt}`
-      : userPrompt;
+    const handoffMode = mode === 'fresh' ? 'fresh' : mode === 'fork' ? 'fork' : 'incremental';
+    const items = assembleTurnInputItems({
+      combinedSystemPromptAppend,
+      supportsSystemPromptAppend: Boolean(capabilities.systemPromptAppend),
+      promptPrefixes: contributions.promptPrefixes,
+      handoffMode,
+      priorHandoff,
+      messageItems,
+    });
+    const { prompt, attachments } = renderDefaultTurnPrompt(items);
+    return { prompt, attachments, items };
   };
   const initialMode = canResumeBinding ? 'resume' : canForkBinding ? 'fork' : 'fresh';
-  const effectivePrompt = buildEffectivePrompt(initialMode);
+  const effectiveTurnInput = buildEffectivePrompt(initialMode);
   const forkFromSessionId = canForkBinding ? existingBinding.externalSessionId : undefined;
   const forkAtTurnId = canNativeForkAtTurn
     ? existingBinding.externalTurnId
@@ -976,7 +943,14 @@ export async function executeExternalCliTurn(params) {
       },
     };
 
-    const runDriverTurn = async ({ promptText, externalSessionId, forkFromId, forkTurnId }) => {
+    const runDriverTurn = async ({
+      promptText,
+      attachments = imageAttachments,
+      items,
+      externalSessionId,
+      forkFromId,
+      forkTurnId,
+    }) => {
       const turnHandle = driver.startTurn(
         {
           cwd,
@@ -988,7 +962,8 @@ export async function executeExternalCliTurn(params) {
             ? { systemPromptAppend: combinedSystemPromptAppend }
             : {}),
           prompt: promptText,
-          attachments: imageAttachments,
+          attachments,
+          ...(Array.isArray(items) ? { items } : {}),
           externalSessionId,
           ...(forkFromId ? { forkFromSessionId: forkFromId } : {}),
           ...(forkTurnId ? { forkAtTurnId: forkTurnId } : {}),
@@ -1001,8 +976,8 @@ export async function executeExternalCliTurn(params) {
       );
 
       if (turnHandle && typeof turnHandle.steer === 'function') {
-        onSteerReady?.(async (steerText, steerImagePaths) => {
-          const accepted = await turnHandle.steer(steerText, steerImagePaths);
+        onSteerReady?.(async (steerText, steerImagePaths, steerItems) => {
+          const accepted = await turnHandle.steer(steerText, steerImagePaths, steerItems);
           if (accepted === false) {
             throw new Error('Driver declined live steer');
           }
@@ -1016,7 +991,9 @@ export async function executeExternalCliTurn(params) {
 
     try {
       await runDriverTurn({
-        promptText: effectivePrompt,
+        promptText: effectiveTurnInput.prompt,
+        attachments: effectiveTurnInput.attachments,
+        items: effectiveTurnInput.items,
         externalSessionId: canResumeBinding ? existingBinding.externalSessionId : undefined,
         forkFromId: forkFromSessionId,
         forkTurnId: forkAtTurnId,
@@ -1036,8 +1013,11 @@ export async function executeExternalCliTurn(params) {
       boundTurnId = undefined;
       sessionBoundReceived = false;
       bindingPersistedThisTurn = false;
+      const freshTurnInput = buildEffectivePrompt('fresh');
       await runDriverTurn({
-        promptText: buildEffectivePrompt('fresh'),
+        promptText: freshTurnInput.prompt,
+        attachments: freshTurnInput.attachments,
+        items: freshTurnInput.items,
         externalSessionId: undefined,
         forkFromId: undefined,
         forkTurnId: undefined,

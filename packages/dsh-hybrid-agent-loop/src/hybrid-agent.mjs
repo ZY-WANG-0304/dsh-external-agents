@@ -79,7 +79,7 @@ export class HybridLoopAgent {
     this.assistantStreamRevision = 0;
     this.assistantAttemptCounter = 0;
     this.frozenMessages = new WeakSet();
-    /** @type {((text: string, imagePaths?: string[]) => Promise<void>) | null} */
+    /** @type {((text: string, imageAttachments?: any[], items?: readonly any[]) => Promise<void>) | null} */
     this.liveSteerHandler = null;
   }
 
@@ -105,11 +105,17 @@ export class HybridLoopAgent {
       !this.phase.abort.signal.aborted &&
       this.liveSteerHandler
     ) {
-      const { text, imageAttachments } = extractPromptPayload([message], this.loopCtx);
-      if (text || imageAttachments.length > 0) {
+      let extracted = null;
+      try {
+        extracted = extractPromptPayload([message], this.loopCtx);
+      } catch {
+        extracted = null;
+      }
+      if (extracted && (extracted.text || extracted.imageAttachments.length > 0)) {
+        const { text, imageAttachments, items } = extracted;
         const handler = this.liveSteerHandler;
         void Promise.resolve()
-          .then(() => handler(text, imageAttachments))
+          .then(() => handler(text, imageAttachments, items))
           .then(
             () => {
               if (!this.lifetimeSignal.aborted) {

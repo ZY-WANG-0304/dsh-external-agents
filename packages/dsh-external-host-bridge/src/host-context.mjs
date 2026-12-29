@@ -12,6 +12,9 @@
  *   provider's native mechanisms and are not listed here.
  */
 
+import { closeSync, existsSync, openSync, readSync, statSync } from 'node:fs';
+import { join } from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 import { PERSONA_PREFIX_SECTION, PERSONA_SUFFIX_SECTION, renderPrompt } from '@deepseek-ai/dsh-system-prompt';
 
 /**
@@ -117,10 +120,40 @@ function shouldSkipSection(name, bridgedDshNames, bridgedMcpServers) {
   return false;
 }
 
+const MAX_GLOBAL_INSTRUCTIONS_READ_BYTES = 64 * 1024;
+const MAX_GLOBAL_INSTRUCTIONS_CHARS = 4000;
+
 function truncateText(text, maxChars) {
   const trimmed = String(text || '').trim();
   if (trimmed.length <= maxChars) return trimmed;
-  return `${trimmed.slice(0, maxChars)}\n...(truncated)`;
+  return `${trimmed.slice(0, maxChars).replace(/[\uD800-\uDBFF]$/, '')}\n...(truncated)`;
+}
+
+function readGlobalDshInstructions(dshHome) {
+  if (!dshHome) return '';
+  const filePath = join(dshHome, 'AGENTS.md');
+  if (!existsSync(filePath)) return '';
+  let fd;
+  try {
+    const info = statSync(filePath);
+    if (!info.isFile() || info.size <= 0) return '';
+    const readBytes = Math.min(info.size, MAX_GLOBAL_INSTRUCTIONS_READ_BYTES);
+    fd = openSync(filePath, 'r');
+    const buf = Buffer.allocUnsafe(readBytes);
+    const actual = readSync(fd, buf, 0, readBytes, 0);
+    const content = new StringDecoder('utf8').write(buf.subarray(0, actual)).trim();
+    if (!content) return '';
+    const truncated = truncateText(content, MAX_GLOBAL_INSTRUCTIONS_CHARS);
+    return info.size > actual && !truncated.endsWith('...(truncated)')
+      ? `${truncated}\n...(truncated)`
+      : truncated;
+  } catch {
+    return '';
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch {}
+    }
+  }
 }
 
 /**
@@ -282,6 +315,7 @@ export async function collectVisibleSkillDefinitions(hostCtx, parentAgent, cwd, 
  *   dshToMcp: Map<string, string>;
  *   mcpServerName: string;
  *   mcpBridged: boolean;
+ *   globalInstructions?: boolean;
  * }} params
  * @returns {Promise<string>}
  */
@@ -358,6 +392,13 @@ export async function buildDshHostEnvironmentBlock(params) {
 
   if (personaParts.length > 0) {
     lines.push('', 'Active DSH preset instructions:', ...personaParts);
+  }
+
+  if (params.globalInstructions === true) {
+    const globalInstructionsText = readGlobalDshInstructions(dshHome);
+    if (globalInstructionsText) {
+      lines.push('', `DSH global instructions (${join(dshHome, 'AGENTS.md')}):`, globalInstructionsText);
+    }
   }
 
   if (extraSections.length > 0) {

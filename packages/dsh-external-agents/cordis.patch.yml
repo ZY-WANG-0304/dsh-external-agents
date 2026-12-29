@@ -56,3 +56,4 @@
         enabled: true
         bridgeMcpTools: true
         bridgeSkills: true
+        globalInstructions: false

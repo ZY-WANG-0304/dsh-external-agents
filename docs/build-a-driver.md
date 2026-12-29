@@ -179,10 +179,45 @@ interface ExternalAgentDriver {
   // Required: execute one turn
   startTurn: (input: TurnInput, sink: TurnSink) => {
     done: Promise<void>;
-    steer?: (text: string, attachments?: Attachment[]) => Promise<void> | void;
+    steer?: (
+      text: string,
+      attachments?: TurnImageAttachment[],
+      items?: readonly TurnInputItem[],
+    ) => Promise<boolean | void> | boolean | void;
     abort?: () => void;
   };
 }
+
+interface TurnImageAttachment {
+  path: string;
+  mediaType?: string;
+  name?: string;
+}
+
+type TurnContextForm =
+  | 'instructions'
+  | 'catalog'
+  | 'snapshot'
+  | 'notice'
+  | 'relay'
+  | 'recall';
+
+type TurnInputItem =
+  | { kind: 'prefix'; text: string }
+  | { kind: 'handoff'; mode: 'fresh' | 'fork' | 'incremental'; text: string }
+  | {
+      kind: 'context';
+      source: string;
+      form?: TurnContextForm;
+      baseline?: true;
+      paths?: string[];
+      label?: string;
+      summary?: string;
+      text: string;
+      attachments?: TurnImageAttachment[];
+    }
+  | { kind: 'user'; text: string; attachments?: TurnImageAttachment[] }
+  | { kind: 'retry' };
 
 interface DriverModelEntry {
   id: string;
@@ -201,7 +236,8 @@ interface DriverModelEntry {
 
 ### `input`
 
-- `prompt: string` — User prompt (includes incremental handoff context when switching engines mid-session).
+- `prompt: string` — Backward-compatible default-rendered prompt derived from `input.items` (for legacy v1 drivers that do not read `input.items`).
+- `items: readonly TurnInputItem[]` — Ordered, immutable structured input items (`prefix`, `handoff`, `context`, `user`, `retry`). Drivers that consume `input.items` decide how to route or deduplicate host context items (for example skipping baseline `agent-instructions` files the CLI already loads natively, or sending multi-block prompts).
 - `cwd: string` — Workspace directory.
 - `model: string` — Selected model ID (`'default'` if using the fallback model).
 - `reasoningEffort?: string` — Selected reasoning effort, if any.

@@ -2614,3 +2614,145 @@ test('refreshDriverModels enforces cooldown & in-flight dedup, supports force, a
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('TurnInputItem end-to-end: pre-step context items, live steer items, and globalInstructions toggle', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-turn-input-02x-'));
+  const workspaceDir = join(root, 'workspace');
+  const sessionsDir = join(root, 'sessions');
+  const fakeDshHome = join(root, 'dsh-home');
+  try {
+    mkdirSync(workspaceDir, { recursive: true });
+    mkdirSync(fakeDshHome, { recursive: true });
+    writeFileSync(join(fakeDshHome, 'AGENTS.md'), 'GLOBAL_DSH_RULE: always verify builds.\n');
+
+    // 1. globalInstructions toggle in buildDshHostEnvironmentBlock
+    const { buildDshHostEnvironmentBlock } = await import('../packages/dsh-external-host-bridge/src/host-context.mjs');
+    const mockHostCtx = {
+      get: (name) => (name === 'profileContext' ? { home: fakeDshHome, name: 'test-profile' } : undefined),
+    };
+    const blockOff = await buildDshHostEnvironmentBlock({
+      hostCtx: mockHostCtx,
+      parentAgent: {},
+      turnContext: { agentPresetId: 'standard', permission: 'default', planMode: false },
+      toolSet: undefined,
+      bridgedTools: [],
+      mcpToDsh: new Map(),
+      dshToMcp: new Map(),
+      mcpServerName: 'dsh_host',
+      mcpBridged: false,
+      globalInstructions: false,
+    });
+    assert.doesNotMatch(blockOff, /GLOBAL_DSH_RULE/);
+    const blockOn = await buildDshHostEnvironmentBlock({
+      hostCtx: mockHostCtx,
+      parentAgent: {},
+      turnContext: { agentPresetId: 'standard', permission: 'default', planMode: false },
+      toolSet: undefined,
+      bridgedTools: [],
+      mcpToDsh: new Map(),
+      dshToMcp: new Map(),
+      mcpServerName: 'dsh_host',
+      mcpBridged: false,
+      globalInstructions: true,
+    });
+    assert.match(blockOn, /GLOBAL_DSH_RULE: always verify builds\./);
+
+    // 2. Full Cordis runtime: agent/pre-step context injection -> immutable input.items + live steer items
+    const { ctx } = await bootTestHarness(workspaceDir, sessionsDir);
+    try {
+      ctx.on('agent/pre-step', async (payload, next) => {
+        const decision = await next();
+        if (decision.kind !== 'enter') return decision;
+        return {
+          ...decision,
+          messages: [
+            createUserMessage({
+              source: {
+                kind: 'agent-instructions',
+                form: 'instructions',
+                baseline: true,
+                changes: [{ path: 'AGENTS.md' }],
+              },
+              content: [{ type: 'text', text: '<system-reminder>PROJECT_AGENTS</system-reminder>' }],
+            }),
+            createUserMessage({
+              source: { kind: 'time-context', form: 'snapshot' },
+              content: [{ type: 'text', text: '2026-12-29 10:00' }],
+            }),
+            ...decision.messages,
+          ],
+        };
+      });
+
+      let capturedInput = null;
+      let capturedSteer = null;
+      let releaseTurn;
+      let rejectStart;
+      const turnStarted = new Promise((resolve, reject) => {
+        rejectStart = reject;
+        const dispose = ctx.externalAgents.registerDriver({
+          contractVersion: 1,
+          id: 'turn-input-probe',
+          provider: { id: 'local-probe', displayName: 'Probe' },
+          capabilities: { steer: true, permissions: ['default'], inputModalities: ['text'] },
+          isAvailable: () => true,
+          startTurn(input, sink) {
+            capturedInput = input;
+            resolve();
+            const done = new Promise((finish) => {
+              input.signal?.addEventListener('abort', () => finish(), { once: true });
+              releaseTurn = () => {
+                sink.emit({ type: 'text_delta', text: 'probed ok' });
+                finish();
+              };
+            });
+            return {
+              done,
+              async steer(text, attachments, items) {
+                capturedSteer = { text, attachments, items };
+                setTimeout(() => releaseTurn(), 10);
+                return true;
+              },
+            };
+          },
+        });
+        ctx.effect(() => dispose);
+      });
+
+      const handle = await ctx.agents.create({
+        sessionId: SessionId('turn-input-probe-session'),
+        meta: { cwd: workspaceDir },
+        agentOptions: { provider: 'local-probe', model: 'default' },
+      });
+      const { agent } = handle;
+      agent.ctx.on('agent/error', (payload) => {
+        rejectStart?.(payload?.error || new Error('agent/error'));
+      });
+      agent.followup(userTextMessage('Hello probe'));
+      await turnStarted;
+
+      assert.ok(capturedInput);
+      assert.equal(Object.isFrozen(capturedInput.items), true);
+      assert.deepEqual(
+        capturedInput.items.map((item) => (item.kind === 'context' ? `${item.kind}:${item.source}` : item.kind)),
+        ['prefix', 'context:agent-instructions', 'context:time-context', 'user'],
+      );
+      assert.doesNotMatch(capturedInput.prompt, /PROJECT_AGENTS/);
+      assert.match(capturedInput.prompt, /<dsh-context source="time-context" form="snapshot">\n2026-12-29 10:00\n<\/dsh-context>/);
+      assert.match(capturedInput.prompt, /Current user request:\nHello probe$/);
+
+      agent.steer(userTextMessage('Steer with items'));
+      await agent.whenIdle();
+
+      assert.ok(capturedSteer);
+      assert.equal(capturedSteer.text, 'Steer with items');
+      assert.deepEqual(capturedSteer.items, [{ kind: 'user', text: 'Steer with items' }]);
+
+      await handle.dispose();
+    } finally {
+      await ctx.fiber.dispose();
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
