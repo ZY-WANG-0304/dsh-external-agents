@@ -344,7 +344,15 @@ export class HybridLoopAgent {
             ? error.failure
             : {
                 message: errorChain(error),
-                code: error instanceof ToolActivationError ? error.code : 'UNKNOWN',
+                code:
+                  error instanceof ToolActivationError
+                    ? error.code
+                    : typeof error?.code === 'string' && error.code
+                      ? error.code
+                      : 'UNKNOWN',
+                ...(Number.isSafeInteger(error?.status) && error.status >= 100 && error.status <= 599
+                  ? { status: error.status }
+                  : {}),
               },
       };
       this.throwError(error);

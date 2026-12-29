@@ -335,11 +335,20 @@ export function createCodexDriver(options = {}) {
         if (msg.method === 'thread/tokenUsage/updated') {
           const last = params.tokenUsage?.last;
           if (last) {
+            const cacheReadTokens = Number.isSafeInteger(last.cachedInputTokens) && last.cachedInputTokens >= 0
+              ? last.cachedInputTokens
+              : undefined;
+            const reasoningTokens = Number.isSafeInteger(last.reasoningOutputTokens) && last.reasoningOutputTokens > 0
+              ? last.reasoningOutputTokens
+              : undefined;
+            const rawInput = last.inputTokens ?? last.totalTokens ?? 0;
             sink.emit({
               type: 'usage',
               usage: {
-                inputTokens: last.inputTokens ?? last.totalTokens ?? 0,
+                inputTokens: cacheReadTokens !== undefined ? Math.max(0, rawInput - cacheReadTokens) : rawInput,
                 outputTokens: last.outputTokens ?? 0,
+                ...(cacheReadTokens !== undefined ? { cacheReadTokens } : {}),
+                ...(reasoningTokens !== undefined ? { reasoningTokens } : {}),
                 ...(typeof params.tokenUsage?.modelContextWindow === 'number'
                   ? { contextWindow: params.tokenUsage.modelContextWindow }
                   : {}),
@@ -350,6 +359,13 @@ export function createCodexDriver(options = {}) {
 
         if (msg.method === 'item/reasoning/summaryTextDelta' && typeof params.delta === 'string') {
           sink.emit({ type: 'reasoning_delta', text: params.delta, itemId: params.itemId });
+        }
+        if (msg.method === 'item/reasoning/textDelta' && typeof params.delta === 'string') {
+          sink.emit({
+            type: 'reasoning_delta',
+            text: params.delta,
+            ...(params.itemId ? { itemId: `${params.itemId}:text` } : {}),
+          });
         }
 
         const item = params.item;
@@ -382,10 +398,21 @@ export function createCodexDriver(options = {}) {
         }
 
         if (msg.method === 'turn/completed') {
+          if (params.turn?.status === 'max_tokens') {
+            sink.emit({ type: 'finish', reason: 'max-tokens' });
+            helpers.complete();
+            return;
+          }
           if (params.turn?.status !== 'completed') {
-            throw new Error(
+            const err = new Error(
               params.turn?.error?.message || `Codex turn ended with status ${params.turn?.status}`,
             );
+            if (typeof params.turn?.error?.codexErrorInfo === 'string' && params.turn.error.codexErrorInfo) {
+              err.code = `CODEX_${params.turn.error.codexErrorInfo.toUpperCase()}`;
+            } else if (typeof params.turn?.status === 'string' && params.turn.status) {
+              err.code = `CODEX_${params.turn.status.toUpperCase()}`;
+            }
+            throw err;
           }
           helpers.complete();
         }

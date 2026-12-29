@@ -70,6 +70,30 @@ function formatPlanLines(entries) {
 }
 
 /**
+ * Normalize external plan/todo entries into portable `{ content, status }` items.
+ * @param {unknown} entries
+ * @returns {Array<{ content: string; status: 'pending' | 'in_progress' | 'completed' }>}
+ */
+export function normalizePlanTodos(entries) {
+  if (!Array.isArray(entries)) return [];
+  const todos = [];
+  for (const entry of entries) {
+    if (!entry || typeof entry !== 'object') continue;
+    const text = entry.content ?? entry.step ?? entry.title ?? entry.text;
+    if (typeof text !== 'string' || !text.trim()) continue;
+    const raw = String(entry.status ?? 'pending').toLowerCase().replace(/-/g, '_');
+    const status =
+      raw === 'completed' || raw === 'done'
+        ? 'completed'
+        : raw === 'in_progress' || raw === 'inprogress' || raw === 'running'
+          ? 'in_progress'
+          : 'pending';
+    todos.push({ content: text.trim(), status });
+  }
+  return todos;
+}
+
+/**
  * Normalize one Claude stream-json content item into a structured activity event.
  * @param {any} item
  */
@@ -86,11 +110,13 @@ export function claudeActivity(item) {
   if (item.type !== 'tool_use' || !item.id) return undefined;
   const toolName = String(item.name || 'tool');
   const input = item.input && typeof item.input === 'object' ? item.input : {};
+  const todos = /^todowrite$/i.test(toolName) ? normalizePlanTodos(input.todos) : [];
   return {
     id: String(item.id),
     kind: inferActivityKind(toolName),
     toolName,
     arguments: input,
+    ...(todos.length > 0 ? { todos } : {}),
     text: input.command || input.file_path || input.description || toolName,
     activityStatus: 'running',
   };
@@ -103,11 +129,13 @@ export function claudeActivity(item) {
 export function acpActivity(update) {
   if (!update || typeof update !== 'object') return undefined;
   if (update.sessionUpdate === 'plan') {
+    const todos = normalizePlanTodos(update.entries);
     return {
       id: 'plan',
       kind: 'plan',
       toolName: 'plan',
       arguments: { entries: update.entries ?? [] },
+      ...(todos.length > 0 ? { todos } : {}),
       text: 'Task plan',
       detail: formatPlanLines(update.entries),
       activityStatus: 'reported',
@@ -123,10 +151,7 @@ export function acpActivity(update) {
   const locations = Array.isArray(update.locations)
     ? update.locations.map((loc) => loc?.path).filter(Boolean).join('\n')
     : undefined;
-  const status = normalizeStatus(
-    update.status,
-    update.sessionUpdate === 'tool_call' ? 'running' : 'reported',
-  );
+  const status = normalizeStatus(update.status, 'running');
   return {
     id: String(update.toolCallId),
     kind: update.kind ? inferActivityKind(String(update.kind)) : 'tool',
@@ -149,11 +174,13 @@ export function acpActivity(update) {
 export function codexActivity(method, params) {
   if (!params || typeof params !== 'object') return undefined;
   if (method === 'turn/plan/updated') {
+    const todos = normalizePlanTodos(params.plan);
     return {
       id: 'plan',
       kind: 'plan',
       toolName: 'plan',
       arguments: { plan: params.plan ?? [] },
+      ...(todos.length > 0 ? { todos } : {}),
       text: 'Task plan',
       detail: formatPlanLines(params.plan),
       activityStatus: 'reported',
@@ -188,16 +215,33 @@ export function codexActivity(method, params) {
           : undefined,
       };
     case 'fileChange': {
-      const paths = Array.isArray(item.changes)
-        ? item.changes.map((change) => change?.path).filter(Boolean)
-        : [];
+      const changes = Array.isArray(item.changes) ? item.changes : [];
+      const paths = changes.map((change) => change?.path).filter(Boolean);
+      const diffSections = [];
+      const structuredChanges = [];
+      for (const change of changes) {
+        if (!change || typeof change !== 'object') continue;
+        const path = typeof change.path === 'string' ? change.path : '';
+        const kind = typeof change.kind === 'string' ? change.kind : undefined;
+        const diff = typeof change.diff === 'string' ? change.diff.slice(0, 8000) : undefined;
+        if (path || diff) {
+          structuredChanges.push({ ...(path ? { path } : {}), ...(kind ? { kind } : {}), ...(diff ? { diff } : {}) });
+        }
+        if (diff) {
+          diffSections.push(path ? `--- ${path}\n${diff}` : diff);
+        }
+      }
+      const detail = diffSections.length > 0
+        ? diffSections.join('\n\n').slice(0, 8000)
+        : (paths.join('\n') || undefined);
       return {
         ...base,
         kind: 'file',
         toolName: 'codex_file_change',
         arguments: { paths },
         text: paths.length > 0 ? `Edit ${paths.join(', ')}` : 'File change',
-        detail: paths.join('\n') || undefined,
+        detail,
+        ...(structuredChanges.length > 0 ? { meta: { kind: 'file-change', changes: structuredChanges } } : {}),
       };
     }
     case 'mcpToolCall':
