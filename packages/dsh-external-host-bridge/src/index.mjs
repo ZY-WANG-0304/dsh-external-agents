@@ -290,6 +290,7 @@ export class ExternalHostBridgeService extends Service {
     bridgeSkills: z.boolean().default(true),
     activateSkillGatedTools: z.boolean().default(true),
     bridgeSubagentTools: z.boolean().default(true),
+    globalInstructions: z.boolean().default(false),
     includeTools: z.array(z.string()).default([]),
     excludeTools: z.array(z.string()).default([]),
   });
@@ -817,6 +818,7 @@ export class ExternalHostBridgeService extends Service {
           bridgedTools: activeMcpTools,
           mcpToDsh: activeMcpToDsh,
           dshToMcp: activeDshToMcp,
+          globalInstructions: Boolean(this.config.globalInstructions),
           mcpServerName: HOST_MCP_SERVER_NAME,
           mcpBridged: driverSupportsMcp && activeMcpTools.length > 0,
         });
@@ -1567,6 +1569,7 @@ export class ExternalHostBridgeService extends Service {
             bridgedTools: catalog.mcpTools,
             mcpToDsh: catalog.mcpToDsh,
             dshToMcp: catalog.dshToMcp,
+            globalInstructions: Boolean(this.config.globalInstructions),
             mcpServerName: HOST_MCP_SERVER_NAME,
             mcpBridged: Boolean(bridgeHandle),
           })

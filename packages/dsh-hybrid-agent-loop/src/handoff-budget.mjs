@@ -227,6 +227,15 @@ export function collectSessionSurfaceItems(session, afterSeq) {
   return items;
 }
 
+const SKIPPED_HISTORY_SOURCES = new Set([
+  'runtime-context',
+  'agent-instructions',
+  'skill-catalog',
+  'time-context',
+  'tmux-context',
+  'plan-mode',
+]);
+
 /**
  * Group surface items into logical conversation turns (`user -> assistant/tools`).
  * @param {Array<{ seq: number; message: any }>} items
@@ -257,7 +266,7 @@ export function groupItemsIntoTurns(items) {
 
   for (const { seq, message } of items) {
     if (!message || typeof message !== 'object') continue;
-    if (message.source?.kind === 'runtime-context') continue;
+    if (SKIPPED_HISTORY_SOURCES.has(message.source?.kind)) continue;
 
     if (message.role === 'user') {
       const text = extractMessageText(message);
