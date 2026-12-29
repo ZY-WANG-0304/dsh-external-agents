@@ -618,10 +618,16 @@ export function createClaudeDriver(options = {}) {
               if (Number.isSafeInteger(usage.cache_read_input_tokens) && usage.cache_read_input_tokens >= 0) {
                 currentCacheReadTokens = usage.cache_read_input_tokens;
                 hasCacheRead = true;
+              } else {
+                currentCacheReadTokens = 0;
+                hasCacheRead = false;
               }
               if (Number.isSafeInteger(usage.cache_creation_input_tokens) && usage.cache_creation_input_tokens >= 0) {
                 currentCacheWriteTokens = usage.cache_creation_input_tokens;
                 hasCacheWrite = true;
+              } else {
+                currentCacheWriteTokens = 0;
+                hasCacheWrite = false;
               }
               currentOutputTokens += usage.output_tokens || 0;
               currentModel = msg.message.model || currentModel;

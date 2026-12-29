@@ -616,6 +616,15 @@ function sanitizeMeta(value) {
   /** @type {Map<string, string>} */
   const textAccumulatorByItem = new Map();
   let lastTodosJson = null;
+  if (typeof session.snapshotEvents === 'function') {
+    const priorEvents = session.snapshotEvents();
+    for (let i = priorEvents.length - 1; i >= 0; i -= 1) {
+      if (priorEvents[i]?.type === 'todo/write' && Array.isArray(priorEvents[i]?.data?.todos)) {
+        lastTodosJson = JSON.stringify(priorEvents[i].data.todos);
+        break;
+      }
+    }
+  }
   let activeRetry = null;
   let openToolCount = 0;
   let currentStepHasCommentary = false;
@@ -1073,9 +1082,11 @@ function sanitizeMeta(value) {
           case 'usage': {
             const usage = event.usage ?? event;
             const counters = ['inputTokens', 'outputTokens', 'totalTokens', 'cacheReadTokens', 'cacheWriteTokens', 'reasoningTokens'];
+            const nextUsage = {};
             for (const key of counters) {
-              if (Number.isSafeInteger(usage[key]) && usage[key] >= 0) (latestUsage ??= {})[key] = usage[key];
+              if (Number.isSafeInteger(usage[key]) && usage[key] >= 0) nextUsage[key] = usage[key];
             }
+            if (Object.keys(nextUsage).length > 0) latestUsage = nextUsage;
             if (typeof usage.contextWindow === 'number' && usage.contextWindow > 0) {
               const prev = session.requestContext();
               if (!prev || prev.contextWindow !== usage.contextWindow) {
