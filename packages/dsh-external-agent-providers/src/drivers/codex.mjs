@@ -10,7 +10,7 @@ import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { createInterface } from 'node:readline';
-import { extractTextResult, formatPlanLines, normalizeStatus } from '../activity.mjs';
+import { extractTextResult, formatPlanLines, normalizePlanTodos, normalizeStatus } from '../activity.mjs';
 import {
   SKIPPED_EXTERNAL_CONTEXT_SOURCES,
   formatExternalContextText,
@@ -295,7 +295,7 @@ export function createCodexDriver(options = {}) {
       const isReadOnly = input.permission === 'readOnly';
       let activeThreadId = null;
       let activeTurnId = null;
-      const counters = { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 };
+      const counters = { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, reasoningOutputTokens: 0 };
       const baseline = {};
       const reportUsage = ({ turnId, tokenUsage }) => {
         if (turnId && turnId !== activeTurnId) return;
@@ -316,6 +316,7 @@ export function createCodexDriver(options = {}) {
             inputTokens: Math.max(0, counters.inputTokens - counters.cachedInputTokens),
             cacheReadTokens: counters.cachedInputTokens,
             outputTokens: counters.outputTokens,
+            ...(counters.reasoningOutputTokens > 0 ? { reasoningTokens: counters.reasoningOutputTokens } : {}),
             ...(typeof modelContextWindow === 'number' ? { contextWindow: modelContextWindow } : {}),
           },
         });
@@ -355,6 +356,13 @@ export function createCodexDriver(options = {}) {
         if (method === 'item/reasoning/summaryTextDelta' && typeof params.delta === 'string') {
           sink.emit({ type: 'reasoning_delta', text: params.delta, itemId: params.itemId });
         }
+        if (method === 'item/reasoning/textDelta' && typeof params.delta === 'string') {
+          sink.emit({
+            type: 'reasoning_delta',
+            text: params.delta,
+            ...(params.itemId ? { itemId: `${params.itemId}:text` } : {}),
+          });
+        }
         const item = params.item;
         if (item?.type === 'agentMessage' && item.id) {
           if (item.phase === 'commentary') phases.set(item.id, 'commentary');
@@ -369,8 +377,19 @@ export function createCodexDriver(options = {}) {
         if (method === 'turn/completed') {
           attempt = undefined;
           const { turn } = params;
+          if (turn?.status === 'max_tokens') {
+            sink.emit({ type: 'finish', reason: 'max-tokens' });
+            proc.complete();
+            return;
+          }
           if (turn?.status !== 'completed') {
-            throw new Error(turn?.error?.message || `Codex turn ended with status ${turn?.status}`);
+            const err = new Error(turn?.error?.message || `Codex turn ended with status ${turn?.status}`);
+            if (typeof turn?.error?.codexErrorInfo === 'string' && turn.error.codexErrorInfo) {
+              err.code = `CODEX_${turn.error.codexErrorInfo.toUpperCase()}`;
+            } else if (typeof turn?.status === 'string' && turn.status) {
+              err.code = `CODEX_${turn.status.toUpperCase()}`;
+            }
+            throw err;
           }
           proc.complete();
         }
@@ -641,11 +660,13 @@ export function createCodexDriver(options = {}) {
 export function codexActivity(method, params) {
   if (!params || typeof params !== 'object') return undefined;
   if (method === 'turn/plan/updated') {
+    const todos = normalizePlanTodos(params.plan);
     return {
       id: 'plan',
       kind: 'plan',
       toolName: 'plan',
       arguments: { plan: params.plan ?? [] },
+      ...(todos.length > 0 ? { todos } : {}),
       text: 'Task plan',
       detail: formatPlanLines(params.plan),
       activityStatus: 'reported',
@@ -680,16 +701,33 @@ export function codexActivity(method, params) {
           : undefined,
       };
     case 'fileChange': {
-      const paths = Array.isArray(item.changes)
-        ? item.changes.map((change) => change?.path).filter(Boolean)
-        : [];
+      const changes = Array.isArray(item.changes) ? item.changes : [];
+      const paths = changes.map((change) => change?.path).filter(Boolean);
+      const diffSections = [];
+      const structuredChanges = [];
+      for (const change of changes) {
+        if (!change || typeof change !== 'object') continue;
+        const path = typeof change.path === 'string' ? change.path : '';
+        const kind = typeof change.kind === 'string' ? change.kind : undefined;
+        const diff = typeof change.diff === 'string' ? change.diff.slice(0, 8000) : undefined;
+        if (path || diff) {
+          structuredChanges.push({ ...(path ? { path } : {}), ...(kind ? { kind } : {}), ...(diff ? { diff } : {}) });
+        }
+        if (diff) {
+          diffSections.push(path ? `--- ${path}\n${diff}` : diff);
+        }
+      }
+      const detail = diffSections.length > 0
+        ? diffSections.join('\n\n').slice(0, 8000)
+        : (paths.join('\n') || undefined);
       return {
         ...base,
         kind: 'file',
         toolName: 'codex_file_change',
         arguments: { paths },
         text: paths.length > 0 ? `Edit ${paths.join(', ')}` : 'File change',
-        detail: paths.join('\n') || undefined,
+        detail,
+        ...(structuredChanges.length > 0 ? { meta: { kind: 'file-change', changes: structuredChanges } } : {}),
       };
     }
     case 'mcpToolCall':
