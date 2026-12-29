@@ -90,6 +90,7 @@ export async function runInvocation(prepare, reprepared = false) {
     output.completeTool(handle, activity, activeTools.size === 0);
   };
   let latestUsage;
+  let stopReason;
   const takeUsage = () => {
     const usage = latestUsage;
     latestUsage = undefined;
@@ -179,19 +180,36 @@ export async function runInvocation(prepare, reprepared = false) {
             return;
           case 'reasoning_delta': {
             if (typeof event.text === 'string' && event.text) {
-              output.text('reasoning', event.text);
+              output.text('reasoning', event.text, event.itemId, Boolean(event.itemId && event.replace));
             }
             return;
           }
           case 'text_delta': {
             if (typeof event.text !== 'string') return;
-            output.text('text', event.text, event.itemId, Boolean(event.itemId && event.replace));
+            output.text('text', event.text, event.itemId, Boolean(event.itemId && event.replace), event.phase);
             return;
           }
           case 'activity': {
             const activity = event.activity ?? event;
             if (typeof activity.id !== 'string' || !activity.id.trim()) return;
+            // Sync structured plan / TodoWrite updates to native DSH `todo/write`
+            // instead of polluting reasoning text.
+            const planEntries =
+              Array.isArray(activity.todos) ? activity.todos
+                : activity.kind === 'plan'
+                  ? (activity.arguments?.todos ?? activity.arguments?.plan ?? activity.arguments?.entries)
+                  : undefined;
+            if (Array.isArray(planEntries) && typeof output.todos === 'function') {
+              output.todos(planEntries);
+              if (activity.activityStatus === 'reported' && (planEntries.length > 0 || activity.kind === 'plan')) return;
+            }
+            // Do not fabricate a fake tool call for provider-internal context compaction.
+            if (activity.kind === 'compaction') {
+              return;
+            }
             if (activity.activityStatus === 'reported') {
+              // Intermediate progress update for an already running tool: do not dump into reasoning.
+              if (activeTools.has(activity.id)) return;
               const detail = activity.detail || activity.text;
               if (detail) output.text('reasoning', `\n${detail}\n`);
               return;
@@ -209,9 +227,21 @@ export async function runInvocation(prepare, reprepared = false) {
             }
             return;
           }
+          case 'retry': {
+            if (typeof output.retry === 'function') {
+              output.retry(event.retry ?? event);
+            }
+            return;
+          }
+          case 'finish': {
+            if (event.reason === 'max-tokens' || event.reason === 'max_tokens') {
+              stopReason = 'max-tokens';
+            }
+            return;
+          }
           case 'usage': {
             const usage = event.usage ?? event;
-            const counters = ['inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens'];
+            const counters = ['inputTokens', 'outputTokens', 'totalTokens', 'cacheReadTokens', 'cacheWriteTokens', 'reasoningTokens'];
             for (const key of counters) {
               if (Number.isSafeInteger(usage[key]) && usage[key] >= 0) (latestUsage ??= {})[key] = usage[key];
             }
@@ -221,6 +251,10 @@ export async function runInvocation(prepare, reprepared = false) {
             return;
           }
           case 'notice': {
+            if (event.kind === 'retry' && event.retry && typeof output.retry === 'function') {
+              output.retry(event.retry);
+              return;
+            }
             const noticeText = typeof event.text === 'string' ? event.text : event.message;
             if (typeof noticeText === 'string' && noticeText) {
               output.text('reasoning', noticeText);
@@ -426,7 +460,7 @@ export async function runInvocation(prepare, reprepared = false) {
     for (const id of activeTools.keys()) {
       completeTool({ id, activityStatus: 'interrupted', detail: 'External tool ended without a reported result' });
     }
-    const result = output.finish(takeUsage());
+    const result = output.finish(takeUsage(), stopReason);
     attempt.binding.confirm();
     attempt.contributions.confirm();
     return result;

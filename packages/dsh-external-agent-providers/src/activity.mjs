@@ -63,3 +63,27 @@ export function formatPlanLines(entries) {
     .filter(Boolean)
     .join('\n');
 }
+
+/**
+ * Normalize external plan/todo entries into portable `{ content, status }` items.
+ * @param {unknown} entries
+ * @returns {Array<{ content: string; status: 'pending' | 'in_progress' | 'completed' }>}
+ */
+export function normalizePlanTodos(entries) {
+  if (!Array.isArray(entries)) return [];
+  const todos = [];
+  for (const entry of entries) {
+    if (!entry || typeof entry !== 'object') continue;
+    const text = entry.content ?? entry.step ?? entry.title ?? entry.text;
+    if (typeof text !== 'string' || !text.trim()) continue;
+    const raw = String(entry.status ?? 'pending').toLowerCase().replace(/-/g, '_');
+    const status =
+      raw === 'completed' || raw === 'done'
+        ? 'completed'
+        : raw === 'in_progress' || raw === 'inprogress' || raw === 'running'
+          ? 'in_progress'
+          : 'pending';
+    todos.push({ content: text.trim(), status });
+  }
+  return todos;
+}

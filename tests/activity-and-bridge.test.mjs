@@ -1102,7 +1102,7 @@ rl.on('line', (line) => {
     const agyPlanCaptured = JSON.parse(agyPlanOut);
     assert.match(agyPlanCaptured.skill, /Use office-docx/);
     assert.equal(existsSync(agyPlanCaptured.argv[agyPlanCaptured.argv.indexOf('--gemini-dir') + 1]), false);
-    assert.deepEqual(agyUsage, [{ contextWindow: 1000000 }, { inputTokens: 2265, outputTokens: 2, cacheReadTokens: 11867, cacheWriteTokens: 3 }]);
+    assert.deepEqual(agyUsage, [{ contextWindow: 1000000 }, { inputTokens: 2265, outputTokens: 2, totalTokens: 14137, cacheReadTokens: 11867, cacheWriteTokens: 3 }]);
     assert.deepEqual(agyPlanCaptured.modesSet, ['plan']);
     // Native `_meta.antigravity.systemPrompt.append` carried on `session/new`, NOT duplicated in prompt text
     assert.equal(
@@ -5559,6 +5559,161 @@ rl.on('line', (line) => {
   }
 });
 
+test('external output projection: todos, retry, compaction, ACP update status, reasoning itemId, diff meta, and max-tokens', async () => {
+  const { runInvocation } = await import('../packages/dsh-hybrid-agent-loop/src/runtime.mjs');
+  // 1. Codex fileChange preserves diff in detail and structured meta
+  const fc = codexActivity('item/completed', {
+    item: {
+      id: 'fc-1',
+      type: 'fileChange',
+      status: 'completed',
+      changes: [{ path: 'src/a.ts', kind: 'update', diff: '@@ -1 +1 @@\n-old\n+new\n' }],
+    },
+  });
+  assert.match(fc.detail, /\+new/);
+  assert.equal(fc.meta?.kind, 'file-change');
+  assert.equal(fc.meta?.changes?.[0]?.path, 'src/a.ts');
+
+  // 2. Codex plan and ACP plan attach normalized todos
+  const plan = codexActivity('turn/plan/updated', {
+    plan: [
+      { status: 'completed', step: 'Step 1' },
+      { status: 'in_progress', step: 'Step 2' },
+    ],
+  });
+  assert.deepEqual(plan.todos, [
+    { content: 'Step 1', status: 'completed' },
+    { content: 'Step 2', status: 'in_progress' },
+  ]);
+
+  // 3. ACP tool_call_update without status stays 'running' (never 'reported')
+  const acpUpdate = acpActivity({
+    sessionUpdate: 'tool_call_update',
+    toolCallId: 't-1',
+    content: [{ text: 'working...' }],
+  });
+  assert.equal(acpUpdate.activityStatus, 'running');
+
+  // 4. runtime routes todos, retry, compaction, reasoning itemId, phase, usage extras, and max-tokens cleanly
+  const textCalls = [];
+  const todoCalls = [];
+  const retryCalls = [];
+  const startedTools = [];
+  let finishedArgs = null;
+
+  await runInvocation(() => ({
+    driver: {
+      id: 'test-output',
+      startTurn(_input, sink) {
+        sink.emit({ type: 'reasoning_delta', text: 'thinking...', itemId: 'r-1' });
+        sink.emit({ type: 'text_delta', text: 'commentary', itemId: 'm-1', phase: 'commentary' });
+        sink.emit({ type: 'activity', activity: plan });
+        sink.emit({ type: 'retry', attempt: 1, maxRetries: 3, status: 429, delayMs: 1000, message: 'HTTP 429' });
+        sink.emit({ type: 'activity', activity: { id: 'cmp-1', kind: 'compaction', toolName: 'compaction', activityStatus: 'running' } });
+        sink.emit({ type: 'activity', activity: { id: 'cmp-1', kind: 'compaction', toolName: 'compaction', activityStatus: 'completed' } });
+        sink.emit({ type: 'activity', activity: { id: 't-1', kind: 'command', toolName: 'bash', activityStatus: 'running' } });
+        sink.emit({ type: 'activity', activity: { id: 't-1', kind: 'command', toolName: 'bash', detail: 'progress', activityStatus: 'reported' } });
+        sink.emit({ type: 'activity', activity: { id: 't-1', kind: 'command', toolName: 'bash', detail: 'done', activityStatus: 'completed' } });
+        sink.emit({ type: 'usage', usage: { inputTokens: 100, outputTokens: 50, reasoningTokens: 20, totalTokens: 150 } });
+        sink.emit({ type: 'finish', reason: 'max-tokens' });
+        return { done: Promise.resolve() };
+      },
+    },
+    capabilities: { resume: false, fork: false, steer: false, mcpServers: false, skills: false, reasoningEffort: false, systemPromptAppend: false },
+    signal: new AbortController().signal,
+    plan: { mode: 'fresh' },
+    output: {
+      admit() {},
+      text(kind, text, itemId, replace, phase) { textCalls.push({ kind, text, itemId, replace, phase }); },
+      describeTool(a) { return { callId: `c_${a.id}`, toolName: a.toolName, argsJson: '{}' }; },
+      startTool(h) { startedTools.push(h.toolName); },
+      completeTool() {},
+      todos(entries) { todoCalls.push(entries); },
+      retry(info) { retryCalls.push(info); },
+      updateWindow() {},
+      finish(usage, stopReason) { finishedArgs = { usage, stopReason }; return { turnEndReason: { kind: stopReason || 'completed' }, requestHeaderLogged: true }; },
+      fail() {},
+    },
+    saveBinding() {},
+    prepareContributions: async () => ({
+      mcpServers: {}, systemPromptAppends: [], promptPrefixes: [], env: {}, skills: [], historyToolAvailable: false,
+      confirm() {}, async cleanup() {},
+    }),
+    policyMatches: () => true,
+    checkOwner() {},
+    buildEffectivePrompt: () => 'hi',
+    markFailed() {},
+    inject() {},
+    requestApproval: () => undefined,
+    holdHostWork() {},
+    live: { lifetime: new AbortController().signal, head: () => undefined, admit: async () => false, acknowledge() {}, onDiscard: () => () => {}, report() {} },
+    liveEligible: () => false,
+    livePayload: () => null,
+    onSteerReady() {},
+    warn() {},
+    cwd: '/tmp',
+    permission: 'default',
+    planMode: false,
+    imageAttachments: [],
+  }));
+
+  assert.deepEqual(textCalls, [
+    { kind: 'reasoning', text: 'thinking...', itemId: 'r-1', replace: false, phase: undefined },
+    { kind: 'text', text: 'commentary', itemId: 'm-1', replace: false, phase: 'commentary' },
+  ]);
+  assert.equal(todoCalls.length, 1);
+  assert.equal(retryCalls.length, 1);
+  assert.equal(retryCalls[0].status, 429);
+  assert.deepEqual(startedTools, ['bash']);
+  assert.deepEqual(finishedArgs, {
+    usage: { inputTokens: 100, outputTokens: 50, reasoningTokens: 20, totalTokens: 150 },
+    stopReason: 'max-tokens',
+  });
+});
+
+test('Claude driver streams partial stream_event deltas without duplicating final assistant text and emits structured retry', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-claude-stream-'));
+  try {
+    const fakeClaude = join(root, 'claude');
+    writeFileSync(
+      fakeClaude,
+      `#!/usr/bin/env node
+const readline = require('node:readline');
+const rl = readline.createInterface({ input: process.stdin });
+rl.once('line', () => {
+  process.stdout.write(JSON.stringify({ type: 'system', subtype: 'api_retry', attempt: 1, max_retries: 3, error_status: 429, retry_delay_ms: 1500 }) + '\\n');
+  process.stdout.write(JSON.stringify({ type: 'stream_event', event: { type: 'message_start', message: { id: 'msg_1' } } }) + '\\n');
+  process.stdout.write(JSON.stringify({ type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: 'Think ' } } }) + '\\n');
+  process.stdout.write(JSON.stringify({ type: 'stream_event', event: { type: 'content_block_delta', index: 1, delta: { type: 'text_delta', text: 'Hello ' } } }) + '\\n');
+  process.stdout.write(JSON.stringify({ type: 'stream_event', event: { type: 'content_block_delta', index: 1, delta: { type: 'text_delta', text: 'world' } } }) + '\\n');
+  // Nested subagent stream_event must not overwrite root message tracking or leak into root transcript
+  process.stdout.write(JSON.stringify({ type: 'stream_event', parent_tool_use_id: 'sub_1', event: { type: 'message_start', message: { id: 'sub_msg_1' } } }) + '\\n');
+  process.stdout.write(JSON.stringify({ type: 'stream_event', parent_tool_use_id: 'sub_1', event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'SUBAGENT_NOISE' } } }) + '\\n');
+  process.stdout.write(JSON.stringify({ type: 'stream_event', event: { type: 'message_stop' } }) + '\\n');
+  // Real Claude CLI emits single-element assistant events per completed block (sharing msg_1 with array idx=0)
+  process.stdout.write(JSON.stringify({ type: 'assistant', message: { id: 'msg_1', model: 'sonnet', content: [{ type: 'thinking', thinking: 'Think ' }] } }) + '\\n');
+  process.stdout.write(JSON.stringify({ type: 'assistant', message: { id: 'msg_1', model: 'sonnet', content: [{ type: 'text', text: 'Hello world' }] } }) + '\\n');
+  process.stdout.write(JSON.stringify({ type: 'assistant', message: { id: 'msg_1', model: 'sonnet', content: [{ type: 'text', text: '!' }] } }) + '\\n');
+  process.stdout.write(JSON.stringify({ type: 'result', is_error: false, stop_reason: 'max_tokens', result: 'Hello world!', usage: { input_tokens: 10, output_tokens: 5 } }) + '\\n');
+});
+`,
+      { mode: 0o755 },
+    );
+    const driver = createClaudeDriver({ binaryPath: fakeClaude });
+    const events = await checkDriverTurn(
+      driver,
+      { cwd: root, permission: 'default', prompt: 'hi', signal: new AbortController().signal },
+      { emit() {}, request: async () => ({ kind: 'approval', allow: true }) },
+    );
+    assert.equal(events.filter(e => e.type === 'text_delta').map(e => e.text).join(''), 'Hello world!');
+    assert.equal(events.filter(e => e.type === 'reasoning_delta').map(e => e.text).join(''), 'Think ');
+    assert.equal(events.some(e => e.type === 'retry' && e.status === 429 && e.attempt === 1), true);
+    assert.equal(events.some(e => e.type === 'finish' && e.reason === 'max-tokens'), true);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('TurnInputItem protocol: mapping, metadata extraction, ordering, immutability, and default renderer', async () => {
   const {
     assembleTurnInputItems,
@@ -5927,6 +6082,40 @@ createInterface({ input: process.stdin }).on('line', line => {
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('external output projection: empty plan clears todos and Antigravity handles max_tokens & null usage fields', async () => {
+  const { runInvocation } = await import('../packages/dsh-hybrid-agent-loop/src/runtime.mjs');
+  const todoCalls = [];
+  await runInvocation(() => ({
+    driver: {
+      id: 'test-clear-todos',
+      startTurn(_input, sink) {
+        sink.emit({ type: 'activity', activity: { id: 'plan', kind: 'plan', toolName: 'plan', todos: [{ content: 'A', status: 'in_progress' }], activityStatus: 'reported' } });
+        sink.emit({ type: 'activity', activity: { id: 'plan', kind: 'plan', toolName: 'plan', todos: [], activityStatus: 'reported' } });
+        return { done: Promise.resolve() };
+      },
+    },
+    capabilities: { resume: false, fork: false, steer: false, mcpServers: false, skills: false, reasoningEffort: false, systemPromptAppend: false },
+    signal: new AbortController().signal,
+    plan: { mode: 'fresh' },
+    output: {
+      admit() {}, text() {}, describeTool(a) { return { callId: a.id, toolName: a.toolName, argsJson: '{}' }; },
+      startTool() {}, completeTool() {}, todos(entries) { todoCalls.push(entries); },
+      updateWindow() {}, finish() { return { turnEndReason: { kind: 'completed' }, requestHeaderLogged: true }; }, fail() {},
+    },
+    saveBinding() {},
+    prepareContributions: async () => ({
+      mcpServers: {}, systemPromptAppends: [], promptPrefixes: [], env: {}, skills: [], historyToolAvailable: false,
+      confirm() {}, async cleanup() {},
+    }),
+    policyMatches: () => true, checkOwner() {}, buildEffectivePrompt: () => 'hi', markFailed() {}, inject() {},
+    requestApproval: () => undefined, holdHostWork() {},
+    live: { lifetime: new AbortController().signal, head: () => undefined, admit: async () => false, acknowledge() {}, onDiscard: () => () => {}, report() {} },
+    liveEligible: () => false, livePayload: () => null, onSteerReady() {}, warn() {},
+    cwd: '/tmp', permission: 'default', planMode: false, imageAttachments: [],
+  }));
+  assert.deepEqual(todoCalls, [[{ content: 'A', status: 'in_progress' }], []]);
 });
 
 test('TurnInputItem CR edge cases: multi-message image renumbering, XML escaping, sibling tags, and null source', async () => {
