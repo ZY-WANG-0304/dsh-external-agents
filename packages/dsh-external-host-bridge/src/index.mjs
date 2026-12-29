@@ -257,6 +257,7 @@ export class ExternalHostBridgeService extends Service {
     activateSkillGatedTools: z.boolean().default(true),
     bridgeMcpTools: z.boolean().default(true),
     bridgeSubagentTools: z.boolean().default(true),
+    globalInstructions: z.boolean().default(false),
     includeTools: z.array(z.string()).default([]),
     excludeTools: z.array(z.string()).default([]),
   });
@@ -578,6 +579,7 @@ export class ExternalHostBridgeService extends Service {
           turnContext: { sessionId, agentPresetId: presetId, planMode, cwd, permission },
           bridgedTools: catalog.mcpTools, mcpToDsh: catalog.mcpToDsh, dshToMcp: catalog.dshToMcp,
           disabledSkills: inspection.effectiveState.disabledSkills,
+          globalInstructions: Boolean(this.config.globalInstructions),
           mcpServerName: HOST_MCP_SERVER_NAME, mcpBridged: catalog.mcpTools.length > 0 });
       } catch {}
     }
@@ -824,6 +826,7 @@ export class ExternalHostBridgeService extends Service {
             turnContext,
             toolStep,
             disabledSkills: sessionState.disabledSkills,
+            globalInstructions: Boolean(this.config.globalInstructions),
             bridgedTools: catalog.mcpTools,
             mcpToDsh: catalog.mcpToDsh,
             dshToMcp: catalog.dshToMcp,
