@@ -571,16 +571,75 @@ export async function executeExternalCliTurn(params) {
       // Best effort persistence of binding
     }
   };
+/**
+ * Normalize external plan/todo entries into DSH's `TodoItem[]` shape.
+ * @param {unknown} entries
+ */
+function normalizeTodos(entries) {
+  if (!Array.isArray(entries)) return [];
+  const out = [];
+  for (const entry of entries) {
+    if (!entry || typeof entry !== 'object') continue;
+    const rawContent = entry.content ?? entry.step ?? entry.title ?? entry.text;
+    if (typeof rawContent !== 'string' || !rawContent.trim()) continue;
+    const rawStatus = String(entry.status ?? 'pending').toLowerCase().replace(/-/g, '_');
+    const status =
+      rawStatus === 'completed' || rawStatus === 'done'
+        ? 'completed'
+        : rawStatus === 'in_progress' || rawStatus === 'inprogress' || rawStatus === 'running'
+          ? 'in_progress'
+          : 'pending';
+    out.push({ content: rawContent.trim(), status });
+  }
+  return out;
+}
+
+function externalToolErrorCode(status) {
+  if (status === 'declined') return 'EXTERNAL_TOOL_DECLINED';
+  if (status === 'interrupted') return 'EXTERNAL_TOOL_INTERRUPTED';
+  return 'EXTERNAL_TOOL_FAILED';
+}
+
+function sanitizeMeta(value) {
+  if (value === undefined || value === null) return undefined;
+  try {
+    return JSON.parse(JSON.stringify(value));
+  } catch {
+    return undefined;
+  }
+}
+
   /** @type {Map<string, { callId: string; toolName: string; argsJson: string; started: boolean; completed: boolean }>} */
   const activeTools = new Map();
+  /** @type {Set<string>} */
+  const settledTools = new Set();
   /** @type {Map<string, string>} */
   const textAccumulatorByItem = new Map();
+  let lastTodosJson = null;
+  let activeRetry = null;
+  let openToolCount = 0;
+  let currentStepHasCommentary = false;
+  let stopReason;
+
+  const markRetryStarted = () => {
+    if (!activeRetry || activeRetry.started) return;
+    session.append('llm/retry-started', {
+      retryId: activeRetry.retryId,
+      turn,
+      step: activeRetry.step,
+      retry: activeRetry.retry,
+    });
+    activeRetry.started = true;
+  };
 
   const openStep = () => {
     if (stepOpen) return;
     session.append('step/start', { turn, step: stepNumber });
     onStepChange(stepNumber);
     stepOpen = true;
+    activeRetry = null;
+    openToolCount = 0;
+    currentStepHasCommentary = false;
     toolRecovery = new ToolCallRecovery();
     stopRecovery = agent.ctx.on('session/event', (subject, event) => {
       if (subject === session) toolRecovery.observe(event);
@@ -595,6 +654,7 @@ export async function executeExternalCliTurn(params) {
 
   const ensureStreamStarted = () => {
     if (!stepOpen) openStep();
+    markRetryStarted();
     if (activeStream) return activeStream;
     activeStream = new AssistantStreamAttempt(
       session.id,
@@ -620,9 +680,22 @@ export async function executeExternalCliTurn(params) {
     currentBlockType = null;
   };
 
-  const pushStreamText = (blockType, delta) => {
+  const pushStreamText = (blockType, delta, phase) => {
     if (!delta) return;
+    if (
+      openToolCount === 0 &&
+      blockType === 'text' &&
+      phase === 'final' &&
+      currentStepHasCommentary &&
+      activeStream
+    ) {
+      commitAssistantStep();
+      closeStep(false);
+    }
     const stream = ensureStreamStarted();
+    if (blockType === 'text' && phase === 'commentary') {
+      currentStepHasCommentary = true;
+    }
     if (currentBlockType !== blockType) {
       closeCurrentStreamBlock();
       currentBlockIndex += 1;
@@ -636,9 +709,10 @@ export async function executeExternalCliTurn(params) {
     });
   };
 
-  const commitAssistantStep = ({ toolCalls = [], interrupted = false } = {}) => {
+  const commitAssistantStep = ({ toolCalls = [], interrupted = false, includeUsage = false, finishReason } = {}) => {
     const hasToolCalls = toolCalls.length > 0;
-    if (!activeStream && !hasToolCalls) return;
+    const usage = includeUsage ? latestUsage : undefined;
+    if (!activeStream && !hasToolCalls && !usage) return;
     const stream = ensureStreamStarted();
     closeCurrentStreamBlock();
     for (const tc of toolCalls) {
@@ -663,12 +737,16 @@ export async function executeExternalCliTurn(params) {
         },
       });
     }
-    if (latestUsage) {
+    if (usage) {
       stream.push({
         type: 'usage',
         usage: {
-          inputTokens: latestUsage.inputTokens ?? 0,
-          outputTokens: latestUsage.outputTokens ?? 0,
+          inputTokens: usage.inputTokens ?? 0,
+          outputTokens: usage.outputTokens ?? 0,
+          ...(usage.totalTokens !== undefined ? { totalTokens: usage.totalTokens } : {}),
+          ...(usage.cacheReadTokens !== undefined ? { cacheReadTokens: usage.cacheReadTokens } : {}),
+          ...(usage.cacheWriteTokens !== undefined ? { cacheWriteTokens: usage.cacheWriteTokens } : {}),
+          ...(usage.reasoningTokens !== undefined ? { reasoningTokens: usage.reasoningTokens } : {}),
         },
       });
     }
@@ -676,7 +754,9 @@ export async function executeExternalCliTurn(params) {
       type: 'finish',
       reason: interrupted
         ? { kind: 'aborted', failure: { message: 'Turn interrupted', code: 'ABORTED' } }
-        : { kind: 'stop' },
+        : finishReason === 'max-tokens'
+          ? { kind: 'max-tokens' }
+          : { kind: 'stop' },
     });
 
     const blocks = interrupted ? stream.interruptedBlocks() : stream.blocks();
@@ -714,6 +794,7 @@ export async function executeExternalCliTurn(params) {
     activeStream = null;
     currentBlockIndex = -1;
     currentBlockType = null;
+    currentStepHasCommentary = false;
   };
 
   const closeStep = (recoverPendingTools = false) => {
@@ -735,6 +816,9 @@ export async function executeExternalCliTurn(params) {
         stopRecovery = null;
       }
       toolRecovery = null;
+      activeRetry = null;
+      openToolCount = 0;
+      currentStepHasCommentary = false;
       session.append('step/end', { turn, step: stepNumber });
       stepOpen = false;
       stepNumber += 1;
@@ -744,14 +828,20 @@ export async function executeExternalCliTurn(params) {
 
   const recordToolStart = (activity) => {
     if (activeTools.has(activity.id)) return activeTools.get(activity.id);
+    if (activeStream && openToolCount === 0) {
+      commitAssistantStep();
+      closeStep(false);
+    }
+    if (!stepOpen) openStep();
+    markRetryStarted();
     const callId = `ext_${turn}_${stepNumber}_${activity.id}`;
     const toolName = String(activity.toolName || activity.kind || 'external_tool');
     const argsJson = serializeArguments(activity.arguments ?? { text: activity.text ?? '' });
     const entry = { callId, toolName, argsJson, started: false, completed: false };
     activeTools.set(activity.id, entry);
 
-    if (!stepOpen) openStep();
     commitAssistantStep({ toolCalls: [entry] });
+    openToolCount += 1;
     session.append('tool/call', {
       turn,
       step: stepNumber,
@@ -764,21 +854,25 @@ export async function executeExternalCliTurn(params) {
   };
 
   const recordToolCompletion = (activity) => {
+    if (settledTools.has(activity.id)) return;
     let entry = activeTools.get(activity.id);
     if (!entry) {
       entry = recordToolStart(activity);
     }
     if (entry.completed) return;
+    commitAssistantStep();
+    if (openToolCount > 0) openToolCount -= 1;
+    const isError = activity.activityStatus !== 'completed' || activity.isError === true;
     const summaryText =
       activity.detail ||
       activity.text ||
-      (activity.isError ? `Tool ${entry.toolName} ${activity.activityStatus}` : 'Completed');
-    const isError = Boolean(activity.isError);
+      (isError ? `Tool ${entry.toolName} ${activity.activityStatus === 'completed' ? 'failed' : activity.activityStatus}` : 'Completed');
     const message = createToolResultMessage({
       callId: ToolCallId(entry.callId),
       content: [{ type: 'text', text: String(summaryText) }],
       isError,
     });
+    const meta = sanitizeMeta(activity.meta);
     session.append(
       'tool/result',
       {
@@ -789,19 +883,66 @@ export async function executeExternalCliTurn(params) {
           ? {
               error: {
                 name: 'ExternalToolError',
-                code: 'EXTERNAL_TOOL_ERROR',
+                code: externalToolErrorCode(activity.activityStatus),
                 reason: String(summaryText).slice(0, 400),
               },
             }
           : {}),
+        ...(meta !== undefined ? { meta } : {}),
       },
       { surfaceOp: 'append' },
     );
     entry.completed = true;
+    settledTools.add(activity.id);
     const allSettled = [...activeTools.values()].every((item) => item.completed);
     if (allSettled) {
       closeStep(false);
     }
+  };
+
+  const recordTodos = (entries) => {
+    const todos = normalizeTodos(entries);
+    if (todos.length === 0 && lastTodosJson === null) return;
+    const json = JSON.stringify(todos);
+    if (json === lastTodosJson) return;
+    lastTodosJson = json;
+    if (!stepOpen) openStep();
+    session.append('todo/write', { todos });
+  };
+
+  const recordRetry = (info) => {
+    if (!info || typeof info !== 'object') return;
+    if (!stepOpen) openStep();
+    const nextAttempt = activeRetry && activeRetry.step === stepNumber ? activeRetry.retry + 1 : 1;
+    const retryId = activeRetry && activeRetry.step === stepNumber
+      ? activeRetry.retryId
+      : `ext_retry_${turn}_${stepNumber}`;
+    const maxRetries = Number.isSafeInteger(info.maxRetries) && info.maxRetries >= nextAttempt
+      ? info.maxRetries
+      : Math.max(nextAttempt, 3);
+    const delayMs = Number.isSafeInteger(info.delayMs) && info.delayMs >= 0
+      ? Math.min(info.delayMs, 2_147_483_647)
+      : 0;
+    const message = String(info.message || info.error || 'External provider retry');
+    const code = typeof info.code === 'string' && info.code ? info.code : 'EXTERNAL_RETRY';
+    const failure = {
+      message,
+      code,
+      ...(Number.isSafeInteger(info.status) && info.status >= 100 && info.status <= 599 ? { status: info.status } : {}),
+    };
+    session.append('llm/retry', {
+      retryId,
+      turn,
+      step: stepNumber,
+      provider: selection.provider,
+      mode: 'normal',
+      policyKey: 'external',
+      retry: nextAttempt,
+      maxRetries,
+      delayMs,
+      failure,
+    });
+    activeRetry = { retryId, step: stepNumber, retry: nextAttempt, started: false };
   };
 
   try {
@@ -850,34 +991,63 @@ export async function executeExternalCliTurn(params) {
             return;
           }
           case 'reasoning_delta': {
-            if (typeof event.text === 'string' && event.text) {
-              hasAssistantOutput = true;
-              pushStreamText('reasoning', event.text);
+            if (typeof event.text !== 'string' || !event.text) return;
+            hasAssistantOutput = true;
+            if (event.itemId) {
+              const key = `reasoning:${event.itemId}`;
+              const prev = textAccumulatorByItem.get(key) || '';
+              if (event.replace) {
+                if (event.text === prev) return;
+                const delta = event.text.startsWith(prev) ? event.text.slice(prev.length) : event.text;
+                textAccumulatorByItem.set(key, event.text);
+                pushStreamText('reasoning', delta);
+                return;
+              }
+              textAccumulatorByItem.set(key, prev + event.text);
             }
+            pushStreamText('reasoning', event.text);
             return;
           }
           case 'text_delta': {
             if (typeof event.text !== 'string' || !event.text) return;
             hasAssistantOutput = true;
             if (event.itemId) {
-              const prev = textAccumulatorByItem.get(event.itemId) || '';
+              const key = `text:${event.itemId}`;
+              const prev = textAccumulatorByItem.get(key) || '';
               if (event.replace) {
                 if (event.text === prev) return;
                 const delta = event.text.startsWith(prev)
                   ? event.text.slice(prev.length)
                   : `\n${event.text}`;
-                textAccumulatorByItem.set(event.itemId, event.text);
-                pushStreamText('text', delta);
+                textAccumulatorByItem.set(key, event.text);
+                pushStreamText('text', delta, event.phase);
                 return;
               }
-              textAccumulatorByItem.set(event.itemId, prev + event.text);
+              textAccumulatorByItem.set(key, prev + event.text);
             }
-            pushStreamText('text', event.text);
+            pushStreamText('text', event.text, event.phase);
             return;
           }
           case 'activity': {
             const activity = event.activity ?? event;
             if (!activity || !activity.id) return;
+            const planEntries =
+              Array.isArray(activity.todos) ? activity.todos
+                : activity.kind === 'plan'
+                  ? (activity.arguments?.todos ?? activity.arguments?.plan ?? activity.arguments?.entries)
+                  : undefined;
+            if (Array.isArray(planEntries)) {
+              recordTodos(planEntries);
+              if (activity.activityStatus === 'reported' && (planEntries.length > 0 || activity.kind === 'plan')) return;
+            }
+            if (activity.kind === 'compaction') return;
+            if (activity.activityStatus === 'reported') {
+              if (activeTools.has(activity.id)) return;
+              const detail = activity.detail || activity.text;
+              if (detail) pushStreamText('reasoning', `\n${detail}\n`);
+              return;
+            }
+            if (settledTools.has(activity.id)) return;
             if (activity.activityStatus === 'running') {
               recordToolStart(activity);
             } else if (
@@ -890,10 +1060,23 @@ export async function executeExternalCliTurn(params) {
             }
             return;
           }
+          case 'retry': {
+            recordRetry(event.retry ?? event);
+            return;
+          }
+          case 'finish': {
+            if (event.reason === 'max-tokens' || event.reason === 'max_tokens') {
+              stopReason = 'max-tokens';
+            }
+            return;
+          }
           case 'usage': {
             const usage = event.usage ?? event;
-            latestUsage = usage;
-            if (typeof usage.contextWindow === 'number') {
+            const counters = ['inputTokens', 'outputTokens', 'totalTokens', 'cacheReadTokens', 'cacheWriteTokens', 'reasoningTokens'];
+            for (const key of counters) {
+              if (Number.isSafeInteger(usage[key]) && usage[key] >= 0) (latestUsage ??= {})[key] = usage[key];
+            }
+            if (typeof usage.contextWindow === 'number' && usage.contextWindow > 0) {
               const prev = session.requestContext();
               if (!prev || prev.contextWindow !== usage.contextWindow) {
                 session.append('request/context', {
@@ -906,6 +1089,10 @@ export async function executeExternalCliTurn(params) {
             return;
           }
           case 'notice': {
+            if (event.kind === 'retry' && event.retry) {
+              recordRetry(event.retry);
+              return;
+            }
             const noticeText = typeof event.text === 'string' ? event.text : event.message;
             if (typeof noticeText === 'string' && noticeText) {
               pushStreamText('reasoning', noticeText);
@@ -1036,9 +1223,9 @@ export async function executeExternalCliTurn(params) {
       }
     }
 
-    if (activeStream || stepOpen) {
-      if (activeStream) {
-        commitAssistantStep({ interrupted: false });
+    if (activeStream || latestUsage || stepOpen) {
+      if (activeStream || latestUsage) {
+        commitAssistantStep({ interrupted: false, includeUsage: true, finishReason: stopReason });
       }
       if (stepOpen) {
         closeStep(false);
@@ -1050,14 +1237,14 @@ export async function executeExternalCliTurn(params) {
     }
 
     return {
-      turnEndReason: { kind: 'completed' },
+      turnEndReason: stopReason === 'max-tokens' ? { kind: 'max-tokens' } : { kind: 'completed' },
       requestHeaderLogged,
     };
   } catch (error) {
     turnClosed = true;
-    if (activeStream) {
+    if (activeStream || latestUsage) {
       try {
-        commitAssistantStep({ interrupted: signal.aborted });
+        commitAssistantStep({ interrupted: signal.aborted, includeUsage: true });
       } catch {
         if (activeStream && !activeStream.ended) activeStream.abandon();
       }

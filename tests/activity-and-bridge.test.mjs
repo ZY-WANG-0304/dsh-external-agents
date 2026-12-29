@@ -6214,3 +6214,73 @@ test('TurnInputItem CR edge cases: multi-message image renumbering, XML escaping
   assert.match(formatContextItemText(tricky), new RegExp(expectedAttr));
   assert.match(formatExternalContextText(tricky), new RegExp(expectedAttr));
 });
+
+test('external output projection (0.2.x): activity normalization, Claude single-block partial streaming, and retry/max-tokens', async () => {
+  const fc = codexActivity('item/completed', {
+    item: {
+      id: 'fc-1',
+      type: 'fileChange',
+      status: 'completed',
+      changes: [{ path: 'src/a.ts', kind: 'update', diff: '@@ -1 +1 @@\n-old\n+new\n' }],
+    },
+  });
+  assert.match(fc.detail, /\+new/);
+  assert.equal(fc.meta?.kind, 'file-change');
+
+  const plan = codexActivity('turn/plan/updated', {
+    plan: [
+      { status: 'completed', step: 'Step 1' },
+      { status: 'in_progress', step: 'Step 2' },
+    ],
+  });
+  assert.deepEqual(plan.todos, [
+    { content: 'Step 1', status: 'completed' },
+    { content: 'Step 2', status: 'in_progress' },
+  ]);
+
+  const acpUpdate = acpActivity({
+    sessionUpdate: 'tool_call_update',
+    toolCallId: 't-1',
+    content: [{ text: 'working...' }],
+  });
+  assert.equal(acpUpdate.activityStatus, 'running');
+
+  const root = mkdtempSync(join(tmpdir(), 'dsh-claude-stream-02x-'));
+  try {
+    const fakeClaude = join(root, 'claude');
+    writeFileSync(
+      fakeClaude,
+      `#!/usr/bin/env node
+const readline = require('node:readline');
+const rl = readline.createInterface({ input: process.stdin });
+rl.once('line', () => {
+  process.stdout.write(JSON.stringify({ type: 'system', subtype: 'api_retry', attempt: 1, max_retries: 3, error_status: 429, retry_delay_ms: 1500 }) + '\\n');
+  process.stdout.write(JSON.stringify({ type: 'stream_event', event: { type: 'message_start', message: { id: 'msg_1' } } }) + '\\n');
+  process.stdout.write(JSON.stringify({ type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: 'Think ' } } }) + '\\n');
+  process.stdout.write(JSON.stringify({ type: 'stream_event', event: { type: 'content_block_delta', index: 1, delta: { type: 'text_delta', text: 'Hello ' } } }) + '\\n');
+  process.stdout.write(JSON.stringify({ type: 'stream_event', event: { type: 'content_block_delta', index: 1, delta: { type: 'text_delta', text: 'world' } } }) + '\\n');
+  process.stdout.write(JSON.stringify({ type: 'stream_event', parent_tool_use_id: 'sub_1', event: { type: 'message_start', message: { id: 'sub_msg_1' } } }) + '\\n');
+  process.stdout.write(JSON.stringify({ type: 'stream_event', parent_tool_use_id: 'sub_1', event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'SUBAGENT_NOISE' } } }) + '\\n');
+  process.stdout.write(JSON.stringify({ type: 'stream_event', event: { type: 'message_stop' } }) + '\\n');
+  process.stdout.write(JSON.stringify({ type: 'assistant', message: { id: 'msg_1', model: 'sonnet', content: [{ type: 'thinking', thinking: 'Think ' }] } }) + '\\n');
+  process.stdout.write(JSON.stringify({ type: 'assistant', message: { id: 'msg_1', model: 'sonnet', content: [{ type: 'text', text: 'Hello world' }] } }) + '\\n');
+  process.stdout.write(JSON.stringify({ type: 'assistant', message: { id: 'msg_1', model: 'sonnet', content: [{ type: 'text', text: '!' }] } }) + '\\n');
+  process.stdout.write(JSON.stringify({ type: 'result', is_error: false, stop_reason: 'max_tokens', result: 'Hello world!', usage: { input_tokens: 10, output_tokens: 5 } }) + '\\n');
+});
+`,
+      { mode: 0o755 },
+    );
+    const driver = createClaudeDriver({ binaryPath: fakeClaude });
+    const events = [];
+    await driver.startTurn(
+      { cwd: root, permission: 'default', prompt: 'hi', signal: new AbortController().signal },
+      { emit: (ev) => events.push(ev), request: async () => ({ kind: 'approval', allow: true }) },
+    ).done;
+    assert.equal(events.filter((e) => e.type === 'text_delta').map((e) => e.text).join(''), 'Hello world!');
+    assert.equal(events.filter((e) => e.type === 'reasoning_delta').map((e) => e.text).join(''), 'Think ');
+    assert.equal(events.some((e) => e.type === 'retry' && e.status === 429 && e.attempt === 1), true);
+    assert.equal(events.some((e) => e.type === 'finish' && e.reason === 'max-tokens'), true);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

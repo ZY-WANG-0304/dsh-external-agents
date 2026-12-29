@@ -2756,3 +2756,95 @@ test('TurnInputItem end-to-end: pre-step context items, live steer items, and gl
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('External output projection end-to-end (0.2.x): parallel tools, todo/write, llm/retry, diff meta, max-tokens & strict V4 reload', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-ext-output-02x-'));
+  const sessionsDir = join(root, 'sessions');
+  const workspaceDir = join(root, 'workspace');
+  mkdirSync(sessionsDir, { recursive: true });
+  mkdirSync(workspaceDir, { recursive: true });
+
+  try {
+    const { ctx } = await bootTestHarness(workspaceDir, sessionsDir);
+    try {
+      const disposeDriver = ctx.externalAgents.registerDriver({
+        contractVersion: 1,
+        id: 'output-probe',
+        provider: { id: 'local-output-probe', displayName: 'Output Probe' },
+        capabilities: { permissions: ['default'], inputModalities: ['text'] },
+        isAvailable: () => true,
+        startTurn(_input, sink) {
+          sink.emit({ type: 'session_bound', sessionId: 'ext-out-1' });
+          sink.emit({
+            type: 'activity',
+            activity: { id: 'plan', kind: 'plan', toolName: 'plan', todos: [{ content: 'Inspect', status: 'in_progress' }], activityStatus: 'reported' },
+          });
+          sink.emit({ type: 'retry', attempt: 1, maxRetries: 3, status: 1, delayMs: 500, message: 'transient' });
+          sink.emit({ type: 'reasoning_delta', text: 'Pre-tool thought', itemId: 'r1' });
+          sink.emit({ type: 'text_delta', text: 'Pre-tool commentary', itemId: 'm1', phase: 'commentary' });
+          sink.emit({ type: 'activity', activity: { id: 't1', kind: 'file', toolName: 'codex_file_change', arguments: { paths: ['a.ts'] }, activityStatus: 'running' } });
+          sink.emit({ type: 'text_delta', text: 'mid commentary', itemId: 'm_mid', phase: 'commentary' });
+          sink.emit({ type: 'text_delta', text: 'mid final', itemId: 'm_mid2', phase: 'final' });
+          sink.emit({ type: 'activity', activity: { id: 't2', kind: 'command', toolName: 'codex_command', arguments: { command: 'deploy' }, activityStatus: 'running' } });
+          sink.emit({
+            type: 'activity',
+            activity: { id: 't1', activityStatus: 'completed', detail: '+new', meta: { kind: 'file-change', changes: [{ path: 'a.ts', diff: '+new' }] } },
+          });
+          sink.emit({ type: 'activity', activity: { id: 't2', activityStatus: 'declined', detail: 'User rejected approval', isError: true } });
+          sink.emit({ type: 'activity', activity: { id: 'cmp', kind: 'compaction', toolName: 'compaction', activityStatus: 'running' } });
+          sink.emit({ type: 'activity', activity: { id: 'cmp', kind: 'compaction', toolName: 'compaction', activityStatus: 'completed' } });
+          sink.emit({ type: 'activity', activity: { id: 'plan', kind: 'plan', toolName: 'plan', todos: [], activityStatus: 'reported' } });
+          sink.emit({ type: 'text_delta', text: 'Partial final answer...', itemId: 'm_end', phase: 'final' });
+          sink.emit({ type: 'usage', usage: { inputTokens: 100, outputTokens: 50, cacheReadTokens: 40, reasoningTokens: 10, totalTokens: 190 } });
+          sink.emit({ type: 'finish', reason: 'max-tokens' });
+          return { done: Promise.resolve() };
+        },
+      });
+
+      const handle = await ctx.agents.create({
+        sessionId: SessionId('sess-output-02x'),
+        meta: { cwd: workspaceDir },
+        agentOptions: { provider: 'local-output-probe', model: 'default' },
+      });
+      const agent = handle.agent;
+      agent.followup(userTextMessage('Run output probe'));
+      await agent.whenIdle();
+      await ctx.sessions.flush(agent.session);
+
+      const events = agent.session.snapshotEvents();
+      const todos = events.filter((e) => e.type === 'todo/write').map((e) => e.data.todos);
+      assert.deepEqual(todos, [[{ content: 'Inspect', status: 'in_progress' }], []]);
+
+      const retryEv = events.find((e) => e.type === 'llm/retry');
+      assert.ok(retryEv);
+      assert.equal(retryEv.data.failure.status, undefined);
+      assert.ok(events.some((e) => e.type === 'llm/retry-started'));
+
+      assert.equal(events.some((e) => e.type === 'tool/call' && e.data.name === 'compaction'), false);
+
+      const toolResults = events.filter((e) => e.type === 'tool/result');
+      assert.equal(toolResults.find((e) => e.data.meta?.kind === 'file-change')?.data.meta.changes[0].path, 'a.ts');
+      assert.equal(toolResults.find((e) => e.data.error?.code === 'EXTERNAL_TOOL_DECLINED') !== undefined, true);
+
+      const turnEnd = events.find((e) => e.type === 'turn/end');
+      assert.deepEqual(turnEnd?.data.reason, { kind: 'max-tokens' });
+
+      const lastAssistant = events.findLast((e) => e.type === 'assistant/message');
+      assert.equal(lastAssistant?.data.usage?.reasoningTokens, 10);
+      assert.equal(lastAssistant?.data.usage?.cacheReadTokens, 40);
+
+      // Reload persisted JSONL session through strict V4 reader
+      await handle.dispose();
+      const persisted = await ctx.sessionPersistence.open(SessionId('sess-output-02x'), { mode: 'read' });
+      const reloaded = await persisted.read();
+      await persisted.close();
+      assert.equal(reloaded.events.length, events.length);
+
+      disposeDriver();
+    } finally {
+      await ctx.fiber.dispose();
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

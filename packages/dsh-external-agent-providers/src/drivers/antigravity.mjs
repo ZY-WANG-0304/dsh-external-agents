@@ -524,11 +524,29 @@ export function createAntigravityDriver(options = {}) {
           sessionId,
           prompt: promptBlocks,
         });
+        if (result?.usage) {
+          const { inputTokens, outputTokens, totalTokens, cachedReadTokens, cachedWriteTokens, reasoningTokens } = result.usage;
+          sink.emit({
+            type: 'usage',
+            usage: {
+              ...(Number.isSafeInteger(inputTokens) && inputTokens >= 0 ? { inputTokens } : {}),
+              ...(Number.isSafeInteger(outputTokens) && outputTokens >= 0 ? { outputTokens } : {}),
+              ...(Number.isSafeInteger(totalTokens) && totalTokens >= 0 ? { totalTokens } : {}),
+              ...(Number.isSafeInteger(cachedReadTokens) && cachedReadTokens >= 0 ? { cacheReadTokens: cachedReadTokens } : {}),
+              ...(Number.isSafeInteger(cachedWriteTokens) && cachedWriteTokens >= 0 ? { cacheWriteTokens: cachedWriteTokens } : {}),
+              ...(Number.isSafeInteger(reasoningTokens) && reasoningTokens >= 0 ? { reasoningTokens } : {}),
+            },
+          });
+        }
         if (result?.stopReason === 'cancelled') {
           throw new DOMException('Antigravity cancelled turn', 'AbortError');
         }
-        if (result?.stopReason && result.stopReason !== 'end_turn') {
-          throw new Error(`Antigravity stopped early: ${result.stopReason}`);
+        if (result?.stopReason === 'max_tokens') {
+          sink.emit({ type: 'finish', reason: 'max-tokens' });
+        } else if (result?.stopReason && result.stopReason !== 'end_turn') {
+          const err = new Error(`Antigravity stopped early: ${result.stopReason}`);
+          err.code = `ACP_${String(result.stopReason).toUpperCase()}`;
+          throw err;
         }
         proc.complete();
       })();
