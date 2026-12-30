@@ -4,6 +4,8 @@ Entry bundle for DeepSeek Harness (DSH) enabling locally installed **Codex (`cod
 
 ## Compatibility
 
+This preview targets DSH `0.4.1-alpha.1`. The table and installation example below refer to stable releases.
+
 | DSH | Plugin version | npm tag |
 | --- | --- | --- |
 | 0.4.x from 0.4.0-rc.1 | `0.4.0` | `latest` |

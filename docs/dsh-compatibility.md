@@ -2,7 +2,11 @@
 
 先按[三方比对流程](development.md#review-an-agent-loop-upgrade)审查变更。即使合并没有冲突，也要分别检查官方包的改动和合并后保留的定制改动。不要为了让检查通过而替换上游原始基线。
 
-当前基线为 DSH 0.4.0-rc.1。下文较早的审查记录对应 0.3 系列。
+当前分支以 DSH `0.4.1-alpha.1` 为基线。DSH 0.4.0 用户请使用主线发布包。
+
+- `inbox` 保留实时输入的恢复位置。新增的 `admitting` 投影按消息 ID 记录待确认输入和最近 16 条确认或取消结果。
+- 外部步骤在同一批次内先写入 `user/message`，再按需写入 `request/context`，避免首轮和切换模型时误取消已接收的输入。
+- 工厂生命周期与上游 Cordis 对齐，使用 `isLive` 和 `assertLive()`。插件及导入临时服务通过 `ctx.use()` 挂载。
 
 ```sh
 DSH_MODULES_DIR=/absolute/path/to/target/node_modules \

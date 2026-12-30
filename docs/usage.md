@@ -4,6 +4,8 @@
 
 ## Install the bundle
 
+For this branch’s DSH `0.4.1-alpha.1` build, follow the [local profile setup](development.md#local-development--testing). The commands below install the stable release.
+
 ### Prerequisites
 - **DeepSeek Harness** `>=0.4.0-rc.1 <0.5.0-0` (Node.js `^24.22.3 || >=26.13.1`)
 - For session import, install Git for automatic worktree detection.

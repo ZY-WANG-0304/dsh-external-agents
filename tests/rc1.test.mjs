@@ -286,6 +286,35 @@ test('external admission: changed plan queues steer and rejects stale approval',
   assert.deepEqual(calls, [['A', false], ['B', true]]);
 });
 
+test('external admission: remove, requeue and live ACK settle the same RPC exactly once', async t => {
+  const ready = Promise.withResolvers(), done = Promise.withResolvers(), offered = Promise.withResolvers();
+  const { ctx, agent } = await harness(t, () => {
+    ready.resolve();
+    return { done: done.promise, steer() { offered.resolve(); return true; } };
+  });
+  const view = () => ctx.sessionProjections.stateOf(agent.session, 'admitting').view;
+  const message = createUserMessage({ source: { kind: 'user', rpcId: 'rpc-live' },
+    content: [{ type: 'text', text: 'live' }] });
+  const settlements = () => view().settled.filter(entry => entry.id === message.id);
+  agent.followup(user('first'));
+  await ready.promise;
+  try {
+    agent.followup(message);
+    agent.inbox.remove(message.id);
+    assert.deepEqual(settlements().map(entry => entry.outcome), ['canceled']);
+    agent.steer(message);
+    assert.deepEqual(settlements(), []);
+    await offered.promise;
+  } finally {
+    done.resolve();
+  }
+  await agent.whenIdle();
+  const event = agent.session.snapshotEvents().find(e => e.type === 'user/message' && e.data.id === message.id);
+  assert.ok(event);
+  assert.deepEqual(view().admitting, []);
+  assert.deepEqual(settlements(), [{ id: message.id, rpcId: 'rpc-live', outcome: 'committed', seq: event.seq }]);
+});
+
 test('external admission: ordered attachment references, atomic admission and image-only live input', async t => {
   const calls = [];
   const ready = Promise.withResolvers();

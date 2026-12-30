@@ -85,7 +85,7 @@ function serializeArguments(value) {
  * @param {number | undefined} contextWindow
  */
 function externalRequestEnvelope(session, selection, requestHeaderLogged, contextWindow) {
-  const entries = [];
+  let headerEntry;
   const config = {
     provider: selection.provider,
     model: selection.model,
@@ -94,16 +94,16 @@ function externalRequestEnvelope(session, selection, requestHeaderLogged, contex
   const header = canonicalHeader({ config });
   const baseline = session.requestHeader();
   if (!requestHeaderLogged) {
-    entries.push(['request/header', {
+    headerEntry = ['request/header', {
       header,
       reason: baseline === undefined ? 'initial' : 'resume',
-    }]);
+    }];
   } else if (baseline === undefined || !headerEquals(baseline, header)) {
-    entries.push(['request/header', {
+    headerEntry = ['request/header', {
       header,
       reason: 'change',
       startsSeries: true,
-    }]);
+    }];
   }
 
   const requestContext = {
@@ -117,9 +117,9 @@ function externalRequestEnvelope(session, selection, requestHeaderLogged, contex
     previousContext?.model !== requestContext.model ||
     previousContext?.contextWindow !== requestContext.contextWindow
   ) {
-    entries.push(['request/context', requestContext]);
+    return { headerEntry, contextEntry: ['request/context', requestContext] };
   }
-  return entries;
+  return { headerEntry };
 }
 
 export function sessionProjection(params, host, resolvedModel) {
@@ -150,14 +150,15 @@ export function sessionProjection(params, host, resolvedModel) {
 
   const openStep = (messages = []) => {
     if (stepOpen) return;
-    const entries = [
-      ['step/start', { turn, step: stepNumber }],
-      ...externalRequestEnvelope(session, selection, requestHeaderLogged, contextWindow),
-    ];
+    const { headerEntry, contextEntry } = externalRequestEnvelope(session, selection, requestHeaderLogged, contextWindow);
+    const entries = [['step/start', { turn, step: stepNumber }]];
+    if (headerEntry) entries.push(headerEntry);
     if (session.surface.nodes.length === 0) {
       entries.push(['system/message', { turn, step: stepNumber, message: createSystemMessage('') }, { surfaceOp: 'append' }]);
     }
     for (const message of messages) entries.push(['user/message', message, { surfaceOp: 'append' }]);
+    // The admitting projection cancels any uncommitted inputs at request/context.
+    if (contextEntry) entries.push(contextEntry);
     session.append(entries);
     requestHeaderLogged = true;
     onStepChange(stepNumber);
