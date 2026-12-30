@@ -1,6 +1,11 @@
 // Only send(..., next-step, wakeup) is eligible. The weak tag carries no
 // ordering or ownership: replacements and injected context stay in the Inbox.
-export function liveSteering(host, handle, signal, admissionSignal, eligibleNow, extract) {
+// Non-user messages (async notices, relays, scheduled triggers) stay queued
+// until turn end unless the driver declares `safeNoticeSteer: true`, preserving
+// strict FIFO order (a queued non-live head blocks later human steers until
+// the turn finishes or the head is discarded).
+export function liveSteering(host, handle, signal, admissionSignal, eligibleNow, extract, options = {}) {
+  const safeNoticeSteer = Boolean(options?.safeNoticeSteer);
   const eligible = new WeakSet();
   let accepting = true;
   let closed = false;
@@ -72,6 +77,8 @@ export function liveSteering(host, handle, signal, admissionSignal, eligibleNow,
 
   return {
     offer(message) {
+      const isHuman = message?.source == null || message.source.kind === 'user';
+      if (!isHuman && !safeNoticeSteer) return;
       eligible.add(message);
       schedule();
     },
