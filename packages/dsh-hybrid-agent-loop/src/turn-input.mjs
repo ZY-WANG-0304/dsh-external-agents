@@ -401,84 +401,55 @@ function renumberImagePlaceholders(text, offset, count) {
  * @returns {{ prompt: string; attachments: Array<{ path: string; mediaType?: string; name?: string }> }}
  */
 export function renderDefaultTurnPrompt(items) {
-  const leadSections = [];
-  const contextSections = [];
-  const userEntries = [];
+  const sections = [];
   const attachments = [];
   let hasUser = false;
   let hasRetry = false;
   let hasActionableNotice = false;
-
+  let inUserBlock = false;
+  // Snapshots describe the whole turn. Only actionable notices and relays
+  // share the FIFO with user messages. Number attachments in rendered order.
+  const preamble = [];
+  const messages = [];
   for (const item of items || []) {
-    if (!item || typeof item !== 'object') continue;
-    if (item.kind === 'context') {
-      const tag = classifyContextTag(item);
-      if (tag === 'dsh-notice' || tag === 'dsh-relay') hasActionableNotice = true;
-      const itemAttachments = Array.isArray(item.attachments) ? item.attachments : [];
-      const offset = attachments.length;
-      if (itemAttachments.length > 0) attachments.push(...itemAttachments);
-      const renumberedText = renumberImagePlaceholders(item.text, offset, itemAttachments.length);
-      const formatted = formatContextItemText({ ...item, text: renumberedText });
-      if (formatted) contextSections.push(formatted);
+    if (!item) continue;
+    const passive = item.kind === 'context' && classifyContextTag(item) === 'dsh-context';
+    if (passive || item.kind === 'prefix' || item.kind === 'handoff') preamble.push(item);
+    else messages.push(item);
+  }
+  const hasText = messages.some(item => item.kind === 'user' && item.text?.trim());
+  for (const item of [...preamble, ...messages]) {
+    if (item.kind === 'retry') {
+      hasRetry = true;
       continue;
     }
     if (item.kind === 'prefix' || item.kind === 'handoff') {
-      if (typeof item.text === 'string' && item.text) leadSections.push(item.text);
+      if (item.text) sections.push(item.text);
+      inUserBlock = false;
       continue;
     }
-    if (item.kind === 'user') {
-      hasUser = true;
-      const itemAttachments = Array.isArray(item.attachments) ? item.attachments : [];
-      const offset = attachments.length;
-      if (itemAttachments.length > 0) attachments.push(...itemAttachments);
-      const renumberedText = renumberImagePlaceholders(item.text || '', offset, itemAttachments.length);
-      userEntries.push({ text: renumberedText, offset, imageCount: itemAttachments.length });
+    if (item.kind !== 'context' && item.kind !== 'user') continue;
+    const images = Array.isArray(item.attachments) ? item.attachments : [];
+    const offset = attachments.length;
+    attachments.push(...images);
+    const text = renumberImagePlaceholders(item.text || '', offset, images.length);
+    if (item.kind === 'context') {
+      const tag = classifyContextTag(item);
+      if (tag === 'dsh-notice' || tag === 'dsh-relay') hasActionableNotice = true;
+      const formatted = formatContextItemText({ ...item, text });
+      if (formatted) sections.push(formatted);
+      inUserBlock = false;
       continue;
     }
-    if (item.kind === 'retry') {
-      hasRetry = true;
-    }
+    hasUser = true;
+    if (!hasText) continue;
+    const body = text || images.map((_, i) => `[Image ${offset + i + 1}]`).join('\n\n');
+    if (!body) continue;
+    sections.push(!inUserBlock && sections.length ? `Current user request:\n${body}` : body);
+    inUserBlock = true;
   }
-
-  const preamble = [...leadSections, ...contextSections];
-  const hasAnyUserText = userEntries.some(entry => entry.text.trim().length > 0);
-  const userParts = [];
-  if (hasAnyUserText) {
-    for (const entry of userEntries) {
-      if (entry.text) {
-        userParts.push(entry.text);
-      } else if (entry.imageCount > 0) {
-        for (let i = 1; i <= entry.imageCount; i += 1) {
-          userParts.push(`[Image ${entry.offset + i}]`);
-        }
-      }
-    }
-  }
-  const userText = userParts.join('\n\n');
-
-  let prompt;
-  if (hasUser) {
-    if (userText) {
-      prompt =
-        preamble.length > 0
-          ? `${preamble.join('\n\n')}\n\nCurrent user request:\n${userText}`
-          : userText;
-    } else {
-      prompt = preamble.length > 0 ? preamble.join('\n\n') : '';
-    }
-  } else if (preamble.length > 0) {
-    if (hasRetry) {
-      prompt = `${preamble.join('\n\n')}\n\nContinue.`;
-    } else if (hasActionableNotice) {
-      prompt = `${preamble.join('\n\n')}\n\nRespond to the host notification or relay above.`;
-    } else {
-      prompt = preamble.join('\n\n');
-    }
-  } else if (hasRetry) {
-    prompt = 'Continue.';
-  } else {
-    prompt = '';
-  }
-
+  if (!hasUser && hasRetry) sections.push('Continue.');
+  else if (!hasUser && hasActionableNotice && sections.length) sections.push('Respond to the host notification or relay above.');
+  const prompt = sections.join('\n\n');
   return { prompt, attachments };
 }

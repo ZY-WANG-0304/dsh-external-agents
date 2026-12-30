@@ -458,11 +458,12 @@ export function sessionProjection(params, host, resolvedModel) {
   };
 
 
-  const recordBackgroundTask = (eventType, task) => {
+  const startedTasks = new Map();
+  const recordBackgroundTask = (eventType, task, bindingId) => {
     const taskId = typeof task?.taskId === 'string' ? task.taskId.trim() : '';
     if (!taskId) return;
     const engine = params.expectedDriver?.id || selection.provider;
-    const externalId = readCliBinding(session, engine)?.externalSessionId;
+    const externalId = bindingId === undefined ? readCliBinding(session, engine)?.externalSessionId : bindingId || undefined;
     const prev = readLatestTaskRecord(session, engine, taskId, externalId);
     if (prev && prev.status !== 'running') return;
     const status =
@@ -492,6 +493,9 @@ export function sessionProjection(params, host, resolvedModel) {
     };
     const driver = params.expectedDriver;
     if (externalId) record.externalSessionId = externalId;
+    const key = JSON.stringify([externalId, taskId]);
+    if (eventType === 'task_started' && !prev) startedTasks.set(key, record);
+    if (eventType === 'task_notification') startedTasks.delete(key);
     saveBackgroundTaskRecord(session, record);
     params.ctx?.get?.('externalAgents')?.mirrorBackgroundTask?.({
       sessionId: session.id,
@@ -528,6 +532,11 @@ export function sessionProjection(params, host, resolvedModel) {
       };
     },
     fail(usage, interrupted) {
+      // A cancelled foreground sink cannot accept the driver's final lost event.
+      for (const task of startedTasks.values()) {
+        recordBackgroundTask('task_notification', { taskId: task.taskId, status: 'lost',
+          summary: 'Foreground turn ended; termination unconfirmed' }, task.externalSessionId);
+      }
       if (activeStream || usage) {
         try {
           commitAssistantStep({ usage, interrupted, failed: true });

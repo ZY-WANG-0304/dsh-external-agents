@@ -52,6 +52,7 @@ export function createHostJobsMirror(deps) {
   const settleEntry = (key, entry, outcome, suppressHostDelivery = true) => {
     if (entry.settled) return;
     entry.settled = true;
+    clearTimeout(entry.teardownTimer);
     entries.delete(key);
     try {
       // Attach a live waiter right before resolving `done` so `dsh-jobs` sets
@@ -89,13 +90,28 @@ export function createHostJobsMirror(deps) {
           return {
             cancel(reason) {
               if (entry.settled) return;
-              if (!onCancel) throw new Error('This driver cannot stop external tasks');
+              // LocalJobs awaits done before agent/disposed. Only teardown
+              // may abandon an unconfirmed stop, never an ordinary kill.
+              const teardown = reason === 'owner disposed' || reason === 'jobs service disposed';
+              const abandon = () => {
+                if (entry.settled) return;
+                settleEntry(key, entry, { status: 'failed', detail: 'Teardown; termination unconfirmed' });
+              };
+              if (teardown) entry.teardownTimer ??= setTimeout(abandon, 3000);
               // jobs.kill marks the job stopping. Only the CLI terminal event
               // or teardown may settle it, never a successful stdin write.
-              const request = onCancel(reason);
-              if (request === false) throw new Error('External task stop declined');
+              let request;
+              try {
+                if (!onCancel) throw new Error('This driver cannot stop external tasks');
+                request = onCancel(reason);
+                if (request === false) throw new Error('External task stop declined');
+              } catch (error) {
+                if (teardown) return abandon();
+                throw error;
+              }
               const reportFailure = error => {
                 if (entry.settled) return;
+                if (teardown) return abandon();
                 warn?.('External task stop failed', error);
                 entry.handle?.updateProgress?.('Stop failed; termination unconfirmed');
               };

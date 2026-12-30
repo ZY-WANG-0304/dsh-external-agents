@@ -2146,3 +2146,54 @@ for (const mode of ['archive', 'rebind', 'decline']) {
     }
   });
 }
+
+for (const mode of ['abort', 'unload', 'early', 'invalid', 'refused', 'unresponsive']) {
+  test('background lifecycle ' + mode, { timeout: 8000 }, async t => {
+    const { default: LocalJobs } = await import('@deepseek-ai/dsh-jobs-local');
+    const { collectActiveBackgroundTasks } = await import('../packages/dsh-hybrid-agent-loop/src/history.mjs');
+    const { ctx, agent, handle } = await harness(t, () => assert.fail('unexpected route'));
+    await ctx.plugin(LocalJobs, {});
+    ctx.jobs.attachController('test');
+    let emit;
+    const started = Promise.withResolvers();
+    const unregister = ctx.externalAgents.registerDriver({
+      contractVersion: 1, id: 'worker', provider: { id: 'worker', displayName: 'Worker' },
+      capabilities: { backgroundEvents: true, resume: true },
+      subscribeBackgroundEvents(id, callback) { emit = callback; },
+      cancelBackgroundTask() { return mode === 'unresponsive' ? new Promise(() => {}) : Promise.resolve(false); },
+      startTurn(input, sink) {
+        const start = { type: 'task_started', taskId: 'X', description: 'probe' };
+        if (mode === 'early') sink.emit(start);
+        sink.emit({ type: 'session_bound', sessionId: 'A' });
+        if (mode !== 'early') sink.emit(start);
+        if (mode === 'invalid') sink.emit({ type: 'task_updated', taskId: 'X', status: 'completed' });
+        started.resolve();
+        return { done: mode === 'abort' ? new Promise(resolve => input.signal.addEventListener('abort', resolve)) : Promise.resolve() };
+      },
+    });
+    agent.model.select({ provider: 'worker', model: 'default' });
+    agent.followup(user('go'));
+    await started.promise;
+    if (mode === 'abort') agent.cancel({ kind: 'user' });
+    await agent.whenIdle();
+    const [job] = ctx.jobs.list(agent.id);
+    if (mode === 'refused' || mode === 'unresponsive') {
+      ctx.jobs.kill(job.id, agent.id);
+      assert.equal(ctx.jobs.get(job.id, agent.id).status, 'stopping');
+      await handle.dispose();
+      assert.equal(ctx.externalAgents.hostJobsMirror.activeCount, 0);
+      assert.equal(collectActiveBackgroundTasks(agent.session).length, 0);
+      return;
+    }
+    if (mode === 'unload') unregister();
+    const completed = mode === 'invalid' || mode === 'early';
+    if (completed) {
+      assert.equal(emit({ type: 'task_updated', taskId: 'X', status: 'completed' }), false);
+      ctx.provide('workspaceRegistry', { archivedSessionIds: [agent.id] });
+      emit({ type: 'task_notification', taskId: 'X', status: 'completed' });
+    }
+    await tick();
+    assert.equal(collectActiveBackgroundTasks(agent.session).length, 0);
+    assert.deepEqual(ctx.jobs.list(agent.id).map(j => j.status), [completed ? 'completed' : 'failed']);
+  });
+}

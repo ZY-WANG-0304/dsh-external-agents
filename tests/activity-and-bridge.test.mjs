@@ -6732,12 +6732,17 @@ for (const create of [createCodexDriver, createClaudeDriver]) {
         send({ type: 'result', subtype: 'success', result: 'ok' });
       }
       if (msg.request?.subtype === 'stop_task' && msg.request.task_id === 'worker') {
+        if (!globalThis.declined) {
+          globalThis.declined = true;
+          return send({ type: 'control_response', response: { request_id: msg.request_id, subtype: 'error', error: 'refused' } });
+        }
         send({ type: 'system', session_id: 'current', subtype: 'task_notification', task_id: 'worker', status: 'stopped' });
       }
     });
     await done;
     assert.equal(events.filter(e => e.type === 'task_started').length, 1);
     assert.equal(await driver.cancelBackgroundTask('foreign', 'worker'), false);
+    if (create === createClaudeDriver) assert.equal(await driver.cancelBackgroundTask('current', 'worker'), false);
     assert.equal(await driver.cancelBackgroundTask('current', 'worker'), true);
     const event = await terminal.promise;
     assert.equal(event.taskId, 'worker');
@@ -6813,3 +6818,31 @@ test('disconnected CLI reports lost ownership, without claiming the task stopped
   proc.reject(new Error('connection lost'));
   assert.equal((await terminal.promise).status, 'lost');
 });
+
+test('legacy prompt preserves interleaved notices and user input', async () => {
+  const { renderDefaultTurnPrompt } = await import('../packages/dsh-hybrid-agent-loop/src/turn-input.mjs');
+  const notice = text => ({ kind: 'context', source: 'schedule', form: 'notice', text });
+  const { prompt } = renderDefaultTurnPrompt([notice('N111'), { kind: 'user', text: 'U222' }, notice('N333')]);
+  assert.match(prompt, /N111.*U222.*N333/s);
+});
+
+for (const input of [{ externalSessionId: 'S' }, { forkFromSessionId: 'P' }]) {
+  test('Claude ignores empty historical result before prompt admission ' + Object.keys(input)[0], async t => {
+    const { done, events } = mappingProbe(t, createClaudeDriver, (msg, send) => {
+      if (msg.request?.subtype === 'initialize') {
+        globalThis.cb = msg.request.hooks.UserPromptSubmit[0].hookCallbackIds[0];
+        send({ type: 'control_response', response: { request_id: msg.request_id, subtype: 'success' } });
+      }
+      if (msg.type === 'user') {
+        send({ type: 'result', session_id: 'S', subtype: 'success', is_error: false, num_turns: 0, result: '' });
+        send({ type: 'control_request', request_id: 'current', request: { subtype: 'hook_callback',
+          callback_id: globalThis.cb, input: { hook_event_name: 'UserPromptSubmit' } } });
+      }
+      if (msg.response?.request_id === 'current' && !msg.response.response.decision) {
+        send({ type: 'result', session_id: 'S', subtype: 'success', num_turns: 1, result: 'accepted' });
+      }
+    }, input);
+    await done;
+    assert.deepEqual(events.filter(e => e.type === 'text_delta').map(e => e.text), ['accepted']);
+  });
+}

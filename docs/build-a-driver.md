@@ -380,9 +380,13 @@ Emit structured events as the CLI streams output:
 | `task_updated` | `{ type: 'task_updated', taskId: string, description?: string, status?: 'running', awaited?: boolean, detail?: string }` | Update progress metadata for a running background task without polluting reasoning text. |
 | `task_notification` | `{ type: 'task_notification', taskId: string, kind?: 'shell' \| 'agent' \| 'monitor' \| 'other', description?: string, status: 'completed' \| 'failed' \| 'killed' \| 'interrupted' \| 'lost', awaited?: boolean, summary?: string }` | Settle a background task to a terminal state so it is removed from `<active-background-tasks>` handoff lists. |
 
+Emit `session_bound` before starting cross-turn work. Early events are buffered until binding or turn completion. Only `task_notification` can carry terminal status. Foreground cancellation and driver removal retire unresolved tasks as `lost`.
+
 Task identity includes the host session, driver, external session and task ID. Archived sessions still accept terminal events for tracked jobs without scheduling a reply. A replacement binding retires the previous subscription. Use `lost` when the connection or binding disappears without proof of termination. The host marks the mirror failed and the external process may still be running.
 
-Return `false` synchronously to decline a stop before LocalJobs enters `stopping`. A later asynchronous refusal can only update progress while awaiting terminal confirmation. Codex limits each background lookup and interrupt RPC to five seconds and reports lost ownership after five consecutive unavailable detached polls.
+Return `false` synchronously to decline a stop before LocalJobs enters `stopping`. A later asynchronous refusal updates progress while waiting for terminal confirmation. During owner or service teardown only, the mirror fails unresolved jobs after at most three seconds. Claude stop requests wait up to five seconds for a matching control reply or task termination. Codex limits each background lookup and interrupt RPC to five seconds and reports lost ownership after five consecutive unavailable detached polls.
+
+The default text renderer keeps passive context in the preamble and preserves FIFO across user messages, notices and relays.
 
 Claude Code registers a `UserPromptSubmit` callback on the launched stream-json connection only. It accepts the initial prompt and blocks subsequent autonomous prompts while still consuming task events. No user or project settings are written for this hook. Shutdown allows three seconds for SIGTERM cleanup before forced termination. A hard crash can leave child processes alive.
 

@@ -812,7 +812,7 @@ export class ExternalAgentsService extends Service {
     });
     ctx.on('agent/disposed', ({ agent }) => {
       if (agent?.id) {
-        this.backgroundEvents.disposeSession(agent.id);
+        this.backgroundEvents.disposeSession(agent.id, agent.session);
         this.hostJobsMirror.disposeSession(agent.id);
       }
     });

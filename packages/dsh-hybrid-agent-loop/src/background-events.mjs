@@ -114,6 +114,20 @@ export function createBackgroundEventHub(deps) {
     safeDispose(existing.dispose, warn);
   };
 
+  const retire = (key, entry, reason, { notifyMirror, session = getAgent(entry.sessionId)?.session } = {}) => {
+    unsubscribeKey(key);
+    const { sessionId, engine, externalSessionId } = entry;
+    if (!session) return;
+    for (const task of collectActiveBackgroundTasks(session, { bootId })) {
+      if (task.engine !== engine || task.externalSessionId !== externalSessionId) continue;
+      const record = { ...task, bootId, status: 'lost', summary: reason + '; termination unconfirmed' };
+      saveTaskRecord(session, record);
+      if (notifyMirror) {
+        onTaskEvent?.({ sessionId, engine, task: record, eventType: 'task_notification', externalSessionId });
+      }
+    }
+  };
+
   const handleEvent = (key, expectedSessionId, driver, expectedExternalSessionId, event) => {
     const currentSub = subscriptions.get(key);
     if (!currentSub || currentSub.externalSessionId !== expectedExternalSessionId) return false;
@@ -239,17 +253,7 @@ export function createBackgroundEventHub(deps) {
       const existing = subscriptions.get(key);
       if (existing) {
         if (existing.externalSessionId === externalSessionId) return true;
-        unsubscribeKey(key);
-        // The old transport can no longer confirm completion. Close only its
-        // records and mirrors, without waking the replacement binding.
-        const session = getAgent(sessionId)?.session;
-        for (const task of collectActiveBackgroundTasks(session, { bootId })) {
-          if (task.engine !== driver.id || task.externalSessionId !== existing.externalSessionId) continue;
-          const record = { ...task, bootId, status: 'lost', summary: 'External session replaced; termination unconfirmed' };
-          saveTaskRecord(session, record);
-          onTaskEvent?.({ sessionId, engine: driver.id, task: record, eventType: 'task_notification',
-            driver, externalSessionId: existing.externalSessionId });
-        }
+        retire(key, existing, 'External session replaced', { notifyMirror: true });
       }
       const entry = {
         sessionId,
@@ -275,20 +279,20 @@ export function createBackgroundEventHub(deps) {
       }
     },
 
-    disposeSession(sessionId) {
+    disposeSession(sessionId, session) {
       for (const [key, entry] of [...subscriptions.entries()]) {
-        if (entry.sessionId === sessionId) unsubscribeKey(key);
+        if (entry.sessionId === sessionId) retire(key, entry, 'Session disposed', { session });
       }
     },
 
     disposeDriver(engine) {
       for (const [key, entry] of [...subscriptions.entries()]) {
-        if (entry.engine === engine) unsubscribeKey(key);
+        if (entry.engine === engine) retire(key, entry, 'Driver unregistered');
       }
     },
 
     disposeAll() {
-      for (const key of [...subscriptions.keys()]) unsubscribeKey(key);
+      for (const [key, entry] of [...subscriptions]) retire(key, entry, 'Service disposed');
     },
 
     get activeCount() {

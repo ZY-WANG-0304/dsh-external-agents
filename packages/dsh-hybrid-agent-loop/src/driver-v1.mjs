@@ -76,7 +76,7 @@ export function validateBackgroundTaskEvent(event) {
   if (event.type === 'task_notification') {
     assert.ok(['completed', 'failed', 'killed', 'interrupted', 'lost'].includes(task.status), 'task.status');
   } else if (task.status !== undefined) {
-    assert.ok(['running', 'completed', 'failed', 'killed', 'interrupted'].includes(task.status), 'task.status');
+    assert.equal(task.status, 'running', 'task.status');
   }
   if (task.detail !== undefined) assert.equal(typeof task.detail, 'string', 'task.detail');
   if (task.summary !== undefined) assert.equal(typeof task.summary, 'string', 'task.summary');

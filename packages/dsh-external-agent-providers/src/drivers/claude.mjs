@@ -444,9 +444,29 @@ export function createClaudeDriver(options = {}) {
       const initId = randomUUID();
       let initialized = false;
       let promptSeen = false;
-      const tasks = background.turn(sink, taskId => proc.writeLine({
-        type: 'control_request', request_id: randomUUID(), request: { subtype: 'stop_task', task_id: taskId },
-      }));
+      const stops = new Map();
+      const tasks = background.turn(sink, taskId => {
+        const requestId = randomUUID();
+        if (!proc.writeLine({ type: 'control_request', request_id: requestId,
+          request: { subtype: 'stop_task', task_id: taskId } })) return false;
+        return new Promise(resolve => {
+          const timer = setTimeout(() => finish(false), 5000);
+          const finish = accepted => {
+            clearTimeout(timer);
+            stops.delete(requestId);
+            resolve(accepted);
+          };
+          stops.set(requestId, { taskId, finish });
+        });
+      });
+      const emitTask = event => {
+        if (event.type === 'task_notification') {
+          for (const pending of stops.values()) {
+            if (pending.taskId === event.taskId) pending.finish(true);
+          }
+        }
+        tasks.emit(event);
+      };
       try {
         if (input.skills?.length) skillHome = createClaudeSkillHome(input.skills, { ...process.env, ...input.env });
         proc = spawnJsonLineProcess({
@@ -459,6 +479,10 @@ export function createClaudeDriver(options = {}) {
           onMessage: async (msg, helpers) => {
             // The callback belongs to this stdio connection only. It must be
             // answered even after the foreground sink has closed.
+            if (msg.type === 'control_response' && stops.has(msg.response?.request_id)) {
+              stops.get(msg.response.request_id).finish(msg.response.subtype === 'success');
+              return;
+            }
             if (msg.type === 'control_response' && msg.response?.request_id === initId) {
               if (msg.response.subtype !== 'success') throw new Error('Claude hook initialization failed');
               initialized = true;
@@ -476,12 +500,17 @@ export function createClaudeDriver(options = {}) {
               return;
             }
             // Resume can replay old task notifications and results before initialization.
-            if (!initialized && input.externalSessionId &&
-                (msg.type === 'result' || claudeBackgroundTaskEvent(msg))) return;
+            if (!promptSeen && (input.externalSessionId || input.forkFromSessionId)) {
+              // A historical empty result can follow initialize success but
+              // precede the current UserPromptSubmit. Never swallow errors.
+              if (msg.type === 'result' && msg.subtype === 'success' && !msg.is_error &&
+                  msg.num_turns === 0 && !msg.result) return;
+              if (!initialized && claudeBackgroundTaskEvent(msg)) return;
+            }
             if (tasks.id && msg.session_id && msg.session_id !== tasks.id) return;
             if (tasks.detached) {
               const event = claudeBackgroundTaskEvent(msg);
-              if (event) tasks.emit(event);
+              if (event) emitTask(event);
               return;
             }
             if (typeof msg.session_id === 'string' && msg.session_id) {
@@ -628,7 +657,7 @@ export function createClaudeDriver(options = {}) {
 
             const bgTaskEvent = claudeBackgroundTaskEvent(msg);
             if (bgTaskEvent) {
-              tasks.emit(bgTaskEvent);
+              emitTask(bgTaskEvent);
             }
 
             if (msg.type === 'assistant' && msg.message) {
@@ -708,7 +737,10 @@ export function createClaudeDriver(options = {}) {
       }));
 
       return {
-        done: tasks.watch(proc, cleanupMcpFile),
+        done: tasks.watch(proc, () => {
+          for (const pending of stops.values()) pending.finish(false);
+          cleanupMcpFile();
+        }),
       };
     },
   };
