@@ -6,9 +6,9 @@ Entry bundle for DeepSeek Harness (DSH) enabling locally installed **Codex (`cod
 
 | DSH | Plugin version | npm tag |
 | --- | --- | --- |
-| 0.4.x from 0.4.0-rc.1 | `0.4.0-rc.2` | `next` |
-| 0.3.x from 0.3.0-rc.1 | `0.3.0` | `latest` |
-| 0.2.x from 0.2.2-rc.3 | `0.2.3` | `legacy` |
+| 0.4.x from 0.4.0-rc.1 | `0.4.0` | `latest` |
+| 0.3.x from 0.3.0-rc.1 | `0.3.1` | `legacy-0.3` |
+| 0.2.x from 0.2.2-rc.3 | `0.2.4` | `legacy` |
 
 ## Included Plugins
 
@@ -24,12 +24,12 @@ For per-turn Shadow Git checkpoints and conversation/code rewind, install the st
 
 ## Usage
 
-When DSH supplies the runtime dependencies, install with `npm install --ignore-scripts --save-exact dsh-external-agents@0.4.0-rc.2`. For DSH 0.4.x, add `dsh-external-agents` to your DSH profile dependencies and `dsh.profile.bundles`:
+When DSH supplies the runtime dependencies, install with `npm install --ignore-scripts --save-exact dsh-external-agents@0.4.0`. For DSH 0.4.x, add `dsh-external-agents` to your DSH profile dependencies and `dsh.profile.bundles`:
 
 ```json
 {
   "dependencies": {
-    "dsh-external-agents": "0.4.0-rc.2"
+    "dsh-external-agents": "0.4.0"
   },
   "dsh": {
     "profile": {

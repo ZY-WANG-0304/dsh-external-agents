@@ -11,12 +11,12 @@
 
 ### Install into a DSH Profile
 
-Install `dsh-external-agents@0.4.0-rc.2` from the Plugins view, or pin the release candidate in your profile’s `package.json`. For a local checkout, follow the [development setup](development.md).
+Install `dsh-external-agents@0.4.0` from the Plugins view, or pin the release in your profile’s `package.json`. For a local checkout, follow the [development setup](development.md).
 
 ```json
 {
   "dependencies": {
-    "dsh-external-agents": "0.4.0-rc.2"
+    "dsh-external-agents": "0.4.0"
   },
   "dsh": {
     "profile": {
