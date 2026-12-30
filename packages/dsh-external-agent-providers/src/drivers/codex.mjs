@@ -3,6 +3,7 @@
  * Zero `@deepseek-ai/*` imports.
  */
 
+import { backgroundSessions } from './background.mjs';
 import { createSkillRoot, removeSkillRoot, spawnWithSkillRoot } from '../skill-delivery.mjs';
 import { spawn } from 'node:child_process';
 import { requireForkChild } from './fork.mjs';
@@ -12,7 +13,6 @@ import { delimiter, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { extractTextResult, formatPlanLines, normalizePlanTodos, normalizeStatus } from '../activity.mjs';
 import {
-  SKIPPED_EXTERNAL_CONTEXT_SOURCES,
   formatExternalContextText,
 } from '../turn-input-format.mjs';
 import {
@@ -91,7 +91,6 @@ function buildCodexInputFromItems(items) {
   for (const item of items) {
     if (!item || typeof item !== 'object') continue;
     if (item.kind === 'context') {
-      if (SKIPPED_EXTERNAL_CONTEXT_SOURCES.has(item.source)) continue;
       const formatted = formatExternalContextText(item);
       if (formatted || item.attachments?.length) {
         blocks.push(...buildCodexInput(formatted, item.attachments || []));
@@ -239,6 +238,7 @@ function probeCodexModels(resolveBinary, onUpdate, onDone) {
  * @param {{ binaryPath?: string }} [options]
  */
 export function createCodexDriver(options = {}) {
+  const background = backgroundSessions();
   let configuredBinaryPath = typeof options.binaryPath === 'string' ? options.binaryPath.trim() : '';
   const resolveBinary = () => findBinaryExecutable('codex', configuredBinaryPath || undefined);
 
@@ -253,7 +253,9 @@ export function createCodexDriver(options = {}) {
       shortLabel: 'Codex',
       iconKey: 'codex',
     },
+    ...background.api,
     capabilities: {
+      backgroundEvents: true,
       resume: true,
       fork: true,
       forkAtTurn: true,
@@ -348,8 +350,22 @@ export function createCodexDriver(options = {}) {
         const expected = activeTurnId || attempt?.announced;
         return (!params.threadId || params.threadId === activeThreadId) && (!expected || !turnId || turnId === expected);
       };
+      const latest = async threadId => (await proc.rpc('thread/turns/list', { threadId, limit: 1 }, undefined, 5000)).data?.[0];
+      const tasks = background.turn(sink, async threadId => {
+        const turn = await latest(threadId);
+        if (!tasks.tasks.has(threadId) || !turn?.id || turn.status !== 'inProgress') return false;
+        await proc.rpc('turn/interrupt', { threadId, turnId: turn.id }, undefined, 5000);
+        return true;
+      });
       const deliver = ({ method, params = {} }) => {
         if (!attempt || input.signal?.aborted || !matches(params)) return;
+        const bgTaskEvent = codexBackgroundTaskEvent(method, params);
+        if (bgTaskEvent && bgTaskEvent.taskId !== activeThreadId) tasks.emit(bgTaskEvent);
+        if (method === 'item/completed' && params.item?.type === 'collabAgentToolCall') {
+          for (const [id, state] of Object.entries(params.item.agentsStates ?? {})) {
+            if (tasks.tasks.has(id)) settleChild(tasks, id, state.status, state.message);
+          }
+        }
         const activity = codexActivity(method, params);
         if (activity) sink.emit({ type: 'activity', activity });
         if (method === 'thread/tokenUsage/updated') return reportUsage(params);
@@ -391,7 +407,7 @@ export function createCodexDriver(options = {}) {
             }
             throw err;
           }
-          proc.complete();
+          tasks.finish(proc);
         }
       };
 
@@ -413,6 +429,10 @@ export function createCodexDriver(options = {}) {
         signal: input.signal,
         onMessage: async (msg, helpers, owner) => {
           const params = msg.params || {};
+          if (msg.id === undefined && msg.method === 'turn/completed' && tasks.tasks.has(params.threadId)) {
+            settleChild(tasks, params.threadId, params.turn?.status);
+            return;
+          }
           const turnId = params.turnId ?? params.turn?.id;
           if (!owner && inherited && turnId && msg.id === undefined && (!params.threadId ||
             params.threadId === (activeThreadId || input.externalSessionId || input.forkFromSessionId))) replayed.add(turnId);
@@ -573,6 +593,7 @@ export function createCodexDriver(options = {}) {
         if (inherited) {
           for (const turn of thread.thread.turns ?? []) if (turn?.id) replayed.add(turn.id);
         }
+        tasks.id = activeThreadId;
         sink.emit({ type: 'session_bound', sessionId: activeThreadId });
         const hasStructuredItems = Array.isArray(input.items) && input.items.length > 0;
         const turnInput = hasStructuredItems
@@ -628,7 +649,28 @@ export function createCodexDriver(options = {}) {
         for (const notification of early) deliver(notification);
       })();
 
-      const done = Promise.all([bootTurn, proc.done]).then(() => undefined).finally(() => removeSkillRoot(skillRoot));
+      // Child notifications may not be subscribed on the parent connection.
+      let polling = false;
+      const misses = new Map();
+      const timer = setInterval(async () => {
+        if (polling || !tasks.tasks.size) return;
+        polling = true;
+        try {
+          await Promise.all([...tasks.tasks].map(async id => {
+            const turn = await latest(id).catch(() => null);
+            if (!tasks.tasks.has(id)) return;
+            if (turn) {
+              misses.delete(id);
+              settleChild(tasks, id, turn.status);
+            } else if (tasks.detached) {
+              misses.set(id, (misses.get(id) ?? 0) + 1);
+              if (misses.get(id) >= 5) tasks.emit({ type: 'task_notification', taskId: id, status: 'lost', summary: 'Child turn unavailable' });
+            }
+          }));
+        } finally { polling = false; }
+      }, 3000);
+      proc.done.then(() => clearInterval(timer), () => clearInterval(timer));
+      const done = Promise.all([bootTurn, tasks.watch(proc)]).then(() => undefined).finally(() => removeSkillRoot(skillRoot));
       bootTurn.catch((err) => proc.fail(err));
 
       return {
@@ -789,4 +831,21 @@ export function codexActivity(method, params) {
     default:
       return undefined;
   }
+}
+
+// Codex app-server exposes child threads through collabAgentToolCall.
+// A unifiedExec processId alone does not mean a command is detached.
+export function codexBackgroundTaskEvent(method, { item, threadId } = {}) {
+  if (method !== 'item/completed' || item?.type !== 'collabAgentToolCall' ||
+      item.tool !== 'spawnAgent' || item.status !== 'completed' ||
+      !threadId || item.senderThreadId !== threadId) return;
+  const taskId = item.receiverThreadIds?.[0];
+  if (!taskId || taskId === threadId) return;
+  return { type: 'task_started', taskId, kind: 'agent', description: item.prompt || taskId };
+}
+
+function settleChild(tasks, taskId, state, summary) {
+  const status = { completed: 'completed', failed: 'failed', errored: 'failed',
+    interrupted: 'interrupted', shutdown: 'killed', notFound: 'interrupted' }[state];
+  if (status) tasks.emit({ type: 'task_notification', taskId, status, ...(summary ? { summary } : {}) });
 }

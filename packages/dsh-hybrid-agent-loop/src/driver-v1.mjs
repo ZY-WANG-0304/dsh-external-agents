@@ -35,7 +35,7 @@ export function assertValidDriver(driver) {
   if (!capabilities || typeof capabilities !== 'object' || Array.isArray(capabilities)) {
     throw new TypeError('externalAgents.registerDriver: capabilities must be an object');
   }
-  for (const key of ['resume', 'fork', 'forkAtTurn', 'steer', 'mcpServers', 'skills', 'reasoningEffort', 'systemPromptAppend']) {
+  for (const key of ['resume', 'fork', 'forkAtTurn', 'steer', 'safeNoticeSteer', 'backgroundEvents', 'mcpServers', 'skills', 'reasoningEffort', 'systemPromptAppend']) {
     if (capabilities[key] !== undefined && typeof capabilities[key] !== 'boolean') {
       throw new TypeError(`externalAgents.registerDriver: capabilities.${key} must be boolean`);
     }
@@ -43,12 +43,43 @@ export function assertValidDriver(driver) {
   if (capabilities.forkAtTurn && !capabilities.fork) {
     throw new TypeError('externalAgents.registerDriver: capabilities.forkAtTurn requires fork');
   }
+  if (capabilities.backgroundEvents && typeof driver.subscribeBackgroundEvents !== 'function') {
+    throw new TypeError('externalAgents.registerDriver: capabilities.backgroundEvents requires subscribeBackgroundEvents(externalSessionId, onEvent)');
+  }
   for (const [key, allowed] of Object.entries({ permissions: ['readOnly', 'default', 'full'], inputModalities: ['text', 'image'] })) {
     const values = capabilities[key];
     if (values !== undefined && (!Array.isArray(values) || !values.length || !values.every(value => allowed.includes(value)))) {
       throw new TypeError(`externalAgents.registerDriver: capabilities.${key} must be a nonempty array of ${allowed.join(', ')}`);
     }
   }
+}
+
+export function validateBackgroundTaskEvent(event) {
+  assert.ok(event && typeof event === 'object', 'background task event must be an object');
+  assert.ok(
+    event.type === 'task_started' || event.type === 'task_updated' || event.type === 'task_notification',
+    'background task event.type',
+  );
+  const task = event.task ?? event;
+  assert.match(task.taskId, /\S/, 'taskId');
+  if (task.kind !== undefined) {
+    assert.ok(['shell', 'agent', 'monitor', 'other'].includes(task.kind), 'task.kind');
+  }
+  if (event.type === 'task_started') {
+    assert.equal(typeof task.description, 'string', 'task.description');
+  } else if (task.description !== undefined) {
+    assert.equal(typeof task.description, 'string', 'task.description');
+  }
+  if (task.awaited !== undefined) {
+    assert.equal(typeof task.awaited, 'boolean', 'task.awaited');
+  }
+  if (event.type === 'task_notification') {
+    assert.ok(['completed', 'failed', 'killed', 'interrupted', 'lost'].includes(task.status), 'task.status');
+  } else if (task.status !== undefined) {
+    assert.equal(task.status, 'running', 'task.status');
+  }
+  if (task.detail !== undefined) assert.equal(typeof task.detail, 'string', 'task.detail');
+  if (task.summary !== undefined) assert.equal(typeof task.summary, 'string', 'task.summary');
 }
 
 function checkEvent(event) {
@@ -89,6 +120,9 @@ function checkEvent(event) {
   }
   if (event.type === 'finish') {
     assert.ok(event.reason === 'stop' || event.reason === 'max-tokens' || event.reason === 'max_tokens', 'finish.reason');
+  }
+  if (event.type === 'task_started' || event.type === 'task_updated' || event.type === 'task_notification') {
+    validateBackgroundTaskEvent(event);
   }
   if (event.type === 'usage') {
     const usage = event.usage ?? event;
