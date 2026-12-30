@@ -6691,6 +6691,12 @@ test('Phase 2: HostJobsMirror bridges protocol task_* events to optional ctx.job
   });
   assert.equal(mirror.activeCount, 0);
   assert.deepEqual(await startedJobs[1].hooks.done, { status: 'killed', detail: 'killed' });
+
+  mirror.observe({ sessionId: 's1', engine: 'claude', eventType: 'task_started',
+    task: { taskId: 'declined' }, onCancel: () => false });
+  assert.throws(() => startedJobs[2].hooks.cancel(), /declined/);
+  mirror.disposeAll();
+  assert.equal((await startedJobs[2].hooks.done).status, 'failed');
 });
 
 for (const create of [createCodexDriver, createClaudeDriver]) {
@@ -6716,6 +6722,11 @@ for (const create of [createCodexDriver, createClaudeDriver]) {
         reply({});
         send({ method: 'turn/completed', params: { threadId: 'worker', turn: { id: 'child', status: 'interrupted' } } });
       }
+      if (msg.request?.subtype === 'initialize') {
+        send({ type: 'control_response', response: { request_id: msg.request_id, subtype: 'success' } });
+        send({ type: 'control_request', request_id: 'first', request: { subtype: 'hook_callback',
+          callback_id: msg.request.hooks.UserPromptSubmit[0].hookCallbackIds[0], input: { hook_event_name: 'UserPromptSubmit' } } });
+      }
       if (msg.type === 'user') {
         send({ type: 'system', session_id: 'current', subtype: 'task_started', task_id: 'worker', description: 'check' });
         send({ type: 'result', subtype: 'success', result: 'ok' });
@@ -6733,3 +6744,72 @@ for (const create of [createCodexDriver, createClaudeDriver]) {
     assert.ok(['killed', 'interrupted'].includes(event.status));
   });
 }
+
+test('Claude registers a process-local hook, blocks detached prompts and keeps terminal delivery', {timeout:4000}, async t => {
+  const terminal = Promise.withResolvers();
+  const { done } = mappingProbe(t, opts => {
+    const driver = createClaudeDriver(opts);
+    t.after(driver.subscribeBackgroundEvents('S', e => terminal.resolve(e)));
+    return driver;
+  }, (msg, send) => {
+    const hook = id => send({ type: 'control_request', request_id: id,
+      request: { subtype: 'hook_callback', callback_id: globalThis.cb, input: { hook_event_name: 'UserPromptSubmit' } } });
+    if (msg.request?.subtype === 'initialize') {
+      const rule = msg.request.hooks.UserPromptSubmit[0];
+      if (rule.onFailure !== 'block') process.exit(2);
+      globalThis.cb = rule.hookCallbackIds[0];
+      send({ type: 'control_response', response: { request_id: msg.request_id, subtype: 'success' } });
+    }
+    if (msg.type === 'user') {
+      if (!globalThis.cb) process.exit(3);
+      hook('initial');
+    }
+    if (msg.response?.request_id === 'initial' && !msg.response.response.decision) {
+      send({ type: 'system', subtype: 'task_started', task_id: 'T', session_id: 'S' });
+      send({ type: 'result', subtype: 'success' });
+      hook('auto');
+    }
+    if (msg.response?.request_id === 'auto' && msg.response.response.decision === 'block') {
+      send({ type: 'system', subtype: 'task_notification', task_id: 'T', status: 'completed' });
+    }
+  });
+  await done;
+  assert.equal((await terminal.promise).status, 'completed');
+});
+
+test('handoff bounds active tasks even without history', async () => {
+  const { BG_TASK_RECORD_TYPE, CURRENT_PROCESS_BOOT_ID } = await import('../packages/dsh-hybrid-agent-loop/src/history.mjs');
+  const session = { snapshotEvents: () => Array.from({length:30}, (_, seq) => ({
+    seq, type: BG_TASK_RECORD_TYPE, data: { engine:'worker', taskId:String(seq), bootId:CURRENT_PROCESS_BOOT_ID,
+      status:'running', description:'x'.repeat(160), detail:'y'.repeat(120) },
+  })) };
+  assert.equal(buildBudgetedHandoff(session, { maxChars: 0 }).text, '');
+  const result = buildBudgetedHandoff(session, { maxTokens: 512 });
+  assert.ok(result.text.length <= result.charBudget);
+  assert.match(result.text, /omitted/);
+});
+
+test('background RPC timeout leaves foreground transport available', async t => {
+  const { spawnJsonLineProcess } = await import('../packages/dsh-external-agent-providers/src/runtime-kit.mjs');
+  const proc = spawnJsonLineProcess({ binary: process.execPath, args: ['-e', 'process.stdin.resume()'], onMessage() {} });
+  t.after(() => proc.complete());
+  await assert.rejects(proc.rpc('thread/turns/list', {}, undefined, 40), /timed out/);
+  assert.equal(proc.writeLine({ type: 'user' }), true);
+});
+
+test('disconnected CLI reports lost ownership, without claiming the task stopped', async () => {
+  const { backgroundSessions } = await import('../packages/dsh-external-agent-providers/src/drivers/background.mjs');
+  const sessions = backgroundSessions();
+  const terminal = Promise.withResolvers();
+  sessions.api.subscribeBackgroundEvents('S', terminal.resolve);
+  const owner = sessions.turn({ emit() {} });
+  owner.id = 'S';
+  const proc = { ...Promise.withResolvers(), detachTurn() {}, complete() {} };
+  proc.done = proc.promise;
+  const done = owner.watch(proc);
+  owner.emit({ type: 'task_started', taskId: 'T' });
+  owner.finish(proc);
+  await done;
+  proc.reject(new Error('connection lost'));
+  assert.equal((await terminal.promise).status, 'lost');
+});

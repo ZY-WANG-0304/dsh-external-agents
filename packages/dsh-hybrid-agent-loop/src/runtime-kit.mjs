@@ -171,21 +171,36 @@ export function spawnJsonLineProcess(options) {
     if (signal) signal.removeEventListener('abort', onAbort);
     lines.close();
     closeTransport(cause);
-    stopProcess(child);
+    if (!options.gracefulStopMs || child.exitCode !== null || child.signalCode) {
+      stopProcess(child);
+      return;
+    }
+    // Claude owns background shells in separate process groups. Let its
+    // SIGTERM handler stop them before escalating an unresponsive CLI.
+    return new Promise(resolve => {
+      const timer = setTimeout(() => {
+        stopProcess(child);
+        resolve();
+      }, options.gracefulStopMs);
+      child.once('exit', () => { clearTimeout(timer); resolve(); });
+      child.kill('SIGTERM');
+    });
   };
 
   const complete = () => {
     if (settled) return;
     settled = true;
-    cleanup();
-    resolveDone();
+    const closing = cleanup();
+    if (closing) closing.then(resolveDone, rejectDone);
+    else resolveDone();
   };
 
   const fail = (error) => {
     if (settled) return;
     settled = true;
-    cleanup(error);
-    rejectDone(error);
+    const closing = cleanup(error);
+    if (closing) closing.then(() => rejectDone(error), rejectDone);
+    else rejectDone(error);
   };
 
   const writeLine = (value) => {
@@ -200,7 +215,7 @@ export function spawnJsonLineProcess(options) {
     return false;
   };
 
-  const rpc = (method, params, onReceived) =>
+  const rpc = (method, params, onReceived, timeoutMs) =>
     new Promise((resolve, reject) => {
       if (transportClosed) {
         reject(new Error('External CLI process is already closed'));
@@ -217,7 +232,11 @@ export function spawnJsonLineProcess(options) {
         }));
         return;
       }
-      armDeadline(entry);
+      if (timeoutMs) {
+        entry.timer = setTimeout(() => {
+          if (pending.delete(id)) reject(new Error(`Background RPC timed out: ${method}`));
+        }, timeoutMs);
+      } else armDeadline(entry);
     });
 
   const onAbort = () => {
@@ -312,7 +331,7 @@ export function spawnJsonLineProcess(options) {
         if (!control || !msg?.method || msg.id === undefined) return onMessage(msg, helpers, context);
         handlingRequest = true;
         for (const entry of pending.values()) {
-          if (!entry.timer) continue;
+          if (!entry.phase || !entry.timer) continue;
           clearTimeout(entry.timer);
           entry.remaining -= performance.now() - entry.started;
         }

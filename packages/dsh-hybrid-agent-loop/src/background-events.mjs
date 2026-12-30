@@ -16,13 +16,14 @@
  */
 
 import { validateBackgroundTaskEvent } from './driver-v1.mjs';
-import { BG_TASK_RECORD_TYPE, CURRENT_PROCESS_BOOT_ID } from './history.mjs';
+import { collectActiveBackgroundTasks, BG_TASK_RECORD_TYPE, CURRENT_PROCESS_BOOT_ID } from './history.mjs';
 
 const TERMINAL_TASK_STATUSES = Object.freeze(new Set([
   'completed',
   'failed',
   'killed',
   'interrupted',
+  'lost',
 ]));
 
 const MAX_SUMMARY_CHARS = 120;
@@ -33,7 +34,7 @@ function boundSummary(text) {
   return `${normalized.slice(0, MAX_SUMMARY_CHARS - 1)}…`;
 }
 
-export function readLatestTaskRecord(session, engine, taskId, bootId = CURRENT_PROCESS_BOOT_ID) {
+export function readLatestTaskRecord(session, engine, taskId, externalSessionId, bootId = CURRENT_PROCESS_BOOT_ID) {
   const events = session?.snapshotEvents?.() ?? [];
   let endSeedSeq = -1;
   for (let idx = events.length - 1; idx >= 0; idx -= 1) {
@@ -51,7 +52,7 @@ export function readLatestTaskRecord(session, engine, taskId, bootId = CURRENT_P
     if (event?.type !== BG_TASK_RECORD_TYPE) continue;
     const data = event.data;
     if (!data || typeof data !== 'object') continue;
-    if (data.bootId !== bootId || data.engine !== engine || data.taskId !== taskId) continue;
+    if (data.bootId !== bootId || data.engine !== engine || data.taskId !== taskId || data.externalSessionId !== externalSessionId) continue;
     latest = {
       ...latest,
       ...data,
@@ -129,10 +130,7 @@ export function createBackgroundEventHub(deps) {
       unsubscribeKey(key);
       return false;
     }
-    if (isArchived(expectedSessionId)) {
-      unsubscribeKey(key);
-      return false;
-    }
+    const archived = isArchived(expectedSessionId);
 
     const binding = readBinding(agent.session, driver.id);
     if (!binding || binding.inheritedFromFork || binding.externalSessionId !== expectedExternalSessionId) {
@@ -141,7 +139,12 @@ export function createBackgroundEventHub(deps) {
 
     const task = event.task ?? event;
     const taskId = String(task.taskId).trim();
-    const prev = readLatestTaskRecord(agent.session, driver.id, taskId, bootId);
+    const prev = readLatestTaskRecord(agent.session, driver.id, taskId, expectedExternalSessionId, bootId);
+    if (archived && (!prev || event.type !== 'task_notification')) {
+      if (!collectActiveBackgroundTasks(agent.session, { bootId }).some(t =>
+        t.engine === driver.id && t.externalSessionId === expectedExternalSessionId)) unsubscribeKey(key);
+      return false;
+    }
 
     // Prevent duplicate delivery if the task already settled (e.g. in-turn or earlier callback).
     if (prev && TERMINAL_TASK_STATUSES.has(prev.status)) {
@@ -165,6 +168,7 @@ export function createBackgroundEventHub(deps) {
 
     const record = {
       engine: driver.id,
+      externalSessionId: expectedExternalSessionId,
       taskId,
       kind,
       description,
@@ -188,6 +192,12 @@ export function createBackgroundEventHub(deps) {
       warn?.('Background task observer hook failed', error);
     }
 
+    // Archive suppresses delivery, not settlement: jobs must release their owner.
+    if (archived) {
+      if (!collectActiveBackgroundTasks(agent.session, { bootId }).some(t =>
+        t.engine === driver.id && t.externalSessionId === expectedExternalSessionId)) unsubscribeKey(key);
+      return false;
+    }
     if (event.type !== 'task_notification') {
       return true;
     }
@@ -230,6 +240,16 @@ export function createBackgroundEventHub(deps) {
       if (existing) {
         if (existing.externalSessionId === externalSessionId) return true;
         unsubscribeKey(key);
+        // The old transport can no longer confirm completion. Close only its
+        // records and mirrors, without waking the replacement binding.
+        const session = getAgent(sessionId)?.session;
+        for (const task of collectActiveBackgroundTasks(session, { bootId })) {
+          if (task.engine !== driver.id || task.externalSessionId !== existing.externalSessionId) continue;
+          const record = { ...task, bootId, status: 'lost', summary: 'External session replaced; termination unconfirmed' };
+          saveTaskRecord(session, record);
+          onTaskEvent?.({ sessionId, engine: driver.id, task: record, eventType: 'task_notification',
+            driver, externalSessionId: existing.externalSessionId });
+        }
       }
       const entry = {
         sessionId,

@@ -24,7 +24,7 @@ function mapTaskKindToJobKind(kind) {
 
 function mapTerminalStatus(status) {
   if (status === 'completed') return 'completed';
-  if (status === 'failed') return 'failed';
+  if (status === 'failed' || status === 'lost') return 'failed';
   return 'killed';
 }
 
@@ -92,9 +92,16 @@ export function createHostJobsMirror(deps) {
               if (!onCancel) throw new Error('This driver cannot stop external tasks');
               // jobs.kill marks the job stopping. Only the CLI terminal event
               // or teardown may settle it, never a successful stdin write.
-              Promise.resolve(onCancel(reason)).then(accepted => {
-                if (accepted === false && !entry.settled) warn?.('External task stop declined', task.taskId);
-              }).catch(error => warn?.('External task stop failed', error));
+              const request = onCancel(reason);
+              if (request === false) throw new Error('External task stop declined');
+              const reportFailure = error => {
+                if (entry.settled) return;
+                warn?.('External task stop failed', error);
+                entry.handle?.updateProgress?.('Stop failed; termination unconfirmed');
+              };
+              Promise.resolve(request).then(accepted => {
+                if (accepted === false) reportFailure('declined');
+              }, reportFailure);
             },
             done: deferred.promise,
           };
@@ -134,7 +141,7 @@ export function createHostJobsMirror(deps) {
       const taskId = typeof task?.taskId === 'string' ? task.taskId.trim() : '';
       if (!sessionId || !engine || !taskId) return false;
 
-      const key = `${sessionId}:${engine}:${taskId}`;
+      const key = JSON.stringify([sessionId, engine, task.externalSessionId, taskId]);
       let entry = entries.get(key);
 
       if (eventType === 'task_started') {
@@ -186,7 +193,7 @@ export function createHostJobsMirror(deps) {
     disposeSession(sessionId) {
       for (const [key, entry] of [...entries.entries()]) {
         if (entry.sessionId === sessionId) {
-          settleEntry(key, entry, { status: 'killed', detail: 'Session disposed' }, true);
+          settleEntry(key, entry, { status: 'failed', detail: 'Session disposed; termination unconfirmed' }, true);
         }
       }
     },
@@ -194,14 +201,14 @@ export function createHostJobsMirror(deps) {
     disposeDriver(engine) {
       for (const [key, entry] of [...entries.entries()]) {
         if (entry.engine === engine) {
-          settleEntry(key, entry, { status: 'killed', detail: 'Driver unregistered' }, true);
+          settleEntry(key, entry, { status: 'failed', detail: 'Driver unregistered; termination unconfirmed' }, true);
         }
       }
     },
 
     disposeAll() {
       for (const [key, entry] of [...entries.entries()]) {
-        settleEntry(key, entry, { status: 'killed', detail: 'Service disposed' }, true);
+        settleEntry(key, entry, { status: 'failed', detail: 'Service disposed; termination unconfirmed' }, true);
       }
     },
 

@@ -378,7 +378,13 @@ Emit structured events as the CLI streams output:
 | `notice` | `{ type: 'notice', text: string, phase?: 'preparation' }` | Show a progress notice. |
 | `task_started` | `{ type: 'task_started', taskId: string, kind?: 'shell' \| 'agent' \| 'monitor' \| 'other', description: string, awaited?: boolean }` | Record an external background task started during the turn. `awaited` distinguishes awaited work (`true`) from detached background processes (`false`, default) and is preserved across turn end. |
 | `task_updated` | `{ type: 'task_updated', taskId: string, description?: string, status?: 'running', awaited?: boolean, detail?: string }` | Update progress metadata for a running background task without polluting reasoning text. |
-| `task_notification` | `{ type: 'task_notification', taskId: string, kind?: 'shell' \| 'agent' \| 'monitor' \| 'other', description?: string, status: 'completed' \| 'failed' \| 'killed' \| 'interrupted', awaited?: boolean, summary?: string }` | Settle a background task to a terminal state so it is removed from `<active-background-tasks>` handoff lists. |
+| `task_notification` | `{ type: 'task_notification', taskId: string, kind?: 'shell' \| 'agent' \| 'monitor' \| 'other', description?: string, status: 'completed' \| 'failed' \| 'killed' \| 'interrupted' \| 'lost', awaited?: boolean, summary?: string }` | Settle a background task to a terminal state so it is removed from `<active-background-tasks>` handoff lists. |
+
+Task identity includes the host session, driver, external session and task ID. Archived sessions still accept terminal events for tracked jobs without scheduling a reply. A replacement binding retires the previous subscription. Use `lost` when the connection or binding disappears without proof of termination. The host marks the mirror failed and the external process may still be running.
+
+Return `false` synchronously to decline a stop before LocalJobs enters `stopping`. A later asynchronous refusal can only update progress while awaiting terminal confirmation. Codex limits each background lookup and interrupt RPC to five seconds and reports lost ownership after five consecutive unavailable detached polls.
+
+Claude Code registers a `UserPromptSubmit` callback on the launched stream-json connection only. It accepts the initial prompt and blocks subsequent autonomous prompts while still consuming task events. No user or project settings are written for this hook. Shutdown allows three seconds for SIGTERM cleanup before forced termination. A hard crash can leave child processes alive.
 
 Session, turn and activity IDs must be nonblank strings. Invalid IDs are ignored.
 Activity IDs must be unique within an invocation. The first terminal event

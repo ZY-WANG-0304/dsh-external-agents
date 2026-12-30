@@ -440,6 +440,10 @@ export function createClaudeDriver(options = {}) {
       };
 
       let proc;
+      const hookId = randomUUID();
+      const initId = randomUUID();
+      let initialized = false;
+      let promptSeen = false;
       const tasks = background.turn(sink, taskId => proc.writeLine({
         type: 'control_request', request_id: randomUUID(), request: { subtype: 'stop_task', task_id: taskId },
       }));
@@ -451,7 +455,29 @@ export function createClaudeDriver(options = {}) {
           cwd: input.cwd,
           env: skillHome ? { ...input.env, CLAUDE_CONFIG_DIR: skillHome } : input.env,
           signal: input.signal,
+          gracefulStopMs: 3000,
           onMessage: async (msg, helpers) => {
+            // The callback belongs to this stdio connection only. It must be
+            // answered even after the foreground sink has closed.
+            if (msg.type === 'control_response' && msg.response?.request_id === initId) {
+              if (msg.response.subtype !== 'success') throw new Error('Claude hook initialization failed');
+              initialized = true;
+              return;
+            }
+            if (msg.type === 'control_request' && msg.request?.subtype === 'hook_callback' &&
+                msg.request.callback_id === hookId) {
+              const allow = initialized && !promptSeen && !tasks.detached &&
+                msg.request.input?.hook_event_name === 'UserPromptSubmit';
+              if (allow) promptSeen = true;
+              helpers.writeLine({ type: 'control_response', response: {
+                subtype: 'success', request_id: msg.request_id,
+                response: allow ? {} : { decision: 'block', reason: 'Host owns follow-up scheduling' },
+              } });
+              return;
+            }
+            // Resume can replay old task notifications and results before initialization.
+            if (!initialized && input.externalSessionId &&
+                (msg.type === 'result' || claudeBackgroundTaskEvent(msg))) return;
             if (tasks.id && msg.session_id && msg.session_id !== tasks.id) return;
             if (tasks.detached) {
               const event = claudeBackgroundTaskEvent(msg);
@@ -640,6 +666,7 @@ export function createClaudeDriver(options = {}) {
               if (isMaxTokens) {
                 sink.emit({ type: 'finish', reason: 'max-tokens' });
               }
+              if (tasks.tasks.size && !promptSeen) throw new Error('Claude background work requires an active prompt hook');
               tasks.finish(proc);
             }
           },
@@ -663,6 +690,11 @@ export function createClaudeDriver(options = {}) {
         return { done: proc.done.finally(cleanupMcpFile) };
       }
       const sent = proc.writeLine({
+        type: 'control_request', request_id: initId,
+        request: { subtype: 'initialize', hooks: {
+          UserPromptSubmit: [{ hookCallbackIds: [hookId], onFailure: 'block', timeout: 5 }],
+        } },
+      }) && proc.writeLine({
         type: 'user',
         message: {
           role: 'user',
@@ -676,7 +708,7 @@ export function createClaudeDriver(options = {}) {
       }));
 
       return {
-        done: tasks.watch(proc).finally(cleanupMcpFile),
+        done: tasks.watch(proc, cleanupMcpFile),
       };
     },
   };

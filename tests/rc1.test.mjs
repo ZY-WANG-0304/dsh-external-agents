@@ -2088,3 +2088,61 @@ test('background: native job stop targets the bound driver and one terminal call
   assert.equal(ctx.jobs.get(job.id, agent.id).status, 'killed');
   assert.equal(ctx.jobs.list(agent.id).length, 1);
 });
+
+for (const mode of ['archive', 'rebind', 'decline']) {
+  test(`background: native jobs survive ${mode} without false delivery`, async t => {
+    const { default: LocalJobs } = await import('@deepseek-ai/dsh-jobs-local');
+    const { ctx, agent } = await harness(t, () => assert.fail('unexpected route'));
+    await ctx.plugin(LocalJobs, {});
+    ctx.jobs.attachController('test');
+    const archivedSessionIds = [];
+    ctx.provide('workspaceRegistry', { archivedSessionIds });
+    const callbacks = new Map();
+    let calls = 0;
+    ctx.externalAgents.registerDriver({
+      contractVersion: 1, id: 'worker', provider: { id: 'worker', displayName: 'Worker' },
+      capabilities: { backgroundEvents: true, resume: true },
+      subscribeBackgroundEvents(id, callback) { callbacks.set(id, callback); },
+      cancelBackgroundTask() { return mode !== 'decline'; },
+      startTurn(input, sink) {
+        sink.emit({ type: 'session_bound', sessionId: ++calls === 1 ? 'A' : 'B' });
+        sink.emit({ type: 'task_started', taskId: 'one', description: 'worker' });
+        sink.emit({ type: 'text_delta', text: 'ok' });
+        return { done: Promise.resolve() };
+      },
+    });
+    agent.model.select({ provider: 'worker', model: 'default' });
+    agent.followup(user('go'));
+    await agent.whenIdle();
+    const [job] = ctx.jobs.list(agent.id);
+    const status = () => ctx.jobs.get(job.id, agent.id).status;
+    const terminal = { type: 'task_notification', taskId: 'one', status: 'killed' };
+    if (mode === 'rebind') {
+      agent.followup(user('switch'));
+      await agent.whenIdle();
+      assert.equal(callbacks.get('A')(terminal), false);
+      await tick();
+      assert.equal(status(), 'failed');
+      assert.equal(ctx.jobs.list(agent.id).filter(j => j.status === 'running').length, 1);
+      archivedSessionIds.push(agent.id);
+      callbacks.get('B')(terminal);
+      await tick();
+      assert.equal(ctx.jobs.list(agent.id).filter(j => j.status === 'killed').length, 1);
+      assert.equal(calls, 2);
+    } else {
+      if (mode === 'decline') {
+        assert.throws(() => ctx.jobs.kill(job.id, agent.id), /declined/);
+        assert.equal(status(), 'running');
+      }
+      archivedSessionIds.push(agent.id);
+      if (mode === 'archive') {
+        await ctx.parallel('workspace/session-stop', { sessionId: agent.id });
+        assert.equal(status(), 'stopping');
+      }
+      assert.equal(callbacks.get('A')(terminal), false);
+      await tick();
+      assert.equal(status(), 'killed');
+      assert.equal(calls, 1);
+    }
+  });
+}

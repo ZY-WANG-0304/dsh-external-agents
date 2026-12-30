@@ -462,7 +462,8 @@ export function sessionProjection(params, host, resolvedModel) {
     const taskId = typeof task?.taskId === 'string' ? task.taskId.trim() : '';
     if (!taskId) return;
     const engine = params.expectedDriver?.id || selection.provider;
-    const prev = readLatestTaskRecord(session, engine, taskId);
+    const externalId = readCliBinding(session, engine)?.externalSessionId;
+    const prev = readLatestTaskRecord(session, engine, taskId, externalId);
     if (prev && prev.status !== 'running') return;
     const status =
       eventType === 'task_notification'
@@ -490,7 +491,7 @@ export function sessionProjection(params, host, resolvedModel) {
       ...(summary ? { summary } : {}),
     };
     const driver = params.expectedDriver;
-    const externalId = readCliBinding(session, engine)?.externalSessionId;
+    if (externalId) record.externalSessionId = externalId;
     saveBackgroundTaskRecord(session, record);
     params.ctx?.get?.('externalAgents')?.mirrorBackgroundTask?.({
       sessionId: session.id,

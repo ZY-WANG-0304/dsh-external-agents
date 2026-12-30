@@ -170,7 +170,7 @@ export function collectActiveBackgroundTasks(session, options = {}) {
     const taskId = typeof data.taskId === 'string' ? data.taskId.trim() : '';
     if (!taskId) continue;
     const engine = typeof data.engine === 'string' && data.engine.trim() ? data.engine.trim() : 'external';
-    const key = `${engine}:${taskId}`;
+    const key = JSON.stringify([engine, data.externalSessionId, taskId]);
     const prev = tasks.get(key);
     if (prev && prev.status !== 'running') continue;
     const status = typeof data.status === 'string' ? data.status : (prev?.status ?? 'running');
@@ -179,6 +179,7 @@ export function collectActiveBackgroundTasks(session, options = {}) {
     const description = typeof data.description === 'string' ? data.description : (prev?.description ?? '');
     const detail = typeof data.detail === 'string' ? data.detail : prev?.detail;
     tasks.set(key, {
+      ...(data.externalSessionId ? { externalSessionId: data.externalSessionId } : {}),
       taskId,
       engine,
       kind,

@@ -14,7 +14,7 @@ export function backgroundSessions() {
           for (const owner of owners) if (owner.id === id && owner.detached) owner.close();
         };
       },
-      async cancelBackgroundTask(id, taskId) {
+      cancelBackgroundTask(id, taskId) {
         for (const owner of owners) {
           if (owner.id === id && owner.tasks.has(taskId)) return owner.stop(taskId);
         }
@@ -43,13 +43,14 @@ export function backgroundSessions() {
           proc.detachTurn();
           released.resolve();
         },
-        watch(proc) {
+        watch(proc, cleanup) {
           owner.close = proc.complete;
           owners.add(owner);
           const end = proc.done.finally(() => {
             owners.delete(owner);
+            cleanup?.();
             for (const taskId of owner.tasks) {
-              owner.emit({ type: 'task_notification', taskId, status: 'interrupted', summary: 'CLI connection closed' });
+              owner.emit({ type: 'task_notification', taskId, status: 'lost', summary: 'CLI connection closed; task termination unconfirmed' });
             }
           });
           return Promise.race([end, released.promise]);

@@ -350,11 +350,11 @@ export function createCodexDriver(options = {}) {
         const expected = activeTurnId || attempt?.announced;
         return (!params.threadId || params.threadId === activeThreadId) && (!expected || !turnId || turnId === expected);
       };
-      const latest = async threadId => (await proc.rpc('thread/turns/list', { threadId, limit: 1 })).data?.[0];
+      const latest = async threadId => (await proc.rpc('thread/turns/list', { threadId, limit: 1 }, undefined, 5000)).data?.[0];
       const tasks = background.turn(sink, async threadId => {
         const turn = await latest(threadId);
         if (!tasks.tasks.has(threadId) || !turn?.id || turn.status !== 'inProgress') return false;
-        await proc.rpc('turn/interrupt', { threadId, turnId: turn.id });
+        await proc.rpc('turn/interrupt', { threadId, turnId: turn.id }, undefined, 5000);
         return true;
       });
       const deliver = ({ method, params = {} }) => {
@@ -656,17 +656,17 @@ export function createCodexDriver(options = {}) {
         if (polling || !tasks.tasks.size) return;
         polling = true;
         try {
-          for (const id of tasks.tasks) {
+          await Promise.all([...tasks.tasks].map(async id => {
             const turn = await latest(id).catch(() => null);
-            if (!tasks.tasks.has(id)) continue;
+            if (!tasks.tasks.has(id)) return;
             if (turn) {
               misses.delete(id);
               settleChild(tasks, id, turn.status);
             } else if (tasks.detached) {
               misses.set(id, (misses.get(id) ?? 0) + 1);
-              if (misses.get(id) >= 5) settleChild(tasks, id, 'notFound', 'Child turn unavailable');
+              if (misses.get(id) >= 5) tasks.emit({ type: 'task_notification', taskId: id, status: 'lost', summary: 'Child turn unavailable' });
             }
-          }
+          }));
         } finally { polling = false; }
       }, 3000);
       proc.done.then(() => clearInterval(timer), () => clearInterval(timer));
