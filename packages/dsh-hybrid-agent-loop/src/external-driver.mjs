@@ -8,15 +8,24 @@ import { HISTORY_TOOL_NAME, buildBudgetedHandoff } from './handoff-budget.mjs';
 import { normalizeCapabilities } from './registry.mjs';
 import {
   assembleTurnInputItems,
+  filterTurnInputItems,
   mapMessagesToTurnItems,
   renderDefaultTurnPrompt,
 } from './turn-input.mjs';
 
-export { CLI_BINDING_RECORD_TYPE, readCliBinding } from './binding-store.mjs';
+export {
+  BG_TASK_RECORD_TYPE,
+  CLI_BINDING_RECORD_TYPE,
+  CURRENT_PROCESS_BOOT_ID,
+  collectActiveBackgroundTasks,
+  readCliBinding,
+} from './binding-store.mjs';
 export {
   KNOWN_CONTEXT_FORMS,
   assembleTurnInputItems,
+  classifyContextTag,
   extractContextMetadata,
+  filterTurnInputItems,
   formatContextItemText,
   mapMessagesToTurnItems,
   renderDefaultTurnPrompt,
@@ -231,9 +240,10 @@ function prepareInvocation(params, host) {
     );
   }
   const engine = driver.id;
+  const registered = externalAgents.captureDriverRegistration?.(driver) ?? (() => externalAgents.getDriverByProvider(selection.provider) === driver);
   const checkOwner = () => {
     externalAgents.checkHostWork?.(session.id, cwd);
-    if (externalAgents.getDriverByProvider(selection.provider) !== driver ||
+    if (!registered() || externalAgents.getDriverByProvider(selection.provider) !== driver ||
         (params.expectedDriver && !externalAgents.isExternalProvider(selection.provider))) {
       throw new Error('External driver changed during preparation');
     }
@@ -291,6 +301,12 @@ function prepareInvocation(params, host) {
     watermark: () => resolveBindingWatermarkSeq(session, existingBinding),
   });
   const historyEnd = latestSessionSeq(session);
+  let activeFilterOptions = {
+    skipPlanMode: true,
+    skipBaselineInstructions: true,
+    skipSkillCatalog: false,
+    skipHostOnlySources: true,
+  };
   const buildEffectivePrompt = (mode, contributions, combinedSystemPromptAppend) => {
     const handoffBudgetBase = {
       maxTokens: externalAgents.getHandoffSettings?.()?.maxTokens,
@@ -321,6 +337,17 @@ function prepareInvocation(params, host) {
                   : 'Incremental conversation update since your last turn in this DSH session (handled by another model / native DSH):',
             })
           : '';
+    const hasNativeSkills = Boolean(capabilities.skills && Array.isArray(contributions?.skills) && contributions.skills.length > 0);
+    const hasHostSkillCatalog =
+      (typeof combinedSystemPromptAppend === 'string' && combinedSystemPromptAppend.includes('Available DSH skills')) ||
+      (Array.isArray(contributions?.promptPrefixes) && contributions.promptPrefixes.some(p => typeof p === 'string' && p.includes('Available DSH skills')));
+    const filterOptions = {
+      skipPlanMode: true,
+      skipBaselineInstructions: true,
+      skipSkillCatalog: hasNativeSkills || hasHostSkillCatalog,
+      skipHostOnlySources: true,
+    };
+    activeFilterOptions = filterOptions;
     const handoffMode = mode === 'fresh' ? 'fresh' : mode === 'fork' ? 'fork' : 'incremental';
     const items = assembleTurnInputItems({
       combinedSystemPromptAppend,
@@ -329,6 +356,7 @@ function prepareInvocation(params, host) {
       handoffMode,
       priorHandoff,
       messageItems,
+      filterOptions,
     });
     const { prompt, attachments } = renderDefaultTurnPrompt(items);
     return { prompt, attachments, items };
@@ -337,9 +365,19 @@ function prepareInvocation(params, host) {
   return {
     driver, capabilities, signal, plan, checkOwner, buildEffectivePrompt, policyMatches,
     cwd, modelArg, reasoningArg, permission, planMode, imageAttachments,
-    output: sessionProjection(params, host, resolvedModel),
+    output: sessionProjection({ ...params, expectedDriver: driver, registered }, host, resolvedModel),
     live: host.live, liveEligible,
-    livePayload: messages => extract(Array.isArray(messages) ? messages : [messages]),
+    livePayload: messages => {
+      const extracted = extract(Array.isArray(messages) ? messages : [messages]);
+      const items = filterTurnInputItems(extracted.items, activeFilterOptions);
+      const { prompt: text, attachments: filteredAttachments } = renderDefaultTurnPrompt(items);
+      return {
+        text,
+        imagePaths: filteredAttachments.map(att => att.path),
+        imageAttachments: filteredAttachments,
+        items,
+      };
+    },
     onSteerReady, markFailed: host.markFailed,
     inject: context => agent.inject(context),
     warn: (...args) => ctx.logger?.warn(...args),
@@ -358,10 +396,14 @@ function prepareInvocation(params, host) {
       }));
     },
     saveBinding(record) {
+      if (!registered()) return;
       saveCliBinding(session, turn, {
         engine, provider: selection.provider, model: modelArg || '', reasoning: reasoningArg,
         permission, planMode, ...record,
       });
+      if (record?.externalSessionId && capabilities.backgroundEvents && registered()) {
+        externalAgents.subscribeBackgroundEvents?.(session.id, driver, record.externalSessionId);
+      }
     },
   };
 }

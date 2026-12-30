@@ -1,3 +1,4 @@
+import { validateBackgroundTaskEvent } from './driver-v1.mjs';
 import { attemptBinding } from './binding.mjs';
 import { liveSteering } from './live-steer.mjs';
 
@@ -98,7 +99,16 @@ export async function runInvocation(prepare, reprepared = false) {
   };
   const prepareAttempt = async route => {
     const { mode } = route;
-    const binding = attemptBinding(route, saveBinding);
+    const queuedTasks = [];
+    let bound = false;
+    const flushTasks = externalId => {
+      for (const event of queuedTasks.splice(0)) output.backgroundTask?.(event.type, event.task ?? event, externalId);
+    };
+    const binding = attemptBinding(route, record => {
+      saveBinding(record);
+      bound = true;
+      flushTasks(record.externalSessionId);
+    });
     const terminal = new AbortController();
     const scope = new AbortController();
     const pending = new Set();
@@ -109,7 +119,11 @@ export async function runInvocation(prepare, reprepared = false) {
       if (tools.size) holdHostWork?.(Promise.allSettled(tools));
     }, { once: true });
     const attempt = {
-      binding,
+      binding, flushTasks,
+      task(event) {
+        if (bound) output.backgroundTask?.(event.type, event.task ?? event);
+        else queuedTasks.push(event);
+      },
       mode, terminal, signal: AbortSignal.any([signal, terminal.signal]),
       hostSignal,
       closed: false, started: false,
@@ -261,6 +275,14 @@ export async function runInvocation(prepare, reprepared = false) {
             }
             return;
           }
+          case 'task_started':
+          case 'task_updated':
+          case 'task_notification': {
+            try { validateBackgroundTaskEvent(event); }
+            catch (error) { warn?.('Ignoring invalid background event', error); return; }
+            owner.task(event);
+            return;
+          }
           default:
             return;
         }
@@ -387,7 +409,7 @@ export async function runInvocation(prepare, reprepared = false) {
           const payload = livePayload(messages);
           if (payload) owner.markStarted();
           return payload;
-        });
+        }, { safeNoticeSteer: Boolean(capabilities.safeNoticeSteer) });
         onSteerReady?.(attemptLive.offer);
       } else {
         onSteerReady?.(null);
@@ -462,6 +484,7 @@ export async function runInvocation(prepare, reprepared = false) {
     }
     const result = output.finish(takeUsage(), stopReason);
     attempt.binding.confirm();
+    attempt.flushTasks(null);
     attempt.contributions.confirm();
     return result;
   } catch (error) {
