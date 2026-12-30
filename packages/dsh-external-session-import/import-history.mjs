@@ -98,7 +98,7 @@ export async function stageImportHistory(persistence, session, historyLength, si
     const ctx = new Context();
     let location;
     try {
-      await ctx.plugin(jsonl, { root: temp, compression: persistence.config.compression }).await();
+      await ctx.use(jsonl, { root: temp, compression: persistence.config.compression }).await();
       const handle = await ctx.sessionPersistence.create(session.header, options);
       try {
         await handle.append(first, { signal });

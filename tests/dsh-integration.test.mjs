@@ -1,5 +1,5 @@
 /**
- * Full DSH 0.4.0 Cordis runtime integration & Session Format V4 persistence tests.
+ * Full DSH 0.4.1-alpha.1 Cordis runtime integration & Session Format V4 persistence tests.
  *
  * Boots real DSH core services (`sessions`, `sessionProjections`, `sessionPersistence`
  * JSONL backend, `llm`, `tools`, `systemPrompt`, `agents`, `sandboxPolicy`, `approval`)
@@ -374,15 +374,16 @@ for (const [first, next] of [['alpha', 'beta'], ['alpha', 'mock-native'], ['mock
         contexts.push(info.modelSelection?.provider);
       } });
       const { agent } = await ctx.agents.create({ sessionId: 'route', meta: { cwd: root }, agentOptions: routeSelection(first) });
+      const inputs = ['A', 'B', 'C'].map(text => userTextMessage(text));
       let switched = false;
       ctx.on('agent/turn-stopping', () => {
         if (switched) return;
         switched = true;
         agent.model.select(routeSelection(next));
-        agent[method](userTextMessage('B'));
-        agent.followup(userTextMessage('C'));
+        agent[method](inputs[1]);
+        agent.followup(inputs[2]);
       });
-      agent.followup(userTextMessage('A'));
+      agent.followup(inputs[0]);
       await agent.whenIdle();
       const events = agent.session.snapshotEvents();
       const expected = [first, first, next];
@@ -390,6 +391,14 @@ for (const [first, next] of [['alpha', 'beta'], ['alpha', 'mock-native'], ['mock
       assert.deepEqual(selections, expected);
       assert.deepEqual(events.filter(event => event.type === 'request/context').map(event => event.data.provider), [first, next]);
       assert.deepEqual(events.filter(event => event.type === 'turn/end').map(event => event.data.reason.kind), ['completed', 'completed']);
+      const { view } = ctx.sessionProjections.stateOf(agent.session, 'admitting');
+      assert.deepEqual(view.admitting, []);
+      for (const { id } of inputs) {
+        const message = events.find(event => event.type === 'user/message' && event.data.id === id);
+        assert.ok(message);
+        assert.deepEqual(view.settled.filter(entry => entry.id === id).map(({ outcome, seq }) => [outcome, seq]),
+          [['committed', message.seq]]);
+      }
       assert.deepEqual(calls, expected.filter(provider => provider !== 'mock-native'));
       assert.deepEqual(contexts, calls);
       assert.equal(mockNative.requests.length, 3 - calls.length);

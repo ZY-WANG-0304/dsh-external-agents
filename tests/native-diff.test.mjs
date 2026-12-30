@@ -22,10 +22,15 @@ const user = text => createUserMessage({ content: [{ type: 'text', text }], sour
 const textOf = message => message.content.map(block => block.text).join('');
 const cancel = (agent, keepInbox) => agent.cancel({ kind: 'user' }, { keepInbox });
 const switchModel = agent => agent.model.select({ provider: 'mock-native', model: 'second' });
-const snapshot = agent => ({
-  nextTurn: agent.inbox.nextTurn.map(textOf), nextStep: agent.inbox.nextStep.map(textOf),
-  status: agent.status, selection: agent.model.current(),
-});
+const snapshot = agent => {
+  const { view } = agent.ctx.sessionProjections.stateOf(agent.session, 'admitting');
+  return {
+    nextTurn: agent.inbox.nextTurn.map(textOf), nextStep: agent.inbox.nextStep.map(textOf),
+    admitting: view.admitting.map(textOf),
+    settled: view.settled.map(({ outcome, seq }) => [outcome, seq]),
+    status: agent.status, selection: agent.model.current(),
+  };
+};
 
 class Probe extends LlmAdapter {
   async resolveModel(provider, model) {

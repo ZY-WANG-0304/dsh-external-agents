@@ -23,7 +23,7 @@ node scripts/link-profile.mjs "$HOME/.dsh/profiles/external-agents-test" --enabl
 ### Run the tests
 
 Use Node `^24.22.3 || >=26.13.1` and point `DSH_MODULES_DIR` at the isolated target runtime
-(reviewed on 0.4.0-rc.1). For the complete gate, also set `YI_DRIVER_DIR` to an
+(reviewed on 0.4.1-alpha.1). For the complete gate, also set `YI_DRIVER_DIR` to an
 independent Yi driver checkout or unpacked release.
 
 ```bash

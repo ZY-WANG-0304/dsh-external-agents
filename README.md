@@ -79,7 +79,7 @@ Open **Harness Bridge** in the composer to preview host context and choose which
 
 ## Quick Start
 
-This branch targets DSH `0.4.x`. See [Version Matrix & Installation](#version-matrix--installation) for other versions.
+This branch targets DSH `0.4.1-alpha.1`. Use a [separate test profile](docs/development.md#local-development--testing) for the local alpha build. The installation instructions below cover published releases. See [Version Matrix & Installation](#version-matrix--installation) for other versions.
 
 This branch supports native session forks. When you switch engines or a native fork is unavailable, the plugin transfers context within a token budget (default cap: 16,000 tokens, adjustable in External Agents settings). With the history tool enabled, agents can retrieve earlier messages on demand.
 

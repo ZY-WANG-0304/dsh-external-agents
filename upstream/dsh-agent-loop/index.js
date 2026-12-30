@@ -13,14 +13,27 @@ import { z as z$1 } from "zod";
 import { brandString } from "@deepseek-ai/dsh-brand";
 //#region lib/types/inbox.js
 /**
-* Driver-owned durable agent inbox projection and command facade.
+* Driver-owned durable agent queue (`inbox`) and step-admission (`admitting`)
+* projections and command facade.
 *
 * @module @deepseek-ai/dsh-agent-loop/inbox
 */
+/** Fixed sliding-window capacity for recently settled Inbox entries. */
+const MAX_SETTLED = 16;
 const messages = z$1.array(z$1.custom((value) => typeof value === "object" && value !== null && typeof Reflect.get(value, "id") === "string")).readonly();
+const jsonMessageValues = z$1.array(z$1.custom((value) => typeof value === "object" && value !== null && typeof Reflect.get(value, "id") === "string")).readonly();
+const settledEntries = z$1.array(z$1.custom((value) => typeof value === "object" && value !== null && typeof Reflect.get(value, "id") === "string" && (Reflect.get(value, "outcome") === "committed" || Reflect.get(value, "outcome") === "canceled") && typeof Reflect.get(value, "seq") === "number")).readonly();
 const inboxProjectionSchema = z$1.object({
 	"next-turn": messages,
 	"next-step": messages
+}).readonly();
+const admittingViewSchema = z$1.object({
+	admitting: messages,
+	settled: settledEntries
+}).readonly();
+const admittingWireSchema = z$1.object({
+	admitting: jsonMessageValues,
+	settled: settledEntries
 }).readonly();
 /** Claims for an unopened step: the current batch, and the batch an interrupted turn left behind. */
 const inboxClaimSchema = z$1.object({
@@ -31,6 +44,11 @@ const inboxClaimSchema = z$1.object({
 const inboxStateSchema = z$1.object({
 	queues: inboxProjectionSchema,
 	claim: inboxClaimSchema
+}).readonly();
+/** `view` is the wire view; tracking `queues` lets canceled queue splices record settlements while pure queue writes reuse `view`. */
+const admittingStateSchema = z$1.object({
+	queues: inboxProjectionSchema,
+	view: admittingViewSchema
 }).readonly();
 /** Apply a normalized splice and check message identities across both queues. */
 function spliceQueue(inbox, splice, removedCount) {
@@ -51,41 +69,114 @@ function spliceQueue(inbox, splice, removedCount) {
 		removed
 	};
 }
-function foldInboxSplice(state, event) {
+function validateAndSpliceQueue(queues, event) {
 	const { data: splice, seq } = event;
 	try {
-		const { start, target, inserted, outcome } = splice;
+		const { start, target } = splice;
 		const removedCount = splice.removedCount ?? 0;
-		const length = state.queues[target].length;
+		const length = queues[target].length;
 		if (!Number.isSafeInteger(start) || start < 0 || start > length || !Number.isSafeInteger(removedCount) || removedCount < 0 || start + removedCount > length) throw new Error("invalid inbox splice");
-		const { queues, removed } = spliceQueue(state.queues, splice, removedCount);
-		if (removed.length === 0) return {
-			...state,
-			queues
-		};
-		const { claim } = state;
-		if (outcome !== "canceled") return {
-			queues,
-			claim: {
-				...claim,
-				pending: [...claim.pending, ...removed]
-			}
-		};
-		const discarded = new Set(removed.map((message) => message.id));
-		for (const { id } of inserted) discarded.delete(id);
-		const keep = (message) => !discarded.has(message.id);
-		return {
-			queues,
-			claim: {
-				pending: claim.pending.filter(keep),
-				interrupted: claim.interrupted.filter(keep)
-			}
-		};
+		return spliceQueue(queues, splice, removedCount);
 	} catch (error) {
 		throw new Error(`invalid persisted inbox splice at session seq ${seq}`, { cause: error });
 	}
 }
-/** The Session log stores losslessly serializable messages. Reuse the queue object for wire change detection. */
+function rpcIdOf(message) {
+	return message.source.kind === "user" && "rpcId" in message.source && typeof message.source.rpcId === "string" ? message.source.rpcId : void 0;
+}
+function settlementOf(message, outcome, seq) {
+	const rpcId = rpcIdOf(message);
+	return rpcId === void 0 ? {
+		id: message.id,
+		outcome,
+		seq
+	} : {
+		id: message.id,
+		rpcId,
+		outcome,
+		seq
+	};
+}
+function appendSettled(current, entries) {
+	const next = [...current, ...entries];
+	return next.length > MAX_SETTLED ? next.slice(next.length - MAX_SETTLED) : next;
+}
+function cancelAdmittingView(view, seq) {
+	const canceled = view.admitting.map((message) => settlementOf(message, "canceled", seq));
+	return {
+		admitting: [],
+		settled: appendSettled(view.settled, canceled)
+	};
+}
+function foldInboxSplice(state, event) {
+	const { queues, removed } = validateAndSpliceQueue(state.queues, event);
+	if (removed.length === 0) return {
+		...state,
+		queues
+	};
+	const { inserted, outcome } = event.data;
+	const { claim } = state;
+	if (outcome !== "canceled") return {
+		queues,
+		claim: {
+			...claim,
+			pending: [...claim.pending, ...removed]
+		}
+	};
+	const discarded = new Set(removed.map((message) => message.id));
+	for (const { id } of inserted) discarded.delete(id);
+	const keep = (message) => !discarded.has(message.id);
+	return {
+		queues,
+		claim: {
+			pending: claim.pending.filter(keep),
+			interrupted: claim.interrupted.filter(keep)
+		}
+	};
+}
+function foldAdmittingSplice(state, event) {
+	const { queues, removed } = validateAndSpliceQueue(state.queues, event);
+	const { inserted, outcome } = event.data;
+	const { view } = state;
+	const insertedIds = inserted.length === 0 ? void 0 : new Set(inserted.map((message) => message.id));
+	if (removed.length === 0) {
+		if (insertedIds === void 0) return {
+			queues,
+			view
+		};
+		const nextAdmitting = view.admitting.some((message) => insertedIds.has(message.id)) ? view.admitting.filter((message) => !insertedIds.has(message.id)) : view.admitting;
+		const nextSettled = view.settled.some((entry) => insertedIds.has(entry.id)) ? view.settled.filter((entry) => !insertedIds.has(entry.id)) : view.settled;
+		return nextAdmitting === view.admitting && nextSettled === view.settled ? {
+			queues,
+			view
+		} : {
+			queues,
+			view: {
+				admitting: nextAdmitting,
+				settled: nextSettled
+			}
+		};
+	}
+	if (outcome !== "canceled") return {
+		queues,
+		view: {
+			admitting: [...view.admitting, ...removed],
+			settled: view.settled
+		}
+	};
+	const discardedMessages = insertedIds === void 0 ? removed : removed.filter((message) => !insertedIds.has(message.id));
+	if (discardedMessages.length === 0) return {
+		queues,
+		view
+	};
+	return {
+		queues,
+		view: {
+			admitting: view.admitting,
+			settled: appendSettled(view.settled, discardedMessages.map((message) => settlementOf(message, "canceled", event.seq)))
+		}
+	};
+}
 function toInboxWireState(state) {
 	return state;
 }
@@ -146,6 +237,63 @@ const inboxProjectionDefinition = {
 	},
 	stateVersion: 3
 };
+/** Reconstruct step-admitting messages and the bounded settlement window for live clients. */
+const admittingProjectionDefinition = {
+	key: "admitting",
+	stateSchema: admittingStateSchema,
+	init: () => ({
+		queues: {
+			"next-turn": [],
+			"next-step": []
+		},
+		view: {
+			admitting: [],
+			settled: []
+		}
+	}),
+	apply(state, event) {
+		switch (event.type) {
+			case "agent/inbox/spliced": return foldAdmittingSplice(state, event);
+			case "user/message": {
+				if (state.view.admitting.length === 0) return state;
+				const { id } = event.data;
+				const admitted = state.view.admitting.find((message) => message.id === id);
+				if (admitted === void 0) return state;
+				return {
+					...state,
+					view: {
+						admitting: state.view.admitting.filter((message) => message.id !== id),
+						settled: appendSettled(state.view.settled, [settlementOf(admitted, "committed", event.seq)])
+					}
+				};
+			}
+			case "request/context":
+			case "step/end":
+			case "turn/end":
+				if (state.view.admitting.length === 0) return state;
+				return {
+					...state,
+					view: cancelAdmittingView(state.view, event.seq)
+				};
+			case "session/end-seed":
+				if (event.data.inherited !== true || state.view.admitting.length === 0 && state.view.settled.length === 0) return state;
+				return {
+					...state,
+					view: {
+						admitting: [],
+						settled: []
+					}
+				};
+			default: return state;
+		}
+	},
+	wire: {
+		viewSchema: admittingWireSchema,
+		view: ({ view }) => toInboxWireState(view),
+		summary: false
+	},
+	stateVersion: 1
+};
 /**
 * Driver-owned durable Inbox implementation used by ReactLoopAgent and focused
 * provider tests.
@@ -181,7 +329,7 @@ var ReactLoopInbox = class {
 	returnClaims() {
 		if (!this.claimDiscarded) this.returnClaim("pending");
 	}
-	/** Return the claim an interrupted turn left for an unopened step; a no-op after a completed turn. */
+	/** Return any claim an interrupted turn left for an unopened step; a no-op after a completed turn. */
 	restoreInterrupted() {
 		this.returnClaim("interrupted");
 	}
@@ -1183,12 +1331,6 @@ var __disposeResources = (function(SuppressedError) {
 	var e = new Error(message);
 	return e.name = "SuppressedError", e.error = error, e.suppressed = suppressed, e;
 });
-/** Fiber states that cannot own or serve a new lifecycle. */
-const INACTIVE_STATES = new Set([
-	5,
-	4,
-	3
-]);
 /** Re-throw one collected failure as itself, or several as one `AggregateError`. */
 function throwCollectedFailures(failures, message) {
 	if (failures.length === 1) throw failures[0];
@@ -1209,7 +1351,7 @@ var FactoryOwnership = class {
 		return this.teardown.signal;
 	}
 	isActive() {
-		return this.accepting && !INACTIVE_STATES.has(this.fiber.state);
+		return this.accepting && this.fiber.isLive;
 	}
 	/** Track one live agent's shared teardown until it has run. */
 	track(dispose) {
@@ -1310,13 +1452,14 @@ var AgentLoop = class extends Service {
 		ctx.effect(() => () => ownership.dispose(), "agentLoop.transactions()");
 		this.modelProjectionHandle = await ctx.sessionProjections.register(modelSelectionProjectionDefinition);
 		this.inboxProjectionHandle = await ctx.sessionProjections.register(inboxProjectionDefinition);
+		await ctx.sessionProjections.register(admittingProjectionDefinition);
 		ctx.effect(() => ctx.agents.setFactory(this.factory), "agentLoop.setFactory()");
 		ctx.systemPrompt.variable("provider", (context) => context.modelSelection?.provider ?? context.agent?.options.provider);
 		ctx.systemPrompt.variable("model", (context) => context.modelSelection?.model ?? context.agent?.options.model);
 	}
 	/**
 	* Own initialization and teardown from an acquired Session to a published Agent.
-	* Registers factory teardown and caller cancellation before constructing the scope.
+	* Registers caller cancellation and factory ownership before constructing the scope.
 	* Failed initialization drains cleanup while retaining stored events and inbox input.
 	* @param ownerCtx - caller context that owns the Agent lifecycle.
 	* @param options - acquired Session and its data, loop options, start source, setup, and cancellation.
@@ -1330,11 +1473,7 @@ var AgentLoop = class extends Service {
 		const onCallerAbort = () => {
 			abort.abort(creationAborted(id, callerSignal?.reason));
 		};
-		const onFactoryTeardown = () => {
-			abort.abort(this.ownership.signal.reason);
-		};
 		callerSignal?.addEventListener("abort", onCallerAbort, { once: true });
-		this.ownership.signal.addEventListener("abort", onFactoryTeardown, { once: true });
 		let machine;
 		let detachSession;
 		let detachAgent;
@@ -1345,7 +1484,6 @@ var AgentLoop = class extends Service {
 		const teardown = () => disposing ??= (async () => {
 			abort.abort(/* @__PURE__ */ new Error(this.ownership.isActive() ? `agent "${id}" lifecycle disposed` : "agent loop is not active"));
 			callerSignal?.removeEventListener("abort", onCallerAbort);
-			this.ownership.signal.removeEventListener("abort", onFactoryTeardown);
 			const failures = [];
 			try {
 				if (publication !== void 0) await publication.promise;
@@ -1393,7 +1531,7 @@ var AgentLoop = class extends Service {
 		const untrack = this.ownership.track(dispose);
 		try {
 			assertAgentOptions(agentOptions);
-			ownerCtx.fiber.assertActive();
+			ownerCtx.fiber.assertLive();
 			if (!this.ownership.isActive()) throw new Error("agent loop is not active");
 			if (callerSignal?.aborted) throw creationAborted(id, callerSignal.reason);
 			const lastTurn = loopCtx.agents.turnBoundaryOf(session).lastTurn;
@@ -1404,7 +1542,7 @@ var AgentLoop = class extends Service {
 			unfollowOwner = ownerCtx.effect(function* () {
 				const created = machine = new ReactLoopAgent(loopCtx, id, agentOptions, session, projections, lastTurn, abort.signal);
 				machineReady.resolve();
-				if (!INACTIVE_STATES.has(loopCtx.fiber.state)) unfollowScope = loopCtx.effect(function* () {
+				if (loopCtx.fiber.isLive) unfollowScope = loopCtx.effect(function* () {
 					yield created.scope.rawDispose;
 					yield () => teardown();
 				}, `agentLoop.scope(${id})`);
@@ -1421,7 +1559,6 @@ var AgentLoop = class extends Service {
 			machineReady.resolve();
 			untrack();
 			callerSignal?.removeEventListener("abort", onCallerAbort);
-			this.ownership.signal.removeEventListener("abort", onFactoryTeardown);
 			await closeWriter(loopCtx, data);
 			throw error;
 		}
