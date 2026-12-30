@@ -1956,10 +1956,15 @@ test('TurnInputItem integration: pre-step context, empty retry, context-only wak
   assert.equal(Object.isFrozen(startInputs[0].items), true);
   assert.deepEqual(
     startInputs[0].items.map(i => (i.kind === 'context' ? `${i.kind}:${i.source}` : i.kind)),
-    ['user', 'context:time-context', 'context:plan-mode'],
+    ['user', 'context:time-context'],
   );
   assert.doesNotMatch(startInputs[0].prompt, /PLAN_SKIPPED/);
   assert.match(startInputs[0].prompt, /<dsh-context source="time-context" form="snapshot">\nT=1\n<\/dsh-context>\n\nCurrent user request:\nHELLO$/);
+  // Protocol filtering only affects driver delivery; durable session log still preserves plan-mode
+  assert.equal(
+    agent.session.snapshotEvents().some(e => e.type === 'user/message' && e.data?.source?.kind === 'plan-mode'),
+    true,
+  );
 
   assert.equal(steerCalls.length, 1);
   assert.deepEqual(
@@ -2045,3 +2050,198 @@ test('buildDshHostEnvironmentBlock injects $DSH_HOME/AGENTS.md only when globalI
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('background: native job stop targets the bound driver and one terminal callback wakes the idle agent', async t => {
+  const { default: LocalJobs } = await import('@deepseek-ai/dsh-jobs-local');
+  const { ctx, agent } = await harness(t, () => assert.fail('unexpected route'));
+  await ctx.plugin(LocalJobs, {});
+  ctx.jobs.attachController("test");
+  let emit, calls = 0;
+  const stops = [];
+  ctx.externalAgents.registerDriver({
+    contractVersion: 1, id: 'worker', provider: { id: 'worker', displayName: 'Worker' },
+    capabilities: { backgroundEvents: true, resume: true },
+    subscribeBackgroundEvents(id, callback) { emit = callback; },
+    cancelBackgroundTask(id, taskId) { stops.push([id, taskId]); return true; },
+    startTurn(input, sink) {
+      sink.emit({ type: 'session_bound', sessionId: 'external' });
+      if (++calls === 1) sink.emit({ type: 'task_started', taskId: 'one', description: 'worker' });
+      else sink.emit({ type: 'task_updated', taskId: 'one', status: 'running' });
+      sink.emit({ type: 'text_delta', text: 'ok' });
+      return { done: Promise.resolve() };
+    },
+  });
+  agent.model.select({ provider: 'worker', model: 'default' });
+  agent.followup(user('go'));
+  await agent.whenIdle();
+  const [job] = ctx.jobs.list(agent.id);
+  assert.ok(job);
+  ctx.jobs.kill(job.id, agent.id);
+  assert.deepEqual(stops, [['external', 'one']]);
+  assert.equal(ctx.jobs.get(job.id, agent.id).status, 'stopping');
+  const event = { type: 'task_notification', taskId: 'one', status: 'killed' };
+  assert.equal(emit(event), true);
+  assert.equal(emit(event), false);
+  await agent.whenIdle();
+  assert.equal(calls, 2);
+  assert.equal(ctx.jobs.get(job.id, agent.id).status, 'killed');
+  assert.equal(ctx.jobs.list(agent.id).length, 1);
+});
+
+for (const mode of ['archive', 'rebind', 'decline']) {
+  test(`background: native jobs survive ${mode} without false delivery`, async t => {
+    const { default: LocalJobs } = await import('@deepseek-ai/dsh-jobs-local');
+    const { ctx, agent } = await harness(t, () => assert.fail('unexpected route'));
+    await ctx.plugin(LocalJobs, {});
+    ctx.jobs.attachController('test');
+    const archivedSessionIds = [];
+    ctx.provide('workspaceRegistry', { archivedSessionIds });
+    const callbacks = new Map();
+    let calls = 0;
+    ctx.externalAgents.registerDriver({
+      contractVersion: 1, id: 'worker', provider: { id: 'worker', displayName: 'Worker' },
+      capabilities: { backgroundEvents: true, resume: true },
+      subscribeBackgroundEvents(id, callback) { callbacks.set(id, callback); },
+      cancelBackgroundTask() { return mode !== 'decline'; },
+      startTurn(input, sink) {
+        sink.emit({ type: 'session_bound', sessionId: ++calls === 1 ? 'A' : 'B' });
+        sink.emit({ type: 'task_started', taskId: 'one', description: 'worker' });
+        sink.emit({ type: 'text_delta', text: 'ok' });
+        return { done: Promise.resolve() };
+      },
+    });
+    agent.model.select({ provider: 'worker', model: 'default' });
+    agent.followup(user('go'));
+    await agent.whenIdle();
+    const [job] = ctx.jobs.list(agent.id);
+    const status = () => ctx.jobs.get(job.id, agent.id).status;
+    const terminal = { type: 'task_notification', taskId: 'one', status: 'killed' };
+    if (mode === 'rebind') {
+      agent.followup(user('switch'));
+      await agent.whenIdle();
+      assert.equal(callbacks.get('A')(terminal), false);
+      await tick();
+      assert.equal(status(), 'failed');
+      assert.equal(ctx.jobs.list(agent.id).filter(j => j.status === 'running').length, 1);
+      archivedSessionIds.push(agent.id);
+      callbacks.get('B')(terminal);
+      await tick();
+      assert.equal(ctx.jobs.list(agent.id).filter(j => j.status === 'killed').length, 1);
+      assert.equal(calls, 2);
+    } else {
+      if (mode === 'decline') {
+        for (const reason of [undefined, 'owner disposed', 'jobs service disposed']) {
+          assert.throws(() => ctx.jobs.kill(job.id, agent.id, reason), /declined/);
+        }
+        assert.equal(status(), 'running');
+      }
+      archivedSessionIds.push(agent.id);
+      if (mode === 'archive') {
+        await ctx.parallel('workspace/session-stop', { sessionIds: [agent.id] });
+        assert.equal(status(), 'stopping');
+      }
+      assert.equal(callbacks.get('A')(terminal), false);
+      await tick();
+      assert.equal(status(), 'killed');
+      assert.equal(calls, 1);
+    }
+  });
+}
+
+for (const mode of ['abort', 'unload', 'early', 'invalid', 'refused', 'unresponsive', 'service', 'collision']) {
+  test('background lifecycle ' + mode, { timeout: 8000 }, async t => {
+    const { default: LocalJobs } = await import('@deepseek-ai/dsh-jobs-local');
+    const { collectActiveBackgroundTasks } = await import('../packages/dsh-hybrid-agent-loop/src/history.mjs');
+    const { ctx, agent, handle } = await harness(t, () => assert.fail('unexpected route'));
+    const jobsFiber = ctx.plugin(LocalJobs, {});
+    await jobsFiber.await();
+    ctx.jobs.attachController('test');
+    let emit;
+    const started = Promise.withResolvers();
+    const unregister = ctx.externalAgents.registerDriver({
+      contractVersion: 1, id: 'worker', provider: { id: 'worker', displayName: 'Worker' },
+      capabilities: { backgroundEvents: true, resume: true },
+      subscribeBackgroundEvents(id, callback) { emit = callback; },
+      cancelBackgroundTask() { return mode === 'unresponsive' ? new Promise(() => {}) : Promise.resolve(false); },
+      startTurn(input, sink) {
+        const start = { type: 'task_started', taskId: 'X', description: 'probe' };
+        if (mode === 'early') sink.emit(start);
+        sink.emit({ type: 'session_bound', sessionId: 'A' });
+        if (mode !== 'early') sink.emit(start);
+        if (mode === 'invalid') sink.emit({ type: 'task_updated', taskId: 'X', status: 'completed' });
+        started.resolve();
+        return { done: mode === 'abort' ? new Promise(resolve => input.signal.addEventListener('abort', resolve)) : Promise.resolve() };
+      },
+    });
+    agent.model.select({ provider: 'worker', model: 'default' });
+    agent.followup(user('go'));
+    await started.promise;
+    if (mode === 'abort') agent.cancel({ kind: 'user' });
+    await agent.whenIdle();
+    const [job] = ctx.jobs.list(agent.id);
+    if (mode === 'service') {
+      await jobsFiber.dispose();
+      assert.equal(ctx.externalAgents.hostJobsMirror.activeCount, 0);
+      return;
+    }
+    if (mode === 'collision') {
+      ctx.jobs.kill(job.id, agent.id, 'jobs service disposed');
+      await tick();
+      assert.equal(ctx.jobs.get(job.id, agent.id).status, 'stopping');
+    }
+    if (mode === 'refused' || mode === 'unresponsive') {
+      ctx.jobs.kill(job.id, agent.id);
+      assert.equal(ctx.jobs.get(job.id, agent.id).status, 'stopping');
+      await handle.dispose();
+      assert.equal(ctx.externalAgents.hostJobsMirror.activeCount, 0);
+      assert.equal(collectActiveBackgroundTasks(agent.session).length, 0);
+      return;
+    }
+    if (mode === 'unload') unregister();
+    const completed = mode === 'invalid' || mode === 'early' || mode === 'collision';
+    if (completed) {
+      assert.equal(emit({ type: 'task_updated', taskId: 'X', status: 'completed' }), false);
+      ctx.provide('workspaceRegistry', { archivedSessionIds: [agent.id] });
+      emit({ type: 'task_notification', taskId: 'X', status: 'completed' });
+    }
+    await tick();
+    assert.equal(collectActiveBackgroundTasks(agent.session).length, 0);
+    assert.deepEqual(ctx.jobs.list(agent.id).map(j => j.status), [completed ? 'completed' : 'failed']);
+  });
+}
+
+for (const bound of [false, true]) {
+  test(`background: unregister during turn before late task (bound=${bound})`, async t => {
+    const { default: LocalJobs } = await import('@deepseek-ai/dsh-jobs-local');
+    const { collectActiveBackgroundTasks } = await import('../packages/dsh-hybrid-agent-loop/src/history.mjs');
+    const { ctx, agent } = await harness(t, () => assert.fail('unexpected route'));
+    await ctx.plugin(LocalJobs, {});
+    ctx.jobs.attachController('test');
+    const ready = Promise.withResolvers();
+    const turn = Promise.withResolvers();
+    const driver = {
+      contractVersion: 1, id: 'worker', provider: { id: 'worker', displayName: 'Worker' },
+      capabilities: { backgroundEvents: true, resume: true },
+      subscribeBackgroundEvents() {},
+      startTurn(input, sink) {
+        if (bound) sink.emit({ type: 'session_bound', sessionId: 'A' });
+        ready.resolve(sink);
+        return { done: turn.promise };
+      },
+    };
+    const unregister = ctx.externalAgents.registerDriver(driver);
+    agent.model.select({ provider: 'worker', model: 'default' });
+    agent.followup(user('go'));
+    const sink = await ready.promise;
+    await tick();
+    unregister();
+    if (bound) ctx.externalAgents.registerDriver(driver);
+    sink.emit({ type: 'session_bound', sessionId: 'A' });
+    sink.emit({ type: 'task_started', taskId: 'X', description: 'stale' });
+    turn.resolve();
+    await agent.whenIdle();
+    assert.equal(ctx.externalAgents.backgroundEvents.activeCount, 0);
+    assert.equal(collectActiveBackgroundTasks(agent.session).length, 0);
+    assert.equal(ctx.jobs.list(agent.id).length, 0);
+  });
+}

@@ -24,12 +24,17 @@ export {
   SUPPORTED_CONTRACT_VERSIONS,
 } from './registry.mjs';
 export {
+  BG_TASK_RECORD_TYPE,
   CLI_BINDING_RECORD_TYPE,
+  CURRENT_PROCESS_BOOT_ID,
   KNOWN_CONTEXT_FORMS,
   assembleTurnInputItems,
   buildHandoffSummary,
+  classifyContextTag,
+  collectActiveBackgroundTasks,
   extractContextMetadata,
   extractPromptPayload,
+  filterTurnInputItems,
   formatContextItemText,
   mapMessagesToTurnItems,
   readCliBinding,
@@ -43,3 +48,5 @@ export {
   computeHandoffCharBudget,
   estimateTokens,
 } from './handoff-budget.mjs';
+export { createBackgroundEventHub } from './background-events.mjs';
+export { createHostJobsMirror } from './host-jobs-mirror.mjs';

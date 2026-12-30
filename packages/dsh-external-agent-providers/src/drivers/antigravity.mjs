@@ -11,7 +11,6 @@ import { readFileSync, statSync } from 'node:fs';
 import { delimiter } from 'node:path';
 import { extractTextResult, formatPlanLines, inferActivityKind, normalizePlanTodos, normalizeStatus } from '../activity.mjs';
 import {
-  SKIPPED_EXTERNAL_CONTEXT_SOURCES,
   formatExternalContextText,
 } from '../turn-input-format.mjs';
 import { findBinaryExecutable, searchPaths, spawnJsonLineProcess } from '../runtime-kit.mjs';
@@ -109,7 +108,6 @@ function buildAcpPromptBlocksFromItems(items, promptPrefixes, supportsImage) {
   for (const item of items) {
     if (!item || typeof item !== 'object') continue;
     if (item.kind === 'context') {
-      if (SKIPPED_EXTERNAL_CONTEXT_SOURCES.has(item.source)) continue;
       const formatted = formatExternalContextText(item);
       if (formatted || item.attachments?.length) {
         blocks.push(...markAcpAssistantBlocks(buildAcpPromptBlocks(formatted, item.attachments || [], supportsImage)));
