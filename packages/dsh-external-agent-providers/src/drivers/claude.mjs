@@ -3,6 +3,7 @@
  * Zero `@deepseek-ai/*` imports.
  */
 
+import { backgroundSessions } from './background.mjs';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
@@ -12,7 +13,6 @@ import { createInterface } from 'node:readline';
 import { claudeActivity } from '../activity.mjs';
 import { createClaudeSkillHome, removeSkillRoot } from '../skill-delivery.mjs';
 import {
-  SKIPPED_EXTERNAL_CONTEXT_SOURCES,
   formatExternalContextText,
   isSingleXmlElement,
 } from '../turn-input-format.mjs';
@@ -148,7 +148,6 @@ function buildClaudeUserContentFromItems(items, { nativeSkillNames = new Set() }
   for (const item of items) {
     if (!item || typeof item !== 'object') continue;
     if (item.kind === 'context') {
-      if (SKIPPED_EXTERNAL_CONTEXT_SOURCES.has(item.source)) continue;
       if (item.source === 'skill-invocation' && item.label && leadingSlashSkills.has(item.label)) continue;
       const formatted = formatClaudeContextText(item);
       if (formatted || item.attachments?.length) {
@@ -158,7 +157,10 @@ function buildClaudeUserContentFromItems(items, { nativeSkillNames = new Set() }
     }
     if (item.kind === 'prefix' || item.kind === 'handoff') {
       if (typeof item.text === 'string' && item.text.trim()) {
-        blocks.push({ type: 'text', text: wrapClaudeSystemReminder(item.text) });
+        const note = item.kind === 'handoff' && item.text.includes('<active-background-tasks>')
+          ? '\nDSH tracks active tasks across CLI processes. A resume scan reporting a listed task as stopped does not confirm termination. Check its latest host status before restarting it.'
+          : '';
+        blocks.push({ type: 'text', text: wrapClaudeSystemReminder(item.text + note) });
       }
       continue;
     }
@@ -275,6 +277,7 @@ function probeClaudeModels(resolveBinary, onUpdate, onDone) {
  * @param {{ binaryPath?: string }} [options]
  */
 export function createClaudeDriver(options = {}) {
+  const background = backgroundSessions();
   let configuredBinaryPath = typeof options.binaryPath === 'string' ? options.binaryPath.trim() : '';
   const resolveBinary = () => findBinaryExecutable('claude', configuredBinaryPath || undefined);
 
@@ -289,7 +292,9 @@ export function createClaudeDriver(options = {}) {
       shortLabel: 'Claude',
       iconKey: 'claude',
     },
+    ...background.api,
     capabilities: {
+      backgroundEvents: true,
       resume: true,
       fork: true,
       forkAtTurn: false,
@@ -465,6 +470,33 @@ export function createClaudeDriver(options = {}) {
       };
 
       let proc;
+      const hookId = randomUUID();
+      const initId = randomUUID();
+      let initialized = false;
+      let promptSeen = false;
+      const stops = new Map();
+      const tasks = background.turn(sink, taskId => {
+        const requestId = randomUUID();
+        if (!proc.writeLine({ type: 'control_request', request_id: requestId,
+          request: { subtype: 'stop_task', task_id: taskId } })) return false;
+        return new Promise(resolve => {
+          const timer = setTimeout(() => finish(false), 5000);
+          const finish = accepted => {
+            clearTimeout(timer);
+            stops.delete(requestId);
+            resolve(accepted);
+          };
+          stops.set(requestId, { taskId, finish });
+        });
+      });
+      const emitTask = event => {
+        if (event.type === 'task_notification') {
+          for (const pending of stops.values()) {
+            if (pending.taskId === event.taskId) pending.finish(true);
+          }
+        }
+        tasks.emit(event);
+      };
       try {
         proc = spawnJsonLineProcess({
           binary,
@@ -472,8 +504,46 @@ export function createClaudeDriver(options = {}) {
           cwd: input.cwd,
           env: skillHome ? { ...(input.env || {}), CLAUDE_CONFIG_DIR: skillHome } : input.env,
           signal: input.signal,
+          gracefulStopMs: 3000,
           onMessage: async (msg, helpers) => {
+            // The callback belongs to this stdio connection only. It must be
+            // answered even after the foreground sink has closed.
+            if (msg.type === 'control_response' && stops.has(msg.response?.request_id)) {
+              stops.get(msg.response.request_id).finish(msg.response.subtype === 'success');
+              return;
+            }
+            if (msg.type === 'control_response' && msg.response?.request_id === initId) {
+              if (msg.response.subtype !== 'success') throw new Error('Claude hook initialization failed');
+              initialized = true;
+              return;
+            }
+            if (msg.type === 'control_request' && msg.request?.subtype === 'hook_callback' &&
+                msg.request.callback_id === hookId) {
+              const allow = initialized && !promptSeen && !tasks.detached &&
+                msg.request.input?.hook_event_name === 'UserPromptSubmit';
+              if (allow) promptSeen = true;
+              helpers.writeLine({ type: 'control_response', response: {
+                subtype: 'success', request_id: msg.request_id,
+                response: allow ? {} : { decision: 'block', reason: 'Host owns follow-up scheduling' },
+              } });
+              return;
+            }
+            // Resume can replay old task notifications and results before initialization.
+            if (!promptSeen && (input.externalSessionId || input.forkFromSessionId)) {
+              // A historical empty result can follow initialize success but
+              // precede the current UserPromptSubmit. Never swallow errors.
+              if (msg.type === 'result' && msg.subtype === 'success' && !msg.is_error &&
+                  msg.num_turns === 0 && !msg.result) return;
+              if (!initialized && claudeBackgroundTaskEvent(msg)) return;
+            }
+            if (tasks.id && msg.session_id && msg.session_id !== tasks.id) return;
+            if (tasks.detached) {
+              const event = claudeBackgroundTaskEvent(msg);
+              if (event) emitTask(event);
+              return;
+            }
             if (typeof msg.session_id === 'string' && msg.session_id) {
+              tasks.id = msg.session_id;
               sink.emit({ type: 'session_bound', sessionId: msg.session_id });
             }
 
@@ -612,6 +682,11 @@ export function createClaudeDriver(options = {}) {
               });
             }
 
+            const bgTaskEvent = claudeBackgroundTaskEvent(msg);
+            if (bgTaskEvent) {
+              emitTask(bgTaskEvent);
+            }
+
             if (msg.type === 'assistant' && msg.message?.usage) {
               const usage = msg.message.usage;
               currentInputTokens = usage.input_tokens || 0;
@@ -661,7 +736,8 @@ export function createClaudeDriver(options = {}) {
               if (isMaxTokens) {
                 sink.emit({ type: 'finish', reason: 'max-tokens' });
               }
-              helpers.complete();
+              if (tasks.tasks.size && !promptSeen) throw new Error('Claude background work requires an active prompt hook');
+              tasks.finish(proc);
             }
           },
         });
@@ -685,16 +761,96 @@ export function createClaudeDriver(options = {}) {
         proc.fail(new Error('Turn input contains no deliverable items after provider filtering'));
         return { done: proc.done.finally(cleanupMcpFile) };
       }
-      proc.writeLine({
+      const sent = proc.writeLine({
+        type: 'control_request', request_id: initId,
+        request: { subtype: 'initialize', hooks: {
+          UserPromptSubmit: [{ hookCallbackIds: [hookId], onFailure: 'block', timeout: 5 }],
+        } },
+      }) && proc.writeLine({
         type: 'user',
         message: { role: 'user', content },
         parent_tool_use_id: null,
         session_id: '',
       });
 
+      if (!sent) proc.fail(Object.assign(new Error('Failed to write Claude user message'), {
+        code: 'EXTERNAL_WRITE_FAILED', phase: 'admission',
+      }));
+
       return {
-        done: proc.done.finally(cleanupMcpFile),
+        done: tasks.watch(proc, () => {
+          for (const pending of stops.values()) pending.finish(false);
+          cleanupMcpFile();
+        }),
       };
     },
   };
+}
+
+function normalizeClaudeTaskKind(raw) {
+  const value = String(raw || '').toLowerCase();
+  if (value === 'local_bash' || value === 'bash' || value === 'shell' || value === 'command') return 'shell';
+  if (value === 'local_agent' || value === 'agent' || value === 'subagent') return 'agent';
+  if (value === 'monitor' || value === 'watch') return 'monitor';
+  return 'other';
+}
+
+function normalizeClaudeTaskTerminalStatus(raw) {
+  const value = String(raw || '').toLowerCase();
+  if (value === 'failed' || value === 'error') return 'failed';
+  if (value === 'killed' || value === 'stopped' || value === 'cancelled' || value === 'canceled') return 'killed';
+  if (value === 'interrupted' || value === 'aborted') return 'interrupted';
+  return 'completed';
+}
+
+/**
+ * Normalize Claude Code `stream-json` system background task notifications into
+ * standard `task_started` / `task_updated` / `task_notification` protocol events.
+ * @param {any} msg
+ */
+export function claudeBackgroundTaskEvent(msg) {
+  if (!msg || typeof msg !== 'object' || msg.type !== 'system') return undefined;
+  const taskId = typeof msg.task_id === 'string' && msg.task_id.trim()
+    ? msg.task_id.trim()
+    : (typeof msg.taskId === 'string' && msg.taskId.trim() ? msg.taskId.trim() : '');
+  if (!taskId) return undefined;
+  const awaited = typeof msg.awaited === 'boolean' ? msg.awaited : undefined;
+
+  if (msg.subtype === 'task_started') {
+    return {
+      type: 'task_started',
+      taskId,
+      kind: normalizeClaudeTaskKind(msg.task_type ?? msg.kind),
+      description: String(msg.description || msg.prompt || taskId),
+      ...(awaited !== undefined ? { awaited } : {}),
+    };
+  }
+  if (msg.subtype === 'task_progress' || msg.subtype === 'task_updated') {
+    const detail = typeof msg.summary === 'string' && msg.summary
+      ? msg.summary
+      : (typeof msg.detail === 'string' && msg.detail ? msg.detail : undefined);
+    return {
+      type: 'task_updated',
+      taskId,
+      status: 'running',
+      ...(typeof msg.description === 'string' ? { description: msg.description } : {}),
+      ...(detail ? { detail } : {}),
+      ...(awaited !== undefined ? { awaited } : {}),
+    };
+  }
+  if (msg.subtype === 'task_notification') {
+    const summary = typeof msg.summary === 'string' && msg.summary
+      ? msg.summary
+      : (typeof msg.output === 'string' && msg.output ? msg.output : undefined);
+    return {
+      type: 'task_notification',
+      taskId,
+      ...(msg.task_type || msg.kind ? { kind: normalizeClaudeTaskKind(msg.task_type ?? msg.kind) } : {}),
+      ...(typeof msg.description === 'string' ? { description: msg.description } : {}),
+      status: normalizeClaudeTaskTerminalStatus(msg.status),
+      ...(awaited !== undefined ? { awaited } : {}),
+      ...(summary ? { summary } : {}),
+    };
+  }
+  return undefined;
 }

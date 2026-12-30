@@ -2735,7 +2735,7 @@ test('TurnInputItem end-to-end: pre-step context items, live steer items, and gl
       assert.equal(Object.isFrozen(capturedInput.items), true);
       assert.deepEqual(
         capturedInput.items.map((item) => (item.kind === 'context' ? `${item.kind}:${item.source}` : item.kind)),
-        ['prefix', 'context:agent-instructions', 'context:time-context', 'user'],
+        ['prefix', 'context:time-context', 'user'],
       );
       assert.doesNotMatch(capturedInput.prompt, /PROJECT_AGENTS/);
       assert.match(capturedInput.prompt, /<dsh-context source="time-context" form="snapshot">\n2026-12-29 10:00\n<\/dsh-context>/);
@@ -2848,3 +2848,79 @@ test('External output projection end-to-end (0.2.x): parallel tools, todo/write,
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+for (const mode of ['idle', 'running', 'rebind', 'abort']) {
+  test(`0.2.x background ownership and notice ordering during ${mode}`, async t => {
+    const { default: LocalJobs } = await import('@deepseek-ai/dsh-jobs-local');
+    const root = mkdtempSync(join(tmpdir(), 'dsh-external-background-'));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const { ctx } = await bootTestHarness(root, join(root, 'sessions'));
+    t.after(() => ctx.fiber.dispose());
+    await ctx.plugin(LocalJobs, {});
+    ctx.jobs.attachController('test');
+    const callbacks = new Map();
+    const prompts = [];
+    const gate = Promise.withResolvers();
+    const ready = Promise.withResolvers();
+    const steers = [];
+    const driver = createMockDriver({
+      id: 'worker', providerId: 'local-worker', displayName: 'Worker',
+      capabilities: { backgroundEvents: true, steer: true },
+      async onTurn({ sink, text, bind, onSteer, signal }) {
+        prompts.push(text);
+        const first = prompts.length === 1;
+        const switchBinding = mode === 'rebind' && prompts.length === 2;
+        if (first || switchBinding) {
+          sink.emit({ type: 'task_started', taskId: 'one', description: 'test worker' });
+        }
+        bind(switchBinding ? 'B' : 'A');
+        if (first && (mode === 'running' || mode === 'abort')) {
+          onSteer(input => steers.push(input));
+          signal.addEventListener('abort', () => gate.reject(signal.reason), { once: true });
+          ready.resolve();
+          await gate.promise;
+        }
+        sink.emit({ type: 'text_delta', text: 'ok' });
+      },
+    });
+    driver.subscribeBackgroundEvents = (id, callback) => { callbacks.set(id, callback); };
+    ctx.externalAgents.registerDriver(driver, { discoverOnStart: false });
+    const handle = await ctx.agents.create({
+      sessionId: SessionId('bg-' + mode), meta: { cwd: root },
+      agentOptions: { provider: 'local-worker', model: 'default' },
+    });
+    const { agent } = handle;
+    agent.followup(userTextMessage('start'));
+    if (mode === 'running' || mode === 'abort') await ready.promise;
+    else await agent.whenIdle();
+    const [job] = ctx.jobs.list(agent.id);
+    assert.equal(job.status, 'running');
+    const terminal = { type: 'task_notification', taskId: 'one', status: 'completed', summary: 'DONE_TOKEN' };
+    if (mode === 'abort') {
+      agent.cancel({ kind: 'user' });
+    } else if (mode === 'rebind') {
+      agent.followup(userTextMessage('switch'));
+      await agent.whenIdle();
+      assert.equal(callbacks.get('A')(terminal), false);
+      callbacks.get('B')(terminal);
+    } else {
+      assert.equal(callbacks.get('A')(terminal), true);
+      assert.equal(callbacks.get('A')(terminal), false);
+      if (mode === 'running') {
+        agent.steer(userTextMessage('AFTER_TOKEN'));
+        await new Promise(resolve => setImmediate(resolve));
+        gate.resolve();
+      }
+    }
+    await agent.whenIdle();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(steers, []);
+    const records = agent.session.snapshotEvents().filter(e => e.type === 'plugin:dsh-external-agents/bg-task');
+    assert.deepEqual(records.map(e => e.data.status), mode === 'rebind'
+      ? ['running', 'lost', 'running', 'completed'] : ['running', mode === 'abort' ? 'lost' : 'completed']);
+    assert.equal(ctx.jobs.get(job.id, agent.id).status, ['abort', 'rebind'].includes(mode) ? 'failed' : 'completed');
+    assert.equal(prompts.length, mode === 'abort' ? 1 : mode === 'rebind' ? 3 : 2);
+    if (mode === 'running') assert.match(prompts[1], /DONE_TOKEN.*AFTER_TOKEN/s);
+    await handle.dispose();
+  });
+}

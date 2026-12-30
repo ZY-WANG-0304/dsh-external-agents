@@ -3219,6 +3219,13 @@ test('reply badge avoids misclassifying third-party or native routes before stor
   }
 });
 
+function stubRegistryBackgroundImports(source) {
+  return source.replace("import { readCliBinding, saveBackgroundTaskRecord } from './binding-store.mjs';",
+    'const readCliBinding = () => undefined, saveBackgroundTaskRecord = () => {};')
+    .replace(/from '\.\/(background-events|host-jobs-mirror)\.mjs';/g, (_, name) =>
+      `from ${JSON.stringify(new URL(`../packages/dsh-hybrid-agent-loop/src/${name}.mjs`, import.meta.url).href)};`);
+}
+
 test('registry display persistence reloads across restarts and survives driver config and order updates', async () => {
   const tempRoot = mkdtempSync(join(tmpdir(), 'dsh-ext-display-persist-'));
   const configPath = join(tempRoot, 'external-agents.json');
@@ -3231,14 +3238,14 @@ test('registry display persistence reloads across restarts and survives driver c
       'utf8',
     );
     // Load registry.mjs with lightweight stubs for @deepseek-ai/cordis and @deepseek-ai/dsh-llm so persistence runs under plain node --test.
-    const stubbedSrc = registrySrc
+    const stubbedSrc = stubRegistryBackgroundImports(registrySrc)
       .replace(
         "import { Service } from '@deepseek-ai/cordis';",
         'class Service { static init = Symbol("init"); constructor(ctx) { this.ctx = ctx; } }',
       )
       .replace(
-        "import { LlmAdapter, LlmError, ReasoningEffortId } from '@deepseek-ai/dsh-llm';",
-        'class LlmAdapter {} class LlmError extends Error {} const ReasoningEffortId = {};',
+        "import { LlmAdapter, LlmError, ReasoningEffortId, createUserMessage } from '@deepseek-ai/dsh-llm';",
+        'class LlmAdapter {} class LlmError extends Error {} const ReasoningEffortId = {}; const createUserMessage = input => input;',
       )
       .replace(
         "from './runtime-kit.mjs';",
@@ -3803,14 +3810,14 @@ test('registry bridgeByPreset persists per-preset defaults, falls back to legacy
       new URL('../packages/dsh-hybrid-agent-loop/src/registry.mjs', import.meta.url),
       'utf8',
     );
-    const stubbedSrc = registrySrc
+    const stubbedSrc = stubRegistryBackgroundImports(registrySrc)
       .replace(
         "import { Service } from '@deepseek-ai/cordis';",
         'class Service { static init = Symbol("init"); constructor(ctx) { this.ctx = ctx; } }',
       )
       .replace(
-        "import { LlmAdapter, LlmError, ReasoningEffortId } from '@deepseek-ai/dsh-llm';",
-        'class LlmAdapter {} class LlmError extends Error {} const ReasoningEffortId = {};',
+        "import { LlmAdapter, LlmError, ReasoningEffortId, createUserMessage } from '@deepseek-ai/dsh-llm';",
+        'class LlmAdapter {} class LlmError extends Error {} const ReasoningEffortId = {}; const createUserMessage = input => input;',
       )
       .replace(
         "from './runtime-kit.mjs';",
@@ -5311,14 +5318,14 @@ test('PR #35 CR regressions: tools:false survives session edits & dynamic tools,
     const prevRegCfg = process.env.DSH_EXTERNAL_AGENTS_CONFIG_PATH;
     process.env.DSH_EXTERNAL_AGENTS_CONFIG_PATH = regConfigPath;
     try {
-      const stubbedRegSrc = registrySrc
+      const stubbedRegSrc = stubRegistryBackgroundImports(registrySrc)
         .replace(
           "import { Service } from '@deepseek-ai/cordis';",
           'class Service { static init = Symbol("init"); constructor(ctx) { this.ctx = ctx; } }',
         )
         .replace(
-          "import { LlmAdapter, LlmError, ReasoningEffortId } from '@deepseek-ai/dsh-llm';",
-          'class LlmAdapter {} class LlmError extends Error {} const ReasoningEffortId = {};',
+          "import { LlmAdapter, LlmError, ReasoningEffortId, createUserMessage } from '@deepseek-ai/dsh-llm';",
+          'class LlmAdapter {} class LlmError extends Error {} const ReasoningEffortId = {}; const createUserMessage = input => input;',
         )
         .replace(
           "from './runtime-kit.mjs';",
@@ -5921,8 +5928,10 @@ test('TurnInputItem protocol: mapping, metadata extraction, ordering, immutabili
   );
   assert.equal(assembled[2].mode, 'incremental');
 
-  // 3. Default renderer unconditionally skips plan-mode, agent-instructions, and skill-catalog, wraps non-XML context
-  const rendered = renderDefaultTurnPrompt(assembled);
+  // 3. Protocol-level filterTurnInputItems handles conditional skipping; renderDefaultTurnPrompt faithfully renders delivered items
+  const { filterTurnInputItems } = await import('../packages/dsh-hybrid-agent-loop/src/turn-input.mjs');
+  const filtered = filterTurnInputItems(assembled, { skipSkillCatalog: true });
+  const rendered = renderDefaultTurnPrompt(filtered);
   assert.equal(rendered.attachments.length, 1);
   assert.doesNotMatch(rendered.prompt, /Plan mode is now active/);
   assert.doesNotMatch(rendered.prompt, /Instructions from: AGENTS\.md/);
@@ -5932,13 +5941,20 @@ test('TurnInputItem protocol: mapping, metadata extraction, ordering, immutabili
   assert.doesNotMatch(rendered.prompt, /<dsh-context[^>]*><skill_content/);
   assert.match(rendered.prompt, /Current user request:\nCheck this\n\n\[Image 1\]\n\n\[File: spec\.md at \/tmp\/spec\.md\]$/);
 
-  // 4. Context-only wakeup (no user item) does not emit Current user request:
+  // When host bridge / native skills did NOT deliver a catalog (e.g. minimal preset), skill-catalog is preserved
+  const minimalFiltered = filterTurnInputItems(assembled, { skipSkillCatalog: false });
+  assert.match(renderDefaultTurnPrompt(minimalFiltered).prompt, /<system-reminder>skills<\/system-reminder>/);
+
+  // 4. Notice-only wakeup (no user item) emits <dsh-notice> with summary + actionable prompt, never Current user request:
   const contextOnly = mapMessagesToTurnItems([
     { id: 's1', source: { kind: 'schedule', form: 'notice', summary: 'Daily check' }, content: [{ type: 'text', text: 'Run daily check' }] },
   ], baseOpts);
   const renderedContextOnly = renderDefaultTurnPrompt(contextOnly);
   assert.doesNotMatch(renderedContextOnly.prompt, /Current user request:/);
-  assert.match(renderedContextOnly.prompt, /<dsh-context source="schedule" form="notice">\nRun daily check\n<\/dsh-context>/);
+  assert.match(
+    renderedContextOnly.prompt,
+    /<dsh-notice source="schedule" form="notice" summary="Daily check">\nRun daily check\n<\/dsh-notice>\n\nRespond to the host notification or relay above\.$/,
+  );
 
   // 5. Empty retry is valid and renders to "Continue."
   const retryItems = mapMessagesToTurnItems([
@@ -5987,7 +6003,8 @@ test('groupItemsIntoTurns skips ephemeral/redundant context sources and retains 
 test('Codex, Claude, and Antigravity drivers apply provider-specific TurnInputItem routing', async () => {
   const root = mkdtempSync(join(tmpdir(), 'dsh-items-drivers-'));
   try {
-    const items = [
+    const { filterTurnInputItems } = await import('../packages/dsh-hybrid-agent-loop/src/turn-input.mjs');
+    const rawItems = [
       { kind: 'handoff', mode: 'incremental', text: '<conversation-handoff>prior</conversation-handoff>' },
       {
         kind: 'context',
@@ -6011,8 +6028,8 @@ test('Codex, Claude, and Antigravity drivers apply provider-specific TurnInputIt
         kind: 'context',
         source: 'agent-instructions',
         form: 'instructions',
-        paths: ['AGENTS.md'],
-        label: 'AGENTS.md',
+        paths: ['packages/sub/AGENTS.md'],
+        label: 'packages/sub/AGENTS.md',
         text: '<system-reminder>AGENTS_DELTA</system-reminder>',
       },
       { kind: 'context', source: 'plan-mode', form: 'notice', text: 'PLAN_NOTICE' },
@@ -6020,8 +6037,10 @@ test('Codex, Claude, and Antigravity drivers apply provider-specific TurnInputIt
       { kind: 'context', source: 'time-context', form: 'snapshot', text: 'TIME_NOW' },
       { kind: 'user', text: 'USER_REQUEST' },
     ];
+    // Protocol layer performs filtering (skips baseline instructions, plan-mode, and deduplicated skill-catalog; keeps subdir delta)
+    const items = filterTurnInputItems(rawItems, { skipSkillCatalog: true });
 
-    // Codex: skips all agent-instructions, plan-mode, and skill-catalog
+    // Codex: faithfully renders protocol-filtered items (keeps non-baseline subdir AGENTS_DELTA)
     const codexLog = join(root, 'codex.json');
     const fakeCodex = join(root, 'codex.mjs');
     writeFileSync(fakeCodex, `#!${process.execPath}
@@ -6046,9 +6065,9 @@ createInterface({ input: process.stdin }).on('line', line => {
     ).done;
     const codexTurn = JSON.parse(readFileSync(codexLog, 'utf8')).find((m) => m.method === 'turn/start');
     const codexTexts = codexTurn.params.input.map((b) => b.text);
-    assert.equal(codexTexts.some((t) => t.includes('AGENTS_ONLY')), false, 'Codex skips agent-instructions');
-    assert.equal(codexTexts.some((t) => t.includes('CLAUDE_ONLY')), false, 'Codex skips agent-instructions');
-    assert.equal(codexTexts.some((t) => t.includes('AGENTS_DELTA')), false, 'Codex skips agent-instructions');
+    assert.equal(codexTexts.some((t) => t.includes('AGENTS_ONLY')), false, 'protocol filters baseline instructions');
+    assert.equal(codexTexts.some((t) => t.includes('CLAUDE_ONLY')), false, 'protocol filters baseline instructions');
+    assert.equal(codexTexts.some((t) => t.includes('AGENTS_DELTA')), true, 'Codex preserves non-baseline instructions');
     assert.equal(codexTexts.some((t) => t.includes('PLAN_NOTICE')), false);
     assert.equal(codexTexts.some((t) => t.includes('CATALOG')), false);
     assert.equal(codexTexts.some((t) => t.includes('<dsh-context source="time-context" form="snapshot">\nTIME_NOW\n</dsh-context>')), true);
@@ -6069,14 +6088,14 @@ createInterface({ input: process.stdin }).on('line', line => {
   }
 });`, { mode: 0o755 });
     const claude = createClaudeDriver({ binaryPath: fakeClaude });
-    const claudeDirectItems = [
+    const claudeDirectItems = filterTurnInputItems([
       { kind: 'context', source: 'agent-instructions', form: 'instructions', baseline: true, paths: ['CLAUDE.md'], text: '<system-reminder>CLAUDE_ONLY</system-reminder>' },
       { kind: 'context', source: 'plan-mode', form: 'notice', text: 'PLAN_NOTICE' },
       { kind: 'context', source: 'skill-catalog', form: 'catalog', text: '<system-reminder>CATALOG</system-reminder>' },
       { kind: 'user', text: '/dsh-doc USER_REQUEST' },
       { kind: 'context', source: 'skill-invocation', form: 'instructions', label: 'dsh-doc', text: '<skill_content name="dsh-doc">NATIVE_SKILL_BODY</skill_content>' },
       { kind: 'context', source: 'skill-invocation', form: 'instructions', label: 'private-only', text: '<skill_content name="private-only">PRIVATE_SKILL_BODY</skill_content>' },
-    ];
+    ], { skipSkillCatalog: true });
     await claude.startTurn(
       {
         cwd: root,
@@ -6153,18 +6172,18 @@ createInterface({ input: process.stdin }).on('line', line => {
     assert.deepEqual(agyPrompt[0].annotations, { audience: ['assistant'] });
     assert.equal(agyPrompt.at(-1).annotations, undefined);
 
-    // All-skipped items must reject instead of falling back to input.prompt
-    const onlySkipped = [{ kind: 'context', source: 'plan-mode', form: 'notice', text: 'SKIP_ME' }];
+    // Empty deliverable items must reject instead of falling back to input.prompt
+    const emptyDeliverable = [{ kind: 'context', source: 'time-context', form: 'snapshot', text: '   ' }];
     await assert.rejects(
-      () => codex.startTurn({ cwd: root, permission: 'default', prompt: 'LEAKED_PROMPT', items: onlySkipped }, { emit() {}, request: async () => ({ supported: false }) }).done,
+      () => codex.startTurn({ cwd: root, permission: 'default', prompt: 'LEAKED_PROMPT', items: emptyDeliverable }, { emit() {}, request: async () => ({ supported: false }) }).done,
       /no deliverable items/i,
     );
     await assert.rejects(
-      () => claude.startTurn({ cwd: root, permission: 'default', prompt: 'LEAKED_PROMPT', items: onlySkipped }, { emit() {}, request: async () => ({ supported: false }) }).done,
+      () => claude.startTurn({ cwd: root, permission: 'default', prompt: 'LEAKED_PROMPT', items: emptyDeliverable }, { emit() {}, request: async () => ({ supported: false }) }).done,
       /no deliverable items/i,
     );
     await assert.rejects(
-      () => agy.startTurn({ cwd: root, permission: 'default', prompt: 'LEAKED_PROMPT', items: onlySkipped }, { emit() {}, request: async () => ({ supported: false }) }).done,
+      () => agy.startTurn({ cwd: root, permission: 'default', prompt: 'LEAKED_PROMPT', items: emptyDeliverable }, { emit() {}, request: async () => ({ supported: false }) }).done,
       /no deliverable items/i,
     );
   } finally {
@@ -6283,4 +6302,550 @@ rl.once('line', () => {
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+function mappingProbe(t, createDriver, respond, input = {}) {
+  const root = mkdtempSync(join(tmpdir(), 'driver-mapping-'));
+  const binaryPath = join(root, 'probe.mjs');
+  writeFileSync(binaryPath, `#!${process.execPath}
+import { createInterface } from 'node:readline';
+const respond = ${respond.toString()};
+createInterface({ input: process.stdin }).on('line', line => {
+  const message = JSON.parse(line);
+  const send = event => console.log(JSON.stringify(event));
+  const reply = result => send({ jsonrpc: '2.0', id: message.id, result });
+  if (message.method === 'initialize') return reply({ agentCapabilities: { sessionCapabilities: { fork: {} } } });
+  if (message.method === 'thread/start') return reply({ thread: { id: 'current' } });
+  if (message.method === 'session/new') return reply({ sessionId: 'current' });
+  if (message.method !== 'initialized') respond(message, send, reply);
+});`, { mode: 0o755 });
+  const controller = new AbortController();
+  t.after(() => { controller.abort(); rmSync(root, { recursive: true, force: true }); });
+  const events = [];
+  const handle = createDriver({ binaryPath }).startTurn({
+    cwd: root, permission: 'default', prompt: 'hello', signal: controller.signal, ...input,
+  }, { emit: event => events.push(event), request: async () => ({ allow: false }) });
+  return { events, done: handle.done };
+}
+
+test('Live steer delivery split: strict FIFO holds async notices and blocks trailing human steer until head clears, unless safeNoticeSteer is enabled', async () => {
+  const { liveSteering } = await import('../packages/dsh-hybrid-agent-loop/src/live-steer.mjs');
+
+  const makeHarness = ({ safeNoticeSteer = false } = {}) => {
+    const queue = [];
+    const steered = [];
+    const acked = [];
+    const discardListeners = new Set();
+    const ac = new AbortController();
+    const lifetime = new AbortController();
+    const host = {
+      lifetime: lifetime.signal,
+      head: () => queue[0],
+      admit: async () => true,
+      admittedMessages: msg => [msg],
+      acknowledge(msg) {
+        const idx = queue.indexOf(msg);
+        if (idx >= 0) queue.splice(idx, 1);
+        acked.push(msg.id);
+      },
+      onDiscard(cb) {
+        discardListeners.add(cb);
+        return () => discardListeners.delete(cb);
+      },
+      report(err) { throw err; },
+    };
+    const handle = {
+      steer: async text => { steered.push(text); return true; },
+    };
+    const live = liveSteering(
+      host,
+      handle,
+      ac.signal,
+      ac.signal,
+      () => true,
+      msgs => ({ text: msgs[0].content[0].text, imageAttachments: [] }),
+      { safeNoticeSteer },
+    );
+    return {
+      queue, steered, acked, live,
+      discardHead() {
+        queue.shift();
+        for (const cb of discardListeners) cb();
+      },
+    };
+  };
+
+  // Case 1: Default (safeNoticeSteer: false) — notice stays queued and strict FIFO holds trailing human steer
+  const h1 = makeHarness({ safeNoticeSteer: false });
+  const noticeMsg = { id: 'n1', source: { kind: 'subagent-settled', form: 'relay' }, content: [{ type: 'text', text: 'Subagent done' }] };
+  const humanMsg = { id: 'u1', source: { kind: 'user' }, content: [{ type: 'text', text: 'Human steer' }] };
+  h1.queue.push(noticeMsg);
+  h1.live.offer(noticeMsg);
+  h1.queue.push(humanMsg);
+  h1.live.offer(humanMsg);
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.deepEqual(h1.steered, [], 'neither notice nor trailing human steer bypasses FIFO head');
+  assert.deepEqual(h1.acked, []);
+
+  // Once the blocking notice head is discarded, the trailing human steer is delivered immediately
+  h1.discardHead();
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.deepEqual(h1.steered, ['Human steer']);
+  assert.deepEqual(h1.acked, ['u1']);
+  h1.live.close();
+
+  // Case 2: safeNoticeSteer: true — async notice/relay is delivered live via handle.steer
+  const h2 = makeHarness({ safeNoticeSteer: true });
+  const relayMsg = { id: 'n2', source: { kind: 'agent-message', form: 'relay' }, content: [{ type: 'text', text: 'Peer update' }] };
+  h2.queue.push(relayMsg);
+  h2.live.offer(relayMsg);
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.deepEqual(h2.steered, ['Peer update']);
+  assert.deepEqual(h2.acked, ['n2']);
+  h2.live.close();
+});
+
+test('Notice and relay items wrap even <system-reminder> payloads in <dsh-notice>/<dsh-relay> with summary', async () => {
+  const { formatContextItemText, classifyContextTag } = await import('../packages/dsh-hybrid-agent-loop/src/turn-input.mjs');
+  const { formatExternalContextText } = await import('../packages/dsh-external-agent-providers/src/turn-input-format.mjs');
+
+  const relayWithReminder = {
+    source: 'subagent-settled',
+    form: 'relay',
+    summary: 'Worker finished tests',
+    text: '<system-reminder>Child output here</system-reminder>',
+  };
+  assert.equal(classifyContextTag(relayWithReminder), 'dsh-relay');
+  const expectedRelay =
+    '<dsh-relay source="subagent-settled" form="relay" summary="Worker finished tests">\n' +
+    '<system-reminder>Child output here</system-reminder>\n' +
+    '</dsh-relay>';
+  assert.equal(formatContextItemText(relayWithReminder), expectedRelay);
+  assert.equal(formatExternalContextText(relayWithReminder), expectedRelay);
+
+  const alreadyWrappedNotice = {
+    source: 'schedule',
+    form: 'notice',
+    summary: 'Hourly',
+    text: '<dsh-notice source="schedule">Already wrapped</dsh-notice>',
+  };
+  assert.equal(formatContextItemText(alreadyWrappedNotice), alreadyWrappedNotice.text);
+  assert.equal(formatExternalContextText(alreadyWrappedNotice), alreadyWrappedNotice.text);
+});
+
+test('Phase 2: Claude and Codex drivers map native background task notifications to task_started/updated/notification', async () => {
+  const { claudeBackgroundTaskEvent } = await import('../packages/dsh-external-agent-providers/src/drivers/claude.mjs');
+  const { codexBackgroundTaskEvent } = await import('../packages/dsh-external-agent-providers/src/drivers/codex.mjs');
+
+  assert.deepEqual(
+    claudeBackgroundTaskEvent({
+      type: 'system',
+      subtype: 'task_started',
+      task_id: 'bg-1',
+      task_type: 'local_bash',
+      description: 'pnpm test',
+      awaited: true,
+    }),
+    { type: 'task_started', taskId: 'bg-1', kind: 'shell', description: 'pnpm test', awaited: true },
+  );
+  assert.deepEqual(
+    claudeBackgroundTaskEvent({
+      type: 'system',
+      subtype: 'task_progress',
+      task_id: 'bg-1',
+      summary: '12/20 specs passing',
+    }),
+    { type: 'task_updated', taskId: 'bg-1', status: 'running', detail: '12/20 specs passing' },
+  );
+  assert.deepEqual(
+    claudeBackgroundTaskEvent({
+      type: 'system',
+      subtype: 'task_notification',
+      task_id: 'bg-1',
+      task_type: 'local_agent',
+      status: 'failed',
+      summary: '2 specs failed',
+    }),
+    { type: 'task_notification', taskId: 'bg-1', kind: 'agent', status: 'failed', summary: '2 specs failed' },
+  );
+
+  assert.equal(codexBackgroundTaskEvent('item/started', { item: {
+    type: 'commandExecution', id: 'cmd', source: 'unifiedExecStartup', processId: '123',
+  } }), undefined);
+});
+
+test('Phase 2: BackgroundEventHub routes out-of-turn task_notification into DSH Inbox with ownership, archive, and dedup guards', async () => {
+  const { createBackgroundEventHub } = await import('../packages/dsh-hybrid-agent-loop/src/background-events.mjs');
+  const { BG_TASK_RECORD_TYPE, CURRENT_PROCESS_BOOT_ID, collectActiveBackgroundTasks } = await import('../packages/dsh-hybrid-agent-loop/src/history.mjs');
+
+  const events = [];
+  const followups = [];
+  const steers = [];
+  let archived = false;
+  let currentExternalId = 'ext-thread-1';
+  let disposedCount = 0;
+  let emitFromDriver = null;
+
+  const session = {
+    id: 'dsh-sess-1',
+    snapshotEvents: () => events,
+  };
+  const agent = {
+    id: 'dsh-sess-1',
+    status: 'idle',
+    session,
+    followup(msg) { followups.push(msg); },
+    steer(msg) { steers.push(msg); },
+  };
+  const driver = {
+    id: 'persistent-codex',
+    capabilities: { backgroundEvents: true },
+    subscribeBackgroundEvents(extId, onEvent) {
+      assert.equal(extId, 'ext-thread-1');
+      emitFromDriver = onEvent;
+      return () => { disposedCount += 1; };
+    },
+  };
+
+  const hub = createBackgroundEventHub({
+    getAgent: id => (id === 'dsh-sess-1' ? agent : undefined),
+    isArchived: () => archived,
+    readBinding: () => ({ engine: 'persistent-codex', externalSessionId: currentExternalId, inheritedFromFork: false }),
+    saveTaskRecord: (_s, record) => {
+      events.push({ seq: events.length, type: BG_TASK_RECORD_TYPE, data: record });
+    },
+    createMessage: input => ({ id: `msg-${followups.length + steers.length + 1}`, role: 'user', ...input }),
+    bootId: CURRENT_PROCESS_BOOT_ID,
+  });
+
+  assert.equal(hub.ensureSubscribed('dsh-sess-1', driver, 'ext-thread-1'), true);
+  assert.equal(hub.activeCount, 1);
+
+  // 1. Out-of-turn task_started & task_updated record state without waking Inbox
+  assert.equal(emitFromDriver({ type: 'task_started', taskId: 'job-1', kind: 'shell', description: 'e2e suite', awaited: true }), true);
+  assert.equal(emitFromDriver({ type: 'task_updated', taskId: 'job-1', detail: 'running shard 2/2' }), true);
+  assert.equal(followups.length, 0);
+  assert.equal(steers.length, 0);
+  assert.equal(collectActiveBackgroundTasks(session).length, 1);
+  assert.equal(collectActiveBackgroundTasks(session)[0].awaited, true);
+
+  // 2. Idle agent receives task_notification -> routed to agent.followup with external-background-task source
+  assert.equal(
+    emitFromDriver({ type: 'task_notification', taskId: 'job-1', status: 'completed', summary: 'All 48 e2e passed' }),
+    true,
+  );
+  assert.equal(followups.length, 1);
+  assert.equal(followups[0].source.kind, 'external-background-task');
+  assert.equal(followups[0].source.form, 'notice');
+  assert.equal(followups[0].source.engine, 'persistent-codex');
+  assert.equal(followups[0].source.taskId, 'job-1');
+  assert.equal(followups[0].source.status, 'completed');
+  assert.match(followups[0].source.summary, /persistent-codex background shell completed: e2e suite/);
+  assert.match(followups[0].content[0].text, /All 48 e2e passed/);
+  assert.equal(collectActiveBackgroundTasks(session).length, 0, 'completed task leaves active list');
+
+  // 3. Duplicate terminal notification for the same taskId is deduplicated
+  assert.equal(
+    emitFromDriver({ type: 'task_notification', taskId: 'job-1', status: 'completed', summary: 'Duplicate' }),
+    false,
+  );
+  assert.equal(followups.length, 1);
+
+  assert.equal(emitFromDriver({ type: 'task_updated', taskId: 'job-1', status: 'running' }), false);
+  assert.equal(collectActiveBackgroundTasks(session).length, 0);
+
+  // 4. Running agent receives task_notification -> routed to agent.steer (subject to Phase 1 FIFO / safeNoticeSteer)
+  agent.status = 'running';
+  assert.equal(
+    emitFromDriver({ type: 'task_notification', taskId: 'job-2', kind: 'agent', description: 'review worker', status: 'failed', summary: 'Lint error' }),
+    true,
+  );
+  assert.equal(steers.length, 1);
+  assert.equal(steers[0].source.kind, 'external-background-task');
+  assert.equal(steers[0].source.status, 'failed');
+
+  // 5. Ownership mismatch (session switched to a different externalSessionId) -> blocked
+  currentExternalId = 'ext-thread-2';
+  assert.equal(
+    emitFromDriver({ type: 'task_notification', taskId: 'job-3', status: 'completed', summary: 'Stale thread' }),
+    false,
+  );
+  assert.equal(steers.length, 1);
+
+  // 6. Archived session -> blocked and subscription auto-disposed
+  currentExternalId = 'ext-thread-1';
+  archived = true;
+  assert.equal(
+    emitFromDriver({ type: 'task_notification', taskId: 'job-4', status: 'completed', summary: 'Archived' }),
+    false,
+  );
+  assert.equal(disposedCount, 1);
+  assert.equal(hub.activeCount, 0);
+});
+
+test('Phase 2: HostJobsMirror bridges protocol task_* events to optional ctx.jobs without coupling or double delivery', async () => {
+  const { createHostJobsMirror } = await import('../packages/dsh-hybrid-agent-loop/src/host-jobs-mirror.mjs');
+
+  // 1. Clean no-op when ctx.jobs is not mounted
+  const noopMirror = createHostJobsMirror({ getJobs: () => undefined });
+  assert.equal(
+    noopMirror.observe({
+      sessionId: 's1',
+      engine: 'codex',
+      eventType: 'task_started',
+      task: { taskId: 't1', kind: 'shell', description: 'pnpm test' },
+    }),
+    false,
+  );
+  assert.equal(noopMirror.activeCount, 0);
+
+  // 2. Full lifecycle mirror onto ctx.jobs: start -> progress/append -> wait(suppressHostDelivery) -> settle
+  const startedJobs = [];
+  const waitedJobIds = [];
+  let seq = 0;
+  const fakeJobs = {
+    start(spec) {
+      const id = `${spec.kind}-${++seq}`;
+      const record = { id, spec, progress: [], chunks: [], hooks: null };
+      const handle = {
+        id,
+        append(text) { record.chunks.push(text); },
+        updateProgress(line) { record.progress.push(line); },
+      };
+      record.hooks = spec.run(handle);
+      startedJobs.push(record);
+      return { id };
+    },
+    wait(jobId, timeoutMs, owner) {
+      waitedJobIds.push({ jobId, timeoutMs, owner });
+      return Promise.resolve();
+    },
+  };
+
+  const mirror = createHostJobsMirror({ getJobs: () => fakeJobs });
+  assert.equal(
+    mirror.observe({
+      sessionId: 's1',
+      engine: 'codex',
+      eventType: 'task_started',
+      task: { taskId: 'e2e-1', kind: 'shell', description: 'pnpm test:e2e', awaited: true },
+    }),
+    true,
+  );
+  assert.equal(mirror.activeCount, 1);
+  assert.equal(startedJobs.length, 1);
+  assert.equal(startedJobs[0].spec.kind, 'bash');
+  assert.equal(startedJobs[0].spec.label, '[codex] pnpm test:e2e (awaited)');
+  assert.equal(startedJobs[0].spec.owner, 's1');
+
+  mirror.observe({
+    sessionId: 's1',
+    engine: 'codex',
+    eventType: 'task_updated',
+    task: { taskId: 'e2e-1', detail: '24/48 specs passing' },
+  });
+  assert.deepEqual(startedJobs[0].progress, ['24/48 specs passing']);
+  assert.deepEqual(startedJobs[0].chunks, ['24/48 specs passing\n']);
+
+  mirror.observe({
+    sessionId: 's1',
+    engine: 'codex',
+    eventType: 'task_notification',
+    task: { taskId: 'e2e-1', status: 'completed', summary: 'All 48 passed' },
+    suppressHostDelivery: true,
+  });
+  assert.equal(mirror.activeCount, 0);
+  assert.deepEqual(waitedJobIds, [{ jobId: 'bash-1', timeoutMs: 5_000, owner: 's1' }], 'marks settlement awaited to prevent dsh-tool-jobs duplicate wakeup');
+  const outcome = await startedJobs[0].hooks.done;
+  assert.deepEqual(outcome, { status: 'completed', detail: 'All 48 passed', result: 'All 48 passed' });
+
+  assert.equal(mirror.observe({ sessionId: 's1', engine: 'codex', eventType: 'task_updated',
+    task: { taskId: 'e2e-1', status: 'running' } }), false);
+  assert.equal(mirror.activeCount, 0);
+
+  // 3. Human stop from DSH job list triggers optional driver cancel callback and settles killed
+  const cancelReasons = [];
+  mirror.observe({
+    sessionId: 's1',
+    engine: 'claude',
+    eventType: 'task_started',
+    task: { taskId: 'dev-1', kind: 'agent', description: 'review worker' },
+    onCancel: reason => cancelReasons.push(reason),
+  });
+  assert.equal(startedJobs[1].spec.kind, 'subagent');
+  startedJobs[1].hooks.cancel('User clicked stop');
+  assert.deepEqual(cancelReasons, ['User clicked stop']);
+  assert.equal(mirror.activeCount, 1, 'stop request alone cannot prove the child stopped');
+  mirror.observe({
+    sessionId: 's1', engine: 'claude', eventType: 'task_notification',
+    task: { taskId: 'dev-1', status: 'killed' },
+  });
+  assert.equal(mirror.activeCount, 0);
+  assert.deepEqual(await startedJobs[1].hooks.done, { status: 'killed', detail: 'killed' });
+
+  mirror.observe({ sessionId: 's1', engine: 'claude', eventType: 'task_started',
+    task: { taskId: 'declined' }, onCancel: () => false });
+  assert.throws(() => startedJobs[2].hooks.cancel(), /declined/);
+  mirror.disposeAll();
+  assert.equal((await startedJobs[2].hooks.done).status, 'failed');
+});
+
+for (const create of [createCodexDriver, createClaudeDriver]) {
+  test(`background: ${create.name} keeps only owned work after turn and stops the right task`, { timeout: 5000 }, async t => {
+    let driver;
+    const terminal = Promise.withResolvers();
+    const { events, done } = mappingProbe(t, opts => {
+      driver = create(opts);
+      const dispose = driver.subscribeBackgroundEvents('current', e => terminal.resolve(e));
+      t.after(dispose);
+      return driver;
+    }, (msg, send, reply) => {
+      if (msg.method === 'turn/start') {
+        reply({ turn: { id: 'parent' } });
+        send({ method: 'item/completed', params: { threadId: 'current', turnId: 'parent', item: {
+          type: 'collabAgentToolCall', tool: 'spawnAgent', senderThreadId: 'current', receiverThreadIds: ['worker'],
+          agentsStates: { worker: { status: 'running' } }, id: 'call', status: 'completed', prompt: 'check',
+        } } });
+        send({ method: 'turn/completed', params: { threadId: 'current', turn: { id: 'parent', status: 'completed' } } });
+      }
+      if (msg.method === 'thread/turns/list' && msg.params.threadId === 'worker') reply({ data: [{ id: 'child', status: 'inProgress' }] });
+      if (msg.method === 'turn/interrupt' && msg.params.threadId === 'worker' && msg.params.turnId === 'child') {
+        reply({});
+        send({ method: 'turn/completed', params: { threadId: 'worker', turn: { id: 'child', status: 'interrupted' } } });
+      }
+      if (msg.request?.subtype === 'initialize') {
+        send({ type: 'control_response', response: { request_id: msg.request_id, subtype: 'success' } });
+        send({ type: 'control_request', request_id: 'first', request: { subtype: 'hook_callback',
+          callback_id: msg.request.hooks.UserPromptSubmit[0].hookCallbackIds[0], input: { hook_event_name: 'UserPromptSubmit' } } });
+      }
+      if (msg.type === 'user') {
+        send({ type: 'system', session_id: 'current', subtype: 'task_started', task_id: 'worker', description: 'check' });
+        send({ type: 'result', subtype: 'success', result: 'ok' });
+      }
+      if (msg.request?.subtype === 'stop_task' && msg.request.task_id === 'worker') {
+        if (!globalThis.declined) {
+          globalThis.declined = true;
+          return send({ type: 'control_response', response: { request_id: msg.request_id, subtype: 'error', error: 'refused' } });
+        }
+        send({ type: 'system', session_id: 'current', subtype: 'task_notification', task_id: 'worker', status: 'stopped' });
+      }
+    });
+    await done;
+    assert.equal(events.filter(e => e.type === 'task_started').length, 1);
+    assert.equal(await driver.cancelBackgroundTask('foreign', 'worker'), false);
+    if (create === createClaudeDriver) assert.equal(await driver.cancelBackgroundTask('current', 'worker'), false);
+    assert.equal(await driver.cancelBackgroundTask('current', 'worker'), true);
+    const event = await terminal.promise;
+    assert.equal(event.taskId, 'worker');
+    assert.ok(['killed', 'interrupted'].includes(event.status));
+  });
+}
+
+test('Claude registers a process-local hook, blocks detached prompts and keeps terminal delivery', {timeout:4000}, async t => {
+  const terminal = Promise.withResolvers();
+  const { done } = mappingProbe(t, opts => {
+    const driver = createClaudeDriver(opts);
+    t.after(driver.subscribeBackgroundEvents('S', e => terminal.resolve(e)));
+    return driver;
+  }, (msg, send) => {
+    const hook = id => send({ type: 'control_request', request_id: id,
+      request: { subtype: 'hook_callback', callback_id: globalThis.cb, input: { hook_event_name: 'UserPromptSubmit' } } });
+    if (msg.request?.subtype === 'initialize') {
+      const rule = msg.request.hooks.UserPromptSubmit[0];
+      if (rule.onFailure !== 'block') process.exit(2);
+      globalThis.cb = rule.hookCallbackIds[0];
+      send({ type: 'control_response', response: { request_id: msg.request_id, subtype: 'success' } });
+    }
+    if (msg.type === 'user') {
+      if (!globalThis.cb) process.exit(3);
+      hook('initial');
+    }
+    if (msg.response?.request_id === 'initial' && !msg.response.response.decision) {
+      send({ type: 'system', subtype: 'task_started', task_id: 'T', session_id: 'S' });
+      send({ type: 'result', subtype: 'success' });
+      hook('auto');
+    }
+    if (msg.response?.request_id === 'auto' && msg.response.response.decision === 'block') {
+      send({ type: 'system', subtype: 'task_notification', task_id: 'T', status: 'completed' });
+    }
+  });
+  await done;
+  assert.equal((await terminal.promise).status, 'completed');
+});
+
+test('handoff bounds active tasks even without history', async () => {
+  const { BG_TASK_RECORD_TYPE, CURRENT_PROCESS_BOOT_ID } = await import('../packages/dsh-hybrid-agent-loop/src/history.mjs');
+  const session = { snapshotEvents: () => Array.from({length:30}, (_, seq) => ({
+    seq, type: BG_TASK_RECORD_TYPE, data: { engine:'worker', taskId:String(seq), bootId:CURRENT_PROCESS_BOOT_ID,
+      status:'running', description:'x'.repeat(160), detail:'y'.repeat(120) },
+  })) };
+  assert.equal(buildBudgetedHandoff(session, { maxChars: 0 }).text, '');
+  const result = buildBudgetedHandoff(session, { maxTokens: 512 });
+  assert.ok(result.text.length <= result.charBudget);
+  assert.match(result.text, /omitted/);
+});
+
+test('background RPC timeout leaves foreground transport available', async t => {
+  const { spawnJsonLineProcess } = await import('../packages/dsh-external-agent-providers/src/runtime-kit.mjs');
+  const proc = spawnJsonLineProcess({ binary: process.execPath, args: ['-e', 'process.stdin.resume()'], onMessage() {} });
+  t.after(() => proc.complete());
+  await assert.rejects(proc.rpc('thread/turns/list', {}, undefined, 40), /timed out/);
+  assert.equal(proc.writeLine({ type: 'user' }), true);
+});
+
+test('disconnected CLI reports lost ownership, without claiming the task stopped', async () => {
+  const { backgroundSessions } = await import('../packages/dsh-external-agent-providers/src/drivers/background.mjs');
+  const sessions = backgroundSessions();
+  const terminal = Promise.withResolvers();
+  sessions.api.subscribeBackgroundEvents('S', terminal.resolve);
+  const owner = sessions.turn({ emit() {} });
+  owner.id = 'S';
+  const proc = { ...Promise.withResolvers(), detachTurn() {}, complete() {} };
+  proc.done = proc.promise;
+  const done = owner.watch(proc);
+  owner.emit({ type: 'task_started', taskId: 'T' });
+  owner.finish(proc);
+  await done;
+  proc.reject(new Error('connection lost'));
+  assert.equal((await terminal.promise).status, 'lost');
+});
+
+test('legacy prompt preserves interleaved notices and user input', async () => {
+  const { renderDefaultTurnPrompt } = await import('../packages/dsh-hybrid-agent-loop/src/turn-input.mjs');
+  const notice = text => ({ kind: 'context', source: 'schedule', form: 'notice', text });
+  const { prompt } = renderDefaultTurnPrompt([notice('N111'), { kind: 'user', text: 'U222' }, notice('N333')]);
+  assert.match(prompt, /N111.*U222.*N333/s);
+});
+
+for (const input of [{ externalSessionId: 'S' }, { forkFromSessionId: 'P' }]) {
+  test('Claude ignores empty historical result before prompt admission ' + Object.keys(input)[0], async t => {
+    const { done, events } = mappingProbe(t, createClaudeDriver, (msg, send) => {
+      if (msg.request?.subtype === 'initialize') {
+        globalThis.cb = msg.request.hooks.UserPromptSubmit[0].hookCallbackIds[0];
+        send({ type: 'control_response', response: { request_id: msg.request_id, subtype: 'success' } });
+      }
+      if (msg.type === 'user') {
+        send({ type: 'result', session_id: 'S', subtype: 'success', is_error: false, num_turns: 0, result: '' });
+        send({ type: 'control_request', request_id: 'current', request: { subtype: 'hook_callback',
+          callback_id: globalThis.cb, input: { hook_event_name: 'UserPromptSubmit' } } });
+      }
+      if (msg.response?.request_id === 'current' && !msg.response.response.decision) {
+        send({ type: 'result', session_id: 'S', subtype: 'success', num_turns: 1, result: 'accepted' });
+      }
+    }, input);
+    await done;
+    assert.deepEqual(events.filter(e => e.type === 'text_delta').map(e => e.text), ['accepted']);
+  });
+}
+
+test('Claude disambiguates active host tasks from historical stop hints', async t => {
+  const { done, events } = mappingProbe(t, createClaudeDriver, (msg, send) => {
+    if (msg.type === 'user') send({ type: 'result', subtype: 'success', result: JSON.stringify(msg.message.content) });
+  }, { items: [
+    { kind: 'handoff', text: '<active-background-tasks>task X</active-background-tasks>' },
+    { kind: 'user', text: 'continue' },
+  ] });
+  await done;
+  const text = events.find(e => e.type === 'text_delta').text;
+  assert.match(text, /task X.*does not confirm termination.*continue/s);
 });

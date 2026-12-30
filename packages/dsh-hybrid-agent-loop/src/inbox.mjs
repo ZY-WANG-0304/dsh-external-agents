@@ -66,6 +66,7 @@ export class HybridLoopInbox {
     this.readState = readState;
     this.session = session;
     this.dispatch = dispatch;
+    this.discardListeners = new Set();
   }
 
   get nextTurn() {
@@ -165,7 +166,8 @@ export class HybridLoopInbox {
     };
     const removed = inbox.slice(actualStart, actualStart + actualDeleteCount);
     const event = this.session.append('agent/inbox/spliced', splice);
-    if (discardRemoved) {
+    if (discardRemoved && removed.length) {
+      for (const listener of this.discardListeners) listener();
       for (const message of removed) {
         this.dispatch.emit('agent/inbox/discarded', { message });
       }
