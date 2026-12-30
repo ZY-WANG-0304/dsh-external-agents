@@ -53,7 +53,8 @@ const inboxStateSchema = z$1.object({
 /** `view` is the wire view; tracking `queues` lets canceled queue splices record settlements while pure queue writes reuse `view`. */
 const admittingStateSchema = z$1.object({
 	queues: inboxProjectionSchema,
-	view: admittingViewSchema
+	view: admittingViewSchema,
+	contextCanceled: settledEntries.optional()
 }).readonly();
 /** Apply a normalized splice and check message identities across both queues. */
 function spliceQueue(inbox, splice, removedCount) {
@@ -106,8 +107,7 @@ function appendSettled(current, entries) {
 	const next = [...current, ...entries];
 	return next.length > MAX_SETTLED ? next.slice(next.length - MAX_SETTLED) : next;
 }
-function cancelAdmittingView(view, seq) {
-	const canceled = view.admitting.map((message) => settlementOf(message, "canceled", seq));
+function cancelAdmittingView(view, canceled) {
 	return {
 		admitting: [],
 		settled: appendSettled(view.settled, canceled)
@@ -266,6 +266,27 @@ const admittingProjectionDefinition = {
 		}
 	}),
 	apply(state, event) {
+		// 0.4.0 external steps wrote context, optional system message, then user messages.
+		// Only that adjacent batch can correct a context cancellation. Keep the wire
+		// window bounded even when the claimed batch exceeds MAX_SETTLED.
+		if (state.contextCanceled && event.type !== "system/message") {
+			const { contextCanceled, ...rest } = state;
+			state = rest;
+			if (event.type === "user/message") {
+				const match = contextCanceled.find(entry => entry.id === event.data.id);
+				if (!match) return { ...rest, contextCanceled };
+				const remaining = contextCanceled.filter(entry => entry !== match);
+				const settled = rest.view.settled.filter(entry => entry.id !== match.id || entry.seq !== match.seq);
+				return {
+					...rest,
+					...remaining.length ? { contextCanceled: remaining } : {},
+					view: {
+						admitting: rest.view.admitting,
+						settled: appendSettled(settled, [{ ...match, outcome: "committed", seq: event.seq }])
+					}
+				};
+			}
+		}
 		switch (event.type) {
 			case "agent/inbox/spliced": return foldAdmittingSplice(state, event);
 			case "user/message": {
@@ -283,12 +304,15 @@ const admittingProjectionDefinition = {
 			}
 			case "request/context":
 			case "step/end":
-			case "turn/end":
+			case "turn/end": {
 				if (state.view.admitting.length === 0) return state;
+				const canceled = state.view.admitting.map(message => settlementOf(message, "canceled", event.seq));
 				return {
 					...state,
-					view: cancelAdmittingView(state.view, event.seq)
+					...event.type === "request/context" ? { contextCanceled: canceled } : {},
+					view: cancelAdmittingView(state.view, canceled)
 				};
+			}
 			case "session/end-seed":
 				if (event.data.inherited !== true || state.view.admitting.length === 0 && state.view.settled.length === 0) return state;
 				return {
@@ -306,7 +330,7 @@ const admittingProjectionDefinition = {
 		view: ({ view }) => toInboxWireState(view),
 		summary: false
 	},
-	stateVersion: 1
+	stateVersion: 2
 };
 /**
 * Driver-owned durable Inbox implementation used by ReactLoopAgent and focused

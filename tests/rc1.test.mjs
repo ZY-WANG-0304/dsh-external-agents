@@ -1578,6 +1578,46 @@ test('cancel during preparation returns the claim without starting a driver', as
   assert.ok(!agent.session.snapshotEvents().some(e => ['step/start', 'user/message'].includes(e.type)));
 });
 
+async function replayLegacyAdmission(t, count) {
+  const { ctx, agent } = await harness(t, () => ({ done: Promise.resolve() }));
+  const inputs = Array.from({ length: count }, (_, i) => createUserMessage({
+    source: { kind: 'user', rpcId: 'legacy-' + i }, content: [{ type: 'text', text: 'legacy ' + i }],
+  }));
+  agent.inbox.splice('next-step', 0, 0, inputs.slice(0, -1));
+  agent.followup(inputs.at(-1));
+  await agent.whenIdle();
+  // Recreate the 0.4.0 external opening batch, preserving the session sequence.
+  const events = agent.session.snapshotEvents();
+  const context = events.findIndex(e => e.type === 'request/context');
+  const system = events.findIndex(e => e.type === 'system/message');
+  const userIndex = events.findIndex(e => e.type === 'user/message' && e.data.id === inputs[0].id);
+  assert.ok(system >= 0 && system < userIndex && userIndex < context);
+  const legacy = [...events];
+  legacy.splice(system, 0, ...legacy.splice(context, 1));
+  const seed = legacy.map((event, i) => ({ ...event, seq: events[i].seq }));
+  const id = 'legacy-external';
+  const data = await ctx.sessionData.create(id, { cwd: process.cwd() }, { seed });
+  await data.flush();
+  await data.close();
+  const restored = await ctx.agents.resume({ resumeSessionId: id });
+  try {
+    const { view } = ctx.sessionProjections.stateOf(restored.agent.session, 'admitting');
+    assert.deepEqual(view.admitting, []);
+    const committed = seed.filter(e => e.type === 'user/message');
+    assert.equal(committed.length, count);
+    assert.deepEqual(view.settled, committed.slice(-16).map(({ data, seq }) => ({
+      id: data.id, rpcId: data.source.rpcId, outcome: 'committed', seq,
+    })));
+    assert.equal(restored.agent.inbox.hasPending, false);
+  } finally {
+    await restored.dispose();
+  }
+}
+
+for (const count of [1, 18]) {
+  test('legacy external admission: replay context before ' + count + ' messages', t => replayLegacyAdmission(t, count));
+}
+
 test('live ACK settles just the queued occurrence and survives replay of each log prefix', async t => {
   const done = Promise.withResolvers(), ready = Promise.withResolvers();
   const ack = Promise.withResolvers(), offered = Promise.withResolvers();
@@ -1620,6 +1660,10 @@ test('live ACK settles just the queued occurrence and survives replay of each lo
     const restored = await ctx.agents.resume({ resumeSessionId: id });
     const inbox = restored.agent.inbox;
     assert.deepEqual([...inbox.nextStep, ...inbox.nextTurn].map(m => m.id), cut ? [current.id] : []);
+    const { view } = ctx.sessionProjections.stateOf(restored.agent.session, 'admitting');
+    assert.deepEqual(view.admitting, []);
+    assert.deepEqual(view.settled.filter(entry => entry.id === current.id),
+      cut ? [] : [{ id: current.id, outcome: 'committed', seq: events.at(-1).seq }]);
     await restored.dispose();
   }
 });
