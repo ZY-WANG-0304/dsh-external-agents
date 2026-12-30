@@ -16,7 +16,7 @@ Add `dsh-external-agents` to your DSH profile's `package.json` (or install direc
 ```json
 {
   "dependencies": {
-    "dsh-external-agents": "^0.2.2"
+    "dsh-external-agents": "0.2.4"
   },
   "dsh": {
     "profile": {
@@ -31,7 +31,7 @@ Add `dsh-external-agents` to your DSH profile's `package.json` (or install direc
 
 If installing from **Plugins**, select **Enable now**. The current session keeps its native loop. Restart the DSH profile once to activate External Agents. The engine switcher appears in the composer toolbar and automatically discovers your installed CLIs and available models.
 
-Use the `latest` tag for DSH 0.2.x. For DSH 0.3.x, install the `next` prerelease instead.
+Use the `legacy` tag for DSH 0.2.x or pin the version above.
 
 ## Work in one conversation
 
