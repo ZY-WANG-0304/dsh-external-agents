@@ -788,6 +788,7 @@ export class ExternalAgentsService extends Service {
     this.driversByProvider = new Map();
     this.hostJobsMirror = createHostJobsMirror({
       getJobs: () => ctx.get?.('jobs'),
+      getOwnerFiber: id => ctx.get?.('agents')?.get?.(id)?.ctx?.fiber,
       warn: (...args) => ctx.logger?.warn?.(...args),
     });
     this.backgroundEvents = createBackgroundEventHub({
@@ -1652,6 +1653,12 @@ export class ExternalAgentsService extends Service {
     this.unfinishedHostWork.add(entry);
     const release = () => this.unfinishedHostWork.delete(entry);
     operation.then(release, release);
+  }
+
+  // A plugin may re-register the same driver object during an old invocation.
+  captureDriverRegistration(driver) {
+    const record = this.driversById.get(driver.id);
+    return () => record?.driver === driver && this.driversById.get(driver.id) === record;
   }
 
   subscribeBackgroundEvents(sessionId, driver, externalSessionId) {

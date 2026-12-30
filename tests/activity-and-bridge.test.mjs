@@ -6846,3 +6846,15 @@ for (const input of [{ externalSessionId: 'S' }, { forkFromSessionId: 'P' }]) {
     assert.deepEqual(events.filter(e => e.type === 'text_delta').map(e => e.text), ['accepted']);
   });
 }
+
+test('Claude disambiguates active host tasks from historical stop hints', async t => {
+  const { done, events } = mappingProbe(t, createClaudeDriver, (msg, send) => {
+    if (msg.type === 'user') send({ type: 'result', subtype: 'success', result: JSON.stringify(msg.message.content) });
+  }, { items: [
+    { kind: 'handoff', text: '<active-background-tasks>task X</active-background-tasks>' },
+    { kind: 'user', text: 'continue' },
+  ] });
+  await done;
+  const text = events.find(e => e.type === 'text_delta').text;
+  assert.match(text, /task X.*does not confirm termination.*continue/s);
+});

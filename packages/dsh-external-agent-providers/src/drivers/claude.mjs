@@ -157,7 +157,10 @@ function buildClaudeUserContentFromItems(items, { nativeSkillNames = new Set() }
     }
     if (item.kind === 'prefix' || item.kind === 'handoff') {
       if (typeof item.text === 'string' && item.text.trim()) {
-        blocks.push({ type: 'text', text: wrapClaudeSystemReminder(item.text) });
+        const note = item.kind === 'handoff' && item.text.includes('<active-background-tasks>')
+          ? '\nDSH tracks active tasks across CLI processes. A resume scan reporting a listed task as stopped does not confirm termination. Check its latest host status before restarting it.'
+          : '';
+        blocks.push({ type: 'text', text: wrapClaudeSystemReminder(item.text + note) });
       }
       continue;
     }

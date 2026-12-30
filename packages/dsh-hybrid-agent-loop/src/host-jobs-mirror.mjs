@@ -41,6 +41,7 @@ function formatJobLabel(engine, task) {
  *
  * @param {{
  *   getJobs: () => any;
+ *   getOwnerFiber?: (sessionId: string) => any;
  *   warn?: (...args: any[]) => void;
  * }} deps
  */
@@ -68,6 +69,7 @@ export function createHostJobsMirror(deps) {
   };
 
   const startEntry = (jobs, key, sessionId, engine, task, onCancel) => {
+    const ownerFiber = deps.getOwnerFiber?.(sessionId);
     const deferred = Promise.withResolvers();
     let jobHandle = null;
     const entry = {
@@ -92,7 +94,9 @@ export function createHostJobsMirror(deps) {
               if (entry.settled) return;
               // LocalJobs awaits done before agent/disposed. Only teardown
               // may abandon an unconfirmed stop, never an ordinary kill.
-              const teardown = reason === 'owner disposed' || reason === 'jobs service disposed';
+              // The reason is caller-provided. Cordis clears a disposed
+              // fiber's uid and hides unloading services from strict lookup.
+              const teardown = ownerFiber?.uid === null || !getJobs();
               const abandon = () => {
                 if (entry.settled) return;
                 settleEntry(key, entry, { status: 'failed', detail: 'Teardown; termination unconfirmed' });

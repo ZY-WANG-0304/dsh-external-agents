@@ -240,9 +240,10 @@ function prepareInvocation(params, host) {
     );
   }
   const engine = driver.id;
+  const registered = externalAgents.captureDriverRegistration?.(driver) ?? (() => externalAgents.getDriverByProvider(selection.provider) === driver);
   const checkOwner = () => {
     externalAgents.checkHostWork?.(session.id, cwd);
-    if (externalAgents.getDriverByProvider(selection.provider) !== driver ||
+    if (!registered() || externalAgents.getDriverByProvider(selection.provider) !== driver ||
         (params.expectedDriver && !externalAgents.isExternalProvider(selection.provider))) {
       throw new Error('External driver changed during preparation');
     }
@@ -364,7 +365,7 @@ function prepareInvocation(params, host) {
   return {
     driver, capabilities, signal, plan, checkOwner, buildEffectivePrompt, policyMatches,
     cwd, modelArg, reasoningArg, permission, planMode, imageAttachments,
-    output: sessionProjection({ ...params, expectedDriver: driver }, host, resolvedModel),
+    output: sessionProjection({ ...params, expectedDriver: driver, registered }, host, resolvedModel),
     live: host.live, liveEligible,
     livePayload: messages => {
       const extracted = extract(Array.isArray(messages) ? messages : [messages]);
@@ -395,11 +396,12 @@ function prepareInvocation(params, host) {
       }));
     },
     saveBinding(record) {
+      if (!registered()) return;
       saveCliBinding(session, turn, {
         engine, provider: selection.provider, model: modelArg || '', reasoning: reasoningArg,
         permission, planMode, ...record,
       });
-      if (record?.externalSessionId && capabilities.backgroundEvents) {
+      if (record?.externalSessionId && capabilities.backgroundEvents && registered()) {
         externalAgents.subscribeBackgroundEvents?.(session.id, driver, record.externalSessionId);
       }
     },

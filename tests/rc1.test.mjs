@@ -2131,7 +2131,9 @@ for (const mode of ['archive', 'rebind', 'decline']) {
       assert.equal(calls, 2);
     } else {
       if (mode === 'decline') {
-        assert.throws(() => ctx.jobs.kill(job.id, agent.id), /declined/);
+        for (const reason of [undefined, 'owner disposed', 'jobs service disposed']) {
+          assert.throws(() => ctx.jobs.kill(job.id, agent.id, reason), /declined/);
+        }
         assert.equal(status(), 'running');
       }
       archivedSessionIds.push(agent.id);
@@ -2147,12 +2149,13 @@ for (const mode of ['archive', 'rebind', 'decline']) {
   });
 }
 
-for (const mode of ['abort', 'unload', 'early', 'invalid', 'refused', 'unresponsive']) {
+for (const mode of ['abort', 'unload', 'early', 'invalid', 'refused', 'unresponsive', 'service', 'collision']) {
   test('background lifecycle ' + mode, { timeout: 8000 }, async t => {
     const { default: LocalJobs } = await import('@deepseek-ai/dsh-jobs-local');
     const { collectActiveBackgroundTasks } = await import('../packages/dsh-hybrid-agent-loop/src/history.mjs');
     const { ctx, agent, handle } = await harness(t, () => assert.fail('unexpected route'));
-    await ctx.plugin(LocalJobs, {});
+    const jobsFiber = ctx.plugin(LocalJobs, {});
+    await jobsFiber.await();
     ctx.jobs.attachController('test');
     let emit;
     const started = Promise.withResolvers();
@@ -2177,6 +2180,16 @@ for (const mode of ['abort', 'unload', 'early', 'invalid', 'refused', 'unrespons
     if (mode === 'abort') agent.cancel({ kind: 'user' });
     await agent.whenIdle();
     const [job] = ctx.jobs.list(agent.id);
+    if (mode === 'service') {
+      await jobsFiber.dispose();
+      assert.equal(ctx.externalAgents.hostJobsMirror.activeCount, 0);
+      return;
+    }
+    if (mode === 'collision') {
+      ctx.jobs.kill(job.id, agent.id, 'jobs service disposed');
+      await tick();
+      assert.equal(ctx.jobs.get(job.id, agent.id).status, 'stopping');
+    }
     if (mode === 'refused' || mode === 'unresponsive') {
       ctx.jobs.kill(job.id, agent.id);
       assert.equal(ctx.jobs.get(job.id, agent.id).status, 'stopping');
@@ -2186,7 +2199,7 @@ for (const mode of ['abort', 'unload', 'early', 'invalid', 'refused', 'unrespons
       return;
     }
     if (mode === 'unload') unregister();
-    const completed = mode === 'invalid' || mode === 'early';
+    const completed = mode === 'invalid' || mode === 'early' || mode === 'collision';
     if (completed) {
       assert.equal(emit({ type: 'task_updated', taskId: 'X', status: 'completed' }), false);
       ctx.provide('workspaceRegistry', { archivedSessionIds: [agent.id] });
@@ -2195,5 +2208,41 @@ for (const mode of ['abort', 'unload', 'early', 'invalid', 'refused', 'unrespons
     await tick();
     assert.equal(collectActiveBackgroundTasks(agent.session).length, 0);
     assert.deepEqual(ctx.jobs.list(agent.id).map(j => j.status), [completed ? 'completed' : 'failed']);
+  });
+}
+
+for (const bound of [false, true]) {
+  test(`background: unregister during turn before late task (bound=${bound})`, async t => {
+    const { default: LocalJobs } = await import('@deepseek-ai/dsh-jobs-local');
+    const { collectActiveBackgroundTasks } = await import('../packages/dsh-hybrid-agent-loop/src/history.mjs');
+    const { ctx, agent } = await harness(t, () => assert.fail('unexpected route'));
+    await ctx.plugin(LocalJobs, {});
+    ctx.jobs.attachController('test');
+    const ready = Promise.withResolvers();
+    const turn = Promise.withResolvers();
+    const driver = {
+      contractVersion: 1, id: 'worker', provider: { id: 'worker', displayName: 'Worker' },
+      capabilities: { backgroundEvents: true, resume: true },
+      subscribeBackgroundEvents() {},
+      startTurn(input, sink) {
+        if (bound) sink.emit({ type: 'session_bound', sessionId: 'A' });
+        ready.resolve(sink);
+        return { done: turn.promise };
+      },
+    };
+    const unregister = ctx.externalAgents.registerDriver(driver);
+    agent.model.select({ provider: 'worker', model: 'default' });
+    agent.followup(user('go'));
+    const sink = await ready.promise;
+    await tick();
+    unregister();
+    if (bound) ctx.externalAgents.registerDriver(driver);
+    sink.emit({ type: 'session_bound', sessionId: 'A' });
+    sink.emit({ type: 'task_started', taskId: 'X', description: 'stale' });
+    turn.resolve();
+    await agent.whenIdle();
+    assert.equal(ctx.externalAgents.backgroundEvents.activeCount, 0);
+    assert.equal(collectActiveBackgroundTasks(agent.session).length, 0);
+    assert.equal(ctx.jobs.list(agent.id).length, 0);
   });
 }

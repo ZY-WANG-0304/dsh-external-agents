@@ -460,6 +460,7 @@ export function sessionProjection(params, host, resolvedModel) {
 
   const startedTasks = new Map();
   const recordBackgroundTask = (eventType, task, bindingId) => {
+    if (params.registered && !params.registered()) return;
     const taskId = typeof task?.taskId === 'string' ? task.taskId.trim() : '';
     if (!taskId) return;
     const engine = params.expectedDriver?.id || selection.provider;
@@ -497,6 +498,7 @@ export function sessionProjection(params, host, resolvedModel) {
     if (eventType === 'task_started' && !prev) startedTasks.set(key, record);
     if (eventType === 'task_notification') startedTasks.delete(key);
     saveBackgroundTaskRecord(session, record);
+    if (params.registered && !params.registered()) return;
     params.ctx?.get?.('externalAgents')?.mirrorBackgroundTask?.({
       sessionId: session.id,
       engine,
