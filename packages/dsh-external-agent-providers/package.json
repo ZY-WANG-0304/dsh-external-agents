@@ -1,6 +1,6 @@
 {
   "name": "dsh-external-agent-providers",
-  "version": "0.3.0-rc.2",
+  "version": "0.4.0-rc.2",
   "type": "module",
   "description": "Shared external coding agent engine switcher UI, standalone Codex/Claude/Antigravity Cordis driver plugins, and zero-DSH CLI runtime-kit",
   "license": "MIT",
@@ -60,8 +60,12 @@
     "@deepseek-ai/cordis": "^4.1.0",
     "@deepseek-ai/schemastery": "^3.19.0"
   },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/cordis": { "optional": true },
+    "@deepseek-ai/schemastery": { "optional": true }
+  },
   "engines": {
-    "node": ">=22",
-    "dsh": ">=0.3.0-rc.1 <0.4.0-0"
+    "node": "^24.22.3 || >=26.13.1",
+    "dsh": ">=0.4.0-rc.1 <0.5.0-0"
   }
 }

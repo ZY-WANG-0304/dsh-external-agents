@@ -60,5 +60,6 @@ cancel at turn/end and retain
 cancel at turn/end without pending input
 cancel in turn/end microtask
 steer in turn/end microtask
+wake queued steer after turn end
 queued model switch in step/end microtask
 retry then cancel at turn/end

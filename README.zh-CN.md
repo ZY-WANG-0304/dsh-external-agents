@@ -12,8 +12,8 @@
 
 [![npm version](https://img.shields.io/npm/v/dsh-external-agents?color=4d6bfe&label=npm)](https://www.npmjs.com/package/dsh-external-agents)
 [![license](https://img.shields.io/github/license/ZY-WANG-0304/dsh-external-agents?color=22c55e)](./LICENSE)
-[![DSH](https://img.shields.io/badge/DeepSeek%20Harness-0.3.x-111827)](https://github.com/deepseek-ai/deepseek-harness#run-from-npm)
-[![Node.js](https://img.shields.io/badge/node-%3E%3D22-339933)](https://nodejs.org/)
+[![DSH](https://img.shields.io/badge/DeepSeek%20Harness-0.4.x-111827)](https://github.com/deepseek-ai/deepseek-harness#run-from-npm)
+[![Node.js](https://img.shields.io/badge/node-%5E24.22.3%20%7C%7C%20%3E%3D26.13.1-339933)](https://nodejs.org/)
 
 [功能演示](#功能演示) · [快速开始](#快速开始) · [版本对应与安装](#版本对应与安装) · [搭配 T3 Inbox](#搭配-t3-inbox) · [使用指南](./docs/usage.md) · [开发驱动](./docs/build-a-driver.md)
 
@@ -45,6 +45,10 @@
   <img src="./docs/images/host-bridge-approval.png" alt="Codex 调用 DSH 插件管理器时显示的审批卡片" width="820" />
 </p>
 
+## 0.4.0-rc.1 候选版
+
+适配 DSH 0.4.0-rc.1 的统一 Agent 工厂与请求结束事件。会话导入从工作区默认环境读取主目录。
+
 ## 0.3.0-rc.1 新功能
 
 首个候选版支持按预设配置能力桥、原生交付技能与 MCP，以及按预算交接会话上下文。
@@ -75,12 +79,12 @@
 
 ## 快速开始
 
-当前分支面向 DSH `0.3.x`。其他版本请参阅[版本对应与安装](#版本对应与安装)。
+当前分支面向 DSH `0.4.x`。其他版本请参阅[版本对应与安装](#版本对应与安装)。
 
 当前分支支持原生会话分叉。切换引擎或无法原生分叉时，插件按预算传递上下文（默认上限 16,000 tokens，可在「外部智能体」设置中调整）。启用历史工具后，智能体还可以按需查阅更早的对话。
 
 1. 安装对应的 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness#run-from-npm) 版本（见[版本对应与安装](#版本对应与安装)），并登录本地命令行工具（`codex`、`claude` 或 `agy`）。
-2. 在**插件**中（或通过 Profile 手动）安装与你的 DSH `0.x` 系列匹配的 `dsh-external-agents` 版本，启用后重启当前 DSH Profile。
+2. 在**插件**中安装并启用 `dsh-external-agents@0.4.0-rc.1`，重启当前 Profile。
 3. 打开工作区，在模型选择器旁选择引擎。
 
 [手动安装](./docs/usage.md#install-the-bundle) · [权限与模式](./docs/usage.md#permission--mode-mapping) · [开发与测试](./docs/development.md)
@@ -98,6 +102,8 @@
 ### DSH 0.4.x 候选版
 
 使用 Node.js `^24.22.3 || >=26.13.1`。在 DSH **插件**页安装并启用 `dsh-external-agents@rc`，重启当前 Profile。也可以在 DSH 0.4.x 的 Profile 目录中任选一条命令安装。
+
+插件 0.4.0-rc.2 候选版本已将宿主提供的依赖标记为可选 peer，并使用 npm 默认依赖解析运行打包后的 Web 测试。下方兼容参数适用于插件 0.4.0-rc.1。
 
 在由 DSH 提供运行时依赖的 Profile 中，以下命令使用 `--legacy-peer-deps` 避免 npm 另装一套宿主依赖。在 DSH 0.4.0-rc.1 的 Web 测试中，省略该选项后创建会话会报 `Agent preset binding requires a scoped context`。
 

@@ -1156,8 +1156,7 @@ test('restore recovers a claim interrupted before step/start exactly once', asyn
   assert.deepEqual(resumed.agent.inbox.nextTurn.map(m => m.id), [message.id]);
   resumed.agent.inbox.remove(message.id);
   await resumed.dispose();
-  const reopened = await ctx.sessionData.open(id, { mode: 'write' });
-  const restored = await ctx.agents.createFromData(reopened, { mode: 'restore' });
+  const restored = await ctx.agents.resume({ resumeSessionId: id });
   assert.equal(restored.agent.inbox.hasPending, false);
   await restored.dispose();
 });
@@ -2138,7 +2137,7 @@ for (const mode of ['archive', 'rebind', 'decline']) {
       }
       archivedSessionIds.push(agent.id);
       if (mode === 'archive') {
-        await ctx.parallel('workspace/session-stop', { sessionId: agent.id });
+        await ctx.parallel('workspace/session-stop', { sessionIds: [agent.id] });
         assert.equal(status(), 'stopping');
       }
       assert.equal(callbacks.get('A')(terminal), false);

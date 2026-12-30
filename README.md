@@ -12,8 +12,8 @@ Ask a local CLI to edit code, switch agents in the same conversation, and review
 
 [![npm version](https://img.shields.io/npm/v/dsh-external-agents?color=4d6bfe&label=npm)](https://www.npmjs.com/package/dsh-external-agents)
 [![license](https://img.shields.io/github/license/ZY-WANG-0304/dsh-external-agents?color=22c55e)](./LICENSE)
-[![DSH](https://img.shields.io/badge/DeepSeek%20Harness-0.3.x-111827)](https://github.com/deepseek-ai/deepseek-harness#run-from-npm)
-[![Node.js](https://img.shields.io/badge/node-%3E%3D22-339933)](https://nodejs.org/)
+[![DSH](https://img.shields.io/badge/DeepSeek%20Harness-0.4.x-111827)](https://github.com/deepseek-ai/deepseek-harness#run-from-npm)
+[![Node.js](https://img.shields.io/badge/node-%5E24.22.3%20%7C%7C%20%3E%3D26.13.1-339933)](https://nodejs.org/)
 
 [In Action](#in-action) · [Quick Start](#quick-start) · [Version Matrix & Installation](#version-matrix--installation) · [Pairing with T3 Inbox](#pairing-with-t3-inbox) · [User Guide](./docs/usage.md) · [Build a Driver](./docs/build-a-driver.md)
 
@@ -45,6 +45,10 @@ Agents can call DSH skills and plugin tools through `dsh_host`. Here, Codex asks
   <img src="./docs/images/host-bridge-approval.png" alt="Codex calls the DSH plugin manager and DSH presents a native approval card" width="820" />
 </p>
 
+## 0.4.0-rc.1 (release candidate)
+
+Targets DSH 0.4.0-rc.1. The Hybrid Loop uses the unified Agent factory and request completion hook. Session import reads each workspace’s default environment.
+
 ## What's New in 0.3.0-rc.1
 
 The first release candidate adds per-preset bridge controls, native skill and MCP delivery, and budgeted context handoff.
@@ -75,12 +79,12 @@ Open **Harness Bridge** in the composer to preview host context and choose which
 
 ## Quick Start
 
-This branch targets DSH `0.3.x`. See [Version Matrix & Installation](#version-matrix--installation) for other versions.
+This branch targets DSH `0.4.x`. See [Version Matrix & Installation](#version-matrix--installation) for other versions.
 
 This branch supports native session forks. When you switch engines or a native fork is unavailable, the plugin transfers context within a token budget (default cap: 16,000 tokens, adjustable in External Agents settings). With the history tool enabled, agents can retrieve earlier messages on demand.
 
 1. Install a matching [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness#run-from-npm) version (see [Version Matrix & Installation](#version-matrix--installation)) and sign in to a local CLI (`codex`, `claude`, or `agy`).
-2. Install the matching `dsh-external-agents` series for your DSH `0.x` line in **Plugins** (or manually in your DSH profile), enable it, and restart your DSH profile.
+2. Install and enable `dsh-external-agents@0.4.0-rc.1` in **Plugins**, then restart your profile.
 3. Open a workspace and choose an engine beside the model picker.
 
 [Manual setup](./docs/usage.md#install-the-bundle) · [Permissions](./docs/usage.md#permission--mode-mapping) · [Development and testing](./docs/development.md)
@@ -98,6 +102,8 @@ Choose the plugin for the DSH version in your profile. The table shows the suppo
 ### DSH 0.4.x release candidate
 
 Use Node.js `^24.22.3 || >=26.13.1`. Install and enable `dsh-external-agents@rc` in **Plugins** and restart your profile. Alternatively, run one of these commands in the DSH 0.4.x profile directory.
+
+The 0.4.0-rc.2 candidate marks host-provided peers as optional. Its packed Web test uses default npm peer resolution. The workaround below applies to plugin 0.4.0-rc.1.
 
 For profiles where DSH supplies the runtime dependencies, `--legacy-peer-deps` keeps npm from installing a second copy of the host packages. In the DSH 0.4.0-rc.1 Web test, omitting this flag caused session creation to fail with `Agent preset binding requires a scoped context`.
 

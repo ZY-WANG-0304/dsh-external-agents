@@ -163,6 +163,15 @@ test('live enable preserves the native loop and mounts only the restart notice',
   }
 });
 
+// Exercise npm's default peer resolution. Host packages must resolve from DSH.
+function installPackedSuite(profileDir, packed) {
+  const archives = readdirSync(packed).filter(name => name.endsWith('.tgz'));
+  assert.equal(archives.length, 6);
+  execFileSync('npm', ['install', '--offline', '--ignore-scripts', '--legacy-peer-deps=false',
+    '--no-audit', '--no-fund', ...archives.map(name => join(packed, name))], { cwd: profileDir });
+  assert.equal(existsSync(join(profileDir, 'node_modules', '@deepseek-ai', 'cordis')), false);
+}
+
 test('DSH app-boot loads dsh-external-agents over @deepseek-ai/dsh-base without conflict', async () => {
   const tempRoot = mkdtempSync(join(tmpdir(), 'dsh-bundle-boot-'));
   const home = join(tempRoot, 'dsh-home');
@@ -180,10 +189,7 @@ test('DSH app-boot loads dsh-external-agents over @deepseek-ai/dsh-base without 
     if (packed) bundles.push('dsh-test-text-driver');
     initProfile(profileDir, packed ? bundles : ['@deepseek-ai/dsh-base']);
     if (packed) {
-      const archives = readdirSync(packed).filter(name => name.endsWith('.tgz'));
-      assert.equal(archives.length, 6);
-      execFileSync('npm', ['install', '--offline', '--ignore-scripts', '--legacy-peer-deps',
-        '--no-audit', '--no-fund', ...archives.map(name => join(packed, name))], { cwd: profileDir });
+      installPackedSuite(profileDir, packed);
     } else {
       linkSuiteIntoProfile(profileDir, { enableBundle: true });
     }
@@ -626,11 +632,15 @@ test('DSH web-app bridges PTC tools and imports provider history through the bun
   mkdirSync(workspaceDir, { recursive: true });
   mkdirSync(profileDir, { recursive: true });
   process.env.DSH_HOME = home;
-  const linked = resolveLinkedSuite(profileDir);
+  const packed = process.env.DSH_PACKED_SUITE;
+  const linked = packed ? null : resolveLinkedSuite(profileDir);
 
   try {
-    initProfile(profileDir, ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app', '@deepseek-ai/dsh-experimental-forge-bundle']);
-    linkSuiteIntoProfile(profileDir, { enableBundle: true });
+    const bundles = ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app', '@deepseek-ai/dsh-experimental-forge-bundle'];
+    if (packed) bundles.push('dsh-external-agents');
+    initProfile(profileDir, bundles);
+    if (packed) installPackedSuite(profileDir, packed);
+    else linkSuiteIntoProfile(profileDir, { enableBundle: true });
 
     const baseYml = join(profileDir, 'cordis.yml');
     writeFileSync(baseYml, '[]\n');
@@ -878,7 +888,14 @@ test('DSH web-app bridges PTC tools and imports provider history through the bun
       assert.equal(failed.data.code, 'empty-session');
       const body = { source, sessionId: summary.id };
       const repository = ctx.get('workspaceRegistry');
-      const named = await repository.create(workspaceDir, 'My Harness title');
+      const firstWorkspace = await repository.create(workspaceDir, 'My Harness title');
+      const secondWorkspace = await repository.create(emptyDir, 'My Harness title');
+      await repository.environments.setResources(secondWorkspace.defaultEnvironmentId, [{ kind: 'dir', path: workspaceDir }]);
+      // Select the workspace that a path-only lookup would miss.
+      const byPath = await repository.resolveByPath(workspaceDir);
+      const named = byPath.id === firstWorkspace.id ? secondWorkspace : firstWorkspace;
+      const destinations = await importApi('workspaces');
+      assert.equal(destinations.data.workspaces.find(w => w.id === named.id).path, realpathSync(workspaceDir));
       const scoped = { source, key: 'scoped-workspace-test', workspaceId: named.id };
       let scopedPage;
       do {
@@ -906,7 +923,10 @@ test('DSH web-app bridges PTC tools and imports provider history through the bun
       assert.equal(wrong.status, 400);
       assert.equal(wrong.data.code, 'workspace-mismatch');
       assert.deepEqual(unrelated.sessionIds, []);
-      const attached = await importApi('import', null, { ...body, projectId:'planning', key:scoped.key });
+      const attached = await importApi('import', null, {
+        ...body, projectId: 'planning', key: scoped.key, target: realpathSync(workspaceDir),
+        workspaceId: scoped.workspaceId, manual: false,
+      });
       assert.equal(attached.data.workspaceId, named.id);
       assert.equal(attached.data.reusedWorkspace, true);
       assert.equal(named.title, 'My Harness title');
@@ -914,6 +934,7 @@ test('DSH web-app bridges PTC tools and imports provider history through the bun
       assert.deepEqual((await importApi('import', null, { ...body, workspaceId: named.id })).data,
         { sessionId: importedId, existing: true, attached: false });
       assert.equal(named.sessionIds.includes(importedId), true);
+      assert.equal(byPath.sessionIds.includes(importedId), false);
       assert.equal((await importApi('import', null, { source, projectId:'empty', key:scanParams.key })).status, 400);
       assert.equal((await importApi('import', null, { ...body, projectId:'empty', key:scanParams.key })).status, 400);
       assert.ok(!await repository.resolveByPath(emptyDir));
@@ -1403,11 +1424,12 @@ test('DSH web-app bridges PTC tools and imports provider history through the bun
       await disposeTrees();
 
       disposeMockDriver();
+      if (packed) writeFileSync(join(packed, 'web-ok'), 'ok');
     } finally {
       await ctx.fiber.dispose();
     }
   } finally {
-    linked.deregister();
+    linked?.deregister();
     if (prevHome === undefined) delete process.env.DSH_HOME;
     else process.env.DSH_HOME = prevHome;
     rmSync(tempRoot, { recursive: true, force: true });

@@ -5,18 +5,18 @@
 ## Install the bundle
 
 ### Prerequisites
-- **DeepSeek Harness** `>=0.3.0-rc.1 <0.4.0-0` (Node.js `^22.13.0 || >=23.5.0`)
+- **DeepSeek Harness** `>=0.4.0-rc.1 <0.5.0-0` (Node.js `^24.22.3 || >=26.13.1`)
 - For session import, install Git for automatic worktree detection.
 - At least one local CLI installed and signed in: `codex`, `claude`, or `agy`
 
 ### Install into a DSH Profile
 
-Add `dsh-external-agents` to your DSH profile's `package.json` (or install directly from DSH's Plugins view):
+Install `dsh-external-agents@rc` from the Plugins view, or pin the release candidate in your profile’s `package.json`. For a local checkout, follow the [development setup](development.md).
 
 ```json
 {
   "dependencies": {
-    "dsh-external-agents": "0.3.0-rc.1"
+    "dsh-external-agents": "0.4.0-rc.1"
   },
   "dsh": {
     "profile": {
