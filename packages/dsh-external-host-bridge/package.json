@@ -1,6 +1,6 @@
 {
   "name": "dsh-external-host-bridge",
-  "version": "0.3.0-rc.2",
+  "version": "0.3.1",
   "type": "module",
   "description": "Unified DSH host bridge for external coding agents: dynamically bridges Preset & user-installed DSH tools via dsh_host MCP and injects incremental DSH host/preset/skill environment context",
   "license": "MIT",
@@ -53,7 +53,7 @@
     "access": "public"
   },
   "peerDependencies": {
-    "dsh-hybrid-agent-loop": "0.3.0-rc.2",
+    "dsh-hybrid-agent-loop": "0.3.1",
     "@deepseek-ai/cordis": "^4.1.0",
     "@deepseek-ai/dsh-llm": ">=0.3.0-rc.1 <0.4.0-0",
     "@deepseek-ai/dsh-session-store": ">=0.3.0-rc.1 <0.4.0-0",

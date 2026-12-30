@@ -20,7 +20,7 @@ Add `dsh-external-agents` to your DSH profile dependencies and `dsh.profile.bund
 ```json
 {
   "dependencies": {
-    "dsh-external-agents": "0.3.0-rc.2"
+    "dsh-external-agents": "0.3.1"
   },
   "dsh": {
     "profile": {
