@@ -24,6 +24,10 @@ import { stageImportHistory } from './import-history.mjs';
 import { inboxProjectionDefinition } from './inbox.mjs';
 import { ExternalAgentsService } from './registry.mjs';
 
+export { createBackgroundEventHub } from './background-events.mjs';
+export { createHostJobsMirror } from './host-jobs-mirror.mjs';
+export { BG_TASK_RECORD_TYPE, CURRENT_PROCESS_BOOT_ID, collectActiveBackgroundTasks } from './history.mjs';
+export { classifyContextTag, filterTurnInputItems } from './turn-input.mjs';
 export { HybridLoopAgent } from './hybrid-agent.mjs';
 export { inboxProjectionDefinition, HybridLoopInbox } from './inbox.mjs';
 export {

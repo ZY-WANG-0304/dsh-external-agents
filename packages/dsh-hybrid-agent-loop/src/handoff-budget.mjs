@@ -1,3 +1,4 @@
+import { collectActiveBackgroundTasks } from './history.mjs';
 /**
  * Budgeted, turn-aware portable conversation handoff builder for external CLI
  * agents and cross-provider switches.
@@ -92,8 +93,8 @@ export function truncateHeadTail(text, maxChars) {
  * }} [options]
  */
 export function computeHandoffCharBudget(options = {}) {
-  if (typeof options.maxChars === 'number' && Number.isFinite(options.maxChars) && options.maxChars > 0) {
-    return Math.floor(options.maxChars);
+  if (Number.isFinite(options.maxChars)) {
+    return Math.max(0, Math.floor(options.maxChars));
   }
   const rawCap =
     typeof options.maxTokens === 'number' && Number.isFinite(options.maxTokens)
@@ -331,6 +332,26 @@ export function groupItemsIntoTurns(items) {
   );
 }
 
+function formatActiveBackgroundTasksBlock(tasks, limit) {
+  if (!Array.isArray(tasks) || tasks.length === 0 || limit < 100) return '';
+  const lines = ['<active-background-tasks>'];
+  let used = 100; // tags and omission count
+  for (const task of tasks) {
+    const waitLabel = task.awaited ? 'awaited' : 'detached';
+    const desc = task.description ? ` — ${truncateHeadTail(task.description, 160)}` : '';
+    const detail = task.detail ? ` (${truncateHeadTail(task.detail, 120)})` : '';
+    const line = `- [${task.engine}/${task.kind}] ${task.taskId} (${task.status}, ${waitLabel})${desc}${detail}`;
+    used += line.length + 1;
+    if (used > limit) {
+      lines.push(`[${tasks.length - lines.length + 1} active tasks omitted]`);
+      break;
+    }
+    lines.push(line);
+  }
+  lines.push('</active-background-tasks>');
+  return lines.join('\n');
+}
+
 function formatTurn(turn, { maxMessageChars, maxToolOutputChars }) {
   const sections = [];
   if (turn.userTexts.length > 0) {
@@ -396,6 +417,17 @@ export function buildBudgetedHandoff(session, options = {}) {
   const pinnedRecentTurns = Math.max(1, options.pinnedRecentTurns ?? DEFAULT_PINNED_RECENT_TURNS);
   const charBudget = computeHandoffCharBudget(options);
 
+  const activeBgTasks = collectActiveBackgroundTasks(session, {
+    ...(options.bootId !== undefined ? { bootId: options.bootId } : {}),
+    ...(options.throughSeq !== undefined ? { throughSeq: options.throughSeq } : {}),
+  });
+  const frameSize = ['<conversation-handoff>', header, '', '', '</conversation-handoff>'].join('\n').length;
+  const bgTasksBlock = formatActiveBackgroundTasksBlock(activeBgTasks,
+    Math.min(Math.floor(charBudget / 3), charBudget - frameSize));
+  const historyBudget = bgTasksBlock
+    ? Math.max(0, charBudget - bgTasksBlock.length - frameSize)
+    : charBudget;
+
   // Group the full session first so `turnIndex` always matches the global 1-based
   // turn numbering used by `dsh_session_history`, then filter by `afterSeq`.
   const allItems = collectSessionSurfaceItems(session, undefined);
@@ -406,7 +438,9 @@ export function buildBudgetedHandoff(session, options = {}) {
       : allTurns;
   if (turns.length === 0 || charBudget <= 0) {
     return {
-      text: '',
+      text: bgTasksBlock
+        ? ['<conversation-handoff>', header, bgTasksBlock, '</conversation-handoff>'].join('\n')
+        : '',
       totalTurns: 0,
       includedTurns: 0,
       omittedRanges: [],
@@ -418,9 +452,9 @@ export function buildBudgetedHandoff(session, options = {}) {
     formatTurn(turn, { maxMessageChars, maxToolOutputChars }),
   );
   const fullJoined = formattedTurns.join('\n\n');
-  if (fullJoined.length <= charBudget) {
+  if (fullJoined.length <= historyBudget) {
     return {
-      text: ['<conversation-handoff>', header, fullJoined, '</conversation-handoff>'].join('\n'),
+      text: ['<conversation-handoff>', header, fullJoined, ...(bgTasksBlock ? [bgTasksBlock] : []), '</conversation-handoff>'].join('\n'),
       totalTurns: turns.length,
       includedTurns: turns.length,
       omittedRanges: [],
@@ -435,7 +469,7 @@ export function buildBudgetedHandoff(session, options = {}) {
   const sepCost = 2;
   // Reserve a small allowance for omission notice lines.
   const omissionReserve = Math.min(320, Math.floor(charBudget * 0.25));
-  const selectionBudget = Math.max(80, charBudget - omissionReserve);
+  const selectionBudget = Math.max(80, historyBudget - omissionReserve);
 
   const trySelect = (idx, forceTruncate = false) => {
     if (selected.has(idx) || idx < 0 || idx >= turns.length) return false;
@@ -526,7 +560,11 @@ export function buildBudgetedHandoff(session, options = {}) {
       `Note: Some earlier turns were omitted to stay within context budget. You can call \`${toolName}\` with \`fromSeq\`/\`toSeq\` or \`fromTurn\`/\`toTurn\` to inspect full original messages and tool outputs on demand.`,
     );
   }
-  lines.push(bodyBlocks.join('\n\n'));
+  // Omission ranges and the optional tool hint have variable length.
+  const body = bodyBlocks.join('\n\n');
+  if (bgTasksBlock && lines.length > 2 && body.length + lines[2].length + 1 > historyBudget) lines.pop();
+  lines.push(bgTasksBlock ? truncateHeadTail(body, historyBudget).slice(0, historyBudget) : body);
+  if (bgTasksBlock) lines.push(bgTasksBlock);
   lines.push('</conversation-handoff>');
 
   return {

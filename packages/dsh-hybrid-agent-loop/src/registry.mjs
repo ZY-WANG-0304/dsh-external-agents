@@ -15,12 +15,15 @@
  *      so browser UI components can discover engines and icons dynamically.
  */
 
+import { createBackgroundEventHub } from './background-events.mjs';
+import { createHostJobsMirror } from './host-jobs-mirror.mjs';
+import { readCliBinding, saveBackgroundTaskRecord } from './binding-store.mjs';
 import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { Service } from '@deepseek-ai/cordis';
-import { LlmAdapter, LlmError, ReasoningEffortId } from '@deepseek-ai/dsh-llm';
+import { LlmAdapter, LlmError, ReasoningEffortId, createUserMessage } from '@deepseek-ai/dsh-llm';
 import {
   findBinaryExecutable,
   searchPaths,
@@ -387,6 +390,8 @@ export function normalizeCapabilities(rawCapabilities) {
     fork: Boolean(cap.fork),
     forkAtTurn: Boolean(cap.forkAtTurn),
     steer: Boolean(cap.steer),
+    safeNoticeSteer: Boolean(cap.safeNoticeSteer),
+    backgroundEvents: Boolean(cap.backgroundEvents),
     mcpServers: Boolean(cap.mcpServers),
     skills: Boolean(cap.skills),
     reasoningEffort: Boolean(cap.reasoningEffort),
@@ -471,6 +476,9 @@ function normalizeDriverModels(rawModels, driver) {
 function assertValidDriver(driver) {
   if (!driver || typeof driver !== 'object') {
     throw new TypeError('externalAgents.registerDriver: driver must be an object');
+  }
+  if (driver.capabilities?.backgroundEvents && typeof driver.subscribeBackgroundEvents !== 'function') {
+    throw new TypeError('backgroundEvents requires subscribeBackgroundEvents');
   }
   if (driver.contractVersion !== 1) {
     throw new TypeError(
@@ -858,6 +866,41 @@ export class ExternalAgentsService extends Service {
     this.driversById = new Map();
     /** @type {Map<string, DriverRecord>} keyed by driver.provider.id */
     this.driversByProvider = new Map();
+    this.hostJobsMirror = createHostJobsMirror({
+      getJobs: () => ctx.get?.('jobs'),
+      getOwnerFiber: id => ctx.get?.('agents')?.get?.(id)?.ctx?.fiber,
+      warn: (...args) => ctx.logger?.warn?.(...args),
+    });
+    this.backgroundEvents = createBackgroundEventHub({
+      getAgent: (sessionId) => ctx.get?.('agents')?.get?.(sessionId),
+      isArchived: (sessionId) => Boolean(ctx.get?.('workspaceRegistry')?.archivedSessionIds?.includes(sessionId)),
+      readBinding: readCliBinding,
+      saveTaskRecord: (session, record) => saveBackgroundTaskRecord(session, record),
+      onTaskEvent: ({ sessionId, engine, eventType, task, externalSessionId, driver }) => {
+        this.hostJobsMirror.observe({
+          sessionId,
+          engine,
+          eventType,
+          task,
+          suppressHostDelivery: true,
+          onCancel: typeof driver?.cancelBackgroundTask === 'function'
+            ? (reason) => driver.cancelBackgroundTask(externalSessionId, task.taskId, reason)
+            : undefined,
+        });
+      },
+      createMessage: (input) => createUserMessage(input),
+      warn: (...args) => ctx.logger?.warn?.(...args),
+    });
+    ctx.on('agent/disposed', ({ agent }) => {
+      if (agent?.id) {
+        this.backgroundEvents.disposeSession(agent.id, agent.session);
+        this.hostJobsMirror.disposeSession(agent.id);
+      }
+    });
+    ctx.effect(() => () => {
+      this.backgroundEvents.disposeAll();
+      this.hostJobsMirror.disposeAll();
+    }, 'externalAgents: background-events');
     /** @type {Set<any>} */
     this.contributors = new Set();
     this.sessionImporters = new Map();
@@ -1654,6 +1697,8 @@ export class ExternalAgentsService extends Service {
         if (this.driversByProvider.get(providerId) === record) {
           this.driversByProvider.delete(providerId);
         }
+        this.backgroundEvents.disposeDriver(driverId);
+        this.hostJobsMirror.disposeDriver(driverId);
         if (registered) {
           hostCtx.emit('external-agent/driver-changed', {
             action: 'unregistered',
@@ -1717,6 +1762,20 @@ export class ExternalAgentsService extends Service {
     return () => {
       void dispose();
     };
+  }
+
+  // A plugin may re-register the same driver object during an old invocation.
+  captureDriverRegistration(driver) {
+    const record = this.driversById.get(driver.id);
+    return () => record?.driver === driver && this.driversById.get(driver.id) === record;
+  }
+
+  subscribeBackgroundEvents(sessionId, driver, externalSessionId) {
+    return this.backgroundEvents.ensureSubscribed(sessionId, driver, externalSessionId);
+  }
+
+  mirrorBackgroundTask(params) {
+    return this.hostJobsMirror.observe(params);
   }
 
   /**

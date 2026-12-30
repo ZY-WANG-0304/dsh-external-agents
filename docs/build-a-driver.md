@@ -152,7 +152,9 @@ interface ExternalAgentDriver {
     resume?: boolean; // Supports resuming prior CLI threads (default: true)
     fork?: boolean; // Supports native session/thread fork from a parent externalSessionId (default: false)
     forkAtTurn?: boolean; // Supports truncating native fork at a specific externalTurnId (default: false)
-    steer?: boolean; // Supports mid-turn steering via returned `steer(text)` handle
+    steer?: boolean; // Supports mid-turn steering via the returned handle
+    safeNoticeSteer?: boolean; // Opt in to live-steering async notices/relays without interrupting active tool calls (default: false)
+    backgroundEvents?: boolean; // Persistent driver can subscribe to out-of-turn background task callbacks (default: false)
     mcpServers?: boolean; // Supports per-turn MCP servers (dsh_host and native DSH MCP server configs)
     skills?: boolean; // Supports provider-native delivery of DSH skill definitions
     reasoningEffort?: boolean; // Supports reasoning effort selection
@@ -175,6 +177,17 @@ interface ExternalAgentDriver {
     onUpdate: (models: DriverModelEntry[]) => void;
     onDone: () => void;
   }) => (() => void) | void;
+
+  // Optional (required when capabilities.backgroundEvents === true):
+  // Subscribe to out-of-turn background task events for a persistent external session.
+  // Drivers MUST NEVER run model inference on their own upon background completion;
+  // only emit standard task_started / task_updated / task_notification events to `onEvent`.
+  subscribeBackgroundEvents?: (
+    externalSessionId: string,
+    onEvent: (event: BackgroundTaskEvent) => void,
+  ) => (() => void) | void;
+  // Request a targeted stop. Emit task_notification once the CLI confirms termination.
+  cancelBackgroundTask?: (externalSessionId: string, taskId: string, reason?: string) => boolean | Promise<boolean>;
 
   // Required: execute one turn
   startTurn: (input: TurnInput, sink: TurnSink) => {
@@ -237,7 +250,7 @@ interface DriverModelEntry {
 ### `input`
 
 - `prompt: string` — Backward-compatible default-rendered prompt derived from `input.items` (for legacy v1 drivers that do not read `input.items`).
-- `items: readonly TurnInputItem[]` — Ordered, immutable structured input items (`prefix`, `handoff`, `context`, `user`, `retry`). Drivers that consume `input.items` decide how to route or deduplicate host context items (for example skipping baseline `agent-instructions` files the CLI already loads natively, or sending multi-block prompts).
+- `items: readonly TurnInputItem[]` — Ordered, immutable structured input items (`prefix`, `handoff`, `context`, `user`, `retry`). The protocol removes baseline instructions and redundant skill catalogs before delivery. Drivers should retain subdirectory instruction updates and render all delivered context items.
 - `cwd: string` — Workspace directory.
 - `model: string` — Selected model ID (`'default'` if using the fallback model).
 - `reasoningEffort?: string` — Selected reasoning effort, if any.
@@ -259,12 +272,22 @@ interface DriverModelEntry {
 
 > **Tip (`dsh_host` single approval):** If your CLI asks for approval before calling MCP tools on server `dsh_host` (or tool names prefixed with `mcp__dsh_host__`), auto-allow them at the outer CLI layer so DSH's inner native tool pipeline shows a single approval card instead of prompting twice.
 
+### Live steering
+
+Non-user messages stay queued unless the driver opts in with `safeNoticeSteer`.
+A queued next-step message blocks later live input until consumed or removed.
+The host filters redundant context before invoking the driver. Keep the order
+of notices, context items and human messages when rendering structured input.
+
 ### `sink.emit(event)`
 
 Emit structured events as the CLI streams output:
 
 | Event `type` | Payload | Purpose |
 | --- | --- | --- |
+| `task_started` | `{ type: 'task_started', taskId: string, kind?: 'shell' \| 'agent' \| 'monitor' \| 'other', description: string, awaited?: boolean }` | Record an external background task started during the turn. `awaited` distinguishes awaited work (`true`) from detached background processes (`false`, default) and is preserved across turn end. |
+| `task_updated` | `{ type: 'task_updated', taskId: string, description?: string, status?: 'running', awaited?: boolean, detail?: string }` | Update progress metadata for a running background task without polluting reasoning text. |
+| `task_notification` | `{ type: 'task_notification', taskId: string, kind?: 'shell' \| 'agent' \| 'monitor' \| 'other', description?: string, status: 'completed' \| 'failed' \| 'killed' \| 'interrupted' \| 'lost', awaited?: boolean, summary?: string }` | Settle a background task to a terminal state so it is removed from `<active-background-tasks>` handoff lists. |
 | `session_bound` | `{ type: 'session_bound', sessionId: string, turnId?: string }` | Persist the CLI's native thread ID (and optional turn ID) for subsequent resume/fork turns (`externalSessionId` alias also accepted). |
 | `turn_bound` | `{ type: 'turn_bound', turnId: string }` | Record the external turn ID produced for this turn so mid-session rewind/fork can truncate at `forkAtTurnId`. |
 | `text_delta` | `{ type: 'text_delta', text: string }` | Stream assistant text. |
@@ -288,3 +311,17 @@ Emit structured events as the CLI streams output:
 1. Install `dsh-external-agents` and your package in a DSH profile (or symlink it into `<profile>/node_modules/<pkg>` and add `<pkg>` to `package.json` `dsh.profile.bundles`).
 2. Open **Settings → External Agents** in DSH to verify your provider appears with its icon, resolved binary path, capabilities, discovered models, and live toggle.
 3. Switch to your engine in the composer toolbar and verify streaming output, session resume, permission mapping, and Plan Mode.
+
+### Background task ownership
+
+Use a distinct task ID per driver and session for each task lifetime. Terminal
+records are final. Late progress or duplicate completion cannot reopen a task.
+A stop request leaves the job stopping until the driver reports a terminal
+event or its transport closes. Drivers should release listeners on unsubscribe.
+
+Codex tracks child threads from completed `collabAgentToolCall` spawn operations
+and interrupts only an owned child's active turn. A foreground command with a
+`processId` is not sufficient evidence of background execution. Claude Code
+uses stream-json task events and the `stop_task` control request. Both drivers
+retain a connection past turn completion only for outstanding subscribed work.
+The connection is process-local and cannot survive a Harness restart.

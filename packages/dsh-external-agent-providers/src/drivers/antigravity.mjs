@@ -10,7 +10,6 @@ import { delimiter } from 'node:path';
 import { acpActivity } from '../activity.mjs';
 import { createAntigravitySkillHome, removeSkillRoot } from '../skill-delivery.mjs';
 import {
-  SKIPPED_EXTERNAL_CONTEXT_SOURCES,
   formatExternalContextText,
 } from '../turn-input-format.mjs';
 import { findBinaryExecutable, searchPaths, spawnJsonLineProcess } from '../runtime-kit.mjs';
@@ -108,7 +107,6 @@ function buildAcpPromptBlocksFromItems(items, promptPrefixes, supportsImage) {
   for (const item of items) {
     if (!item || typeof item !== 'object') continue;
     if (item.kind === 'context') {
-      if (SKIPPED_EXTERNAL_CONTEXT_SOURCES.has(item.source)) continue;
       const formatted = formatExternalContextText(item);
       if (formatted || item.attachments?.length) {
         blocks.push(

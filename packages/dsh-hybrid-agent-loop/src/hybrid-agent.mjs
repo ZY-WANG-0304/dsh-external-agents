@@ -1,3 +1,5 @@
+import { liveSteering } from './live-steer.mjs';
+import { filterTurnInputItems, renderDefaultTurnPrompt } from './turn-input.mjs';
 /**
  * HybridLoopAgent — implements DSH's `Agent` interface and drives each turn
  * either through the standard native ReAct LLM loop OR through `ExternalCliDriver`
@@ -97,47 +99,13 @@ export class HybridLoopAgent {
   }
 
   send(message, target, wakeup) {
-    // Live Codex turn/steer fast-path when steering an active external CLI turn.
-    if (
-      target === 'next-step' &&
-      wakeup &&
-      this.phase.kind === 'running' &&
-      !this.phase.abort.signal.aborted &&
-      this.liveSteerHandler
-    ) {
-      let extracted = null;
-      try {
-        extracted = extractPromptPayload([message], this.loopCtx);
-      } catch {
-        extracted = null;
-      }
-      if (extracted && (extracted.text || extracted.imageAttachments.length > 0)) {
-        const { text, imageAttachments, items } = extracted;
-        const handler = this.liveSteerHandler;
-        void Promise.resolve()
-          .then(() => handler(text, imageAttachments, items))
-          .then(
-            () => {
-              if (!this.lifetimeSignal.aborted) {
-                this.session.append('user/message', message, { surfaceOp: 'append' });
-              }
-            },
-            () => {
-              // Fallback: if live steer RPC fails or is declined, queue in inbox for next turn
-              if (this.lifetimeSignal.aborted) return;
-              const wakingAfterAbort =
-                this.phase.kind !== 'idle' && this.phase.abort.signal.aborted;
-              this.inbox.splice('next-turn', Infinity, 0, [message]);
-              this.wakeDriver(wakingAfterAbort);
-            },
-          );
-        return;
-      }
-    }
-
     const wakingAfterAbort = wakeup && this.phase.kind !== 'idle' && this.phase.abort.signal.aborted;
     const resolvedTarget = wakingAfterAbort ? 'next-turn' : target;
     this.inbox.splice(resolvedTarget, Infinity, 0, [message]);
+    if (wakeup && resolvedTarget === 'next-step') {
+      const inserted = this.inbox.nextStep.at(-1);
+      if (inserted?.id === message.id) this.liveSteerHandler?.offer(inserted);
+    }
     if (wakeup) this.wakeDriver(wakingAfterAbort);
   }
 
@@ -309,8 +277,36 @@ export class HybridLoopAgent {
             if (this.phase.kind === 'running') this.phase.step = stepNumber;
           },
           requestHeaderLogged: this.requestHeaderLogged,
-          onSteerReady: (handler) => {
-            this.liveSteerHandler = handler;
+          onSteerReady: (handle, options) => {
+            this.liveSteerHandler?.close();
+            if (!handle) {
+              this.liveSteerHandler = null;
+              return;
+            }
+            const host = {
+              lifetime: this.lifetimeSignal,
+              head: () => this.inbox.nextStep[0],
+              onDiscard: listener => {
+                this.inbox.discardListeners.add(listener);
+                return () => this.inbox.discardListeners.delete(listener);
+              },
+              admit: () => true,
+              acknowledge: message => {
+                if (host.head() !== message) return;
+                this.inbox.mutate('next-step', 0, 1, [], false);
+                this.dispatch.emit('agent/inbox/claimed', { message, turn });
+                this.session.append('user/message', message, { surfaceOp: 'append' });
+              },
+              report: error => this.loopCtx.logger?.warn?.('Live steer failed', error),
+            };
+            this.liveSteerHandler = liveSteering(host, handle, signal, signal,
+              () => this.phase.kind === 'running', messages => {
+                const payload = extractPromptPayload(messages, this.loopCtx);
+                const items = filterTurnInputItems(payload.items, options.filterOptions);
+                const { prompt, attachments } = renderDefaultTurnPrompt(items);
+                if (prompt || attachments.length) return { text: prompt, imageAttachments: attachments, items };
+              }, options);
+            return this.liveSteerHandler;
           },
         });
         this.requestHeaderLogged = result.requestHeaderLogged;

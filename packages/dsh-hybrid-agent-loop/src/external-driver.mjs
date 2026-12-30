@@ -23,6 +23,7 @@ import { AssistantStreamAttempt } from './assistant-stream.mjs';
 import { HISTORY_TOOL_NAME, buildBudgetedHandoff } from './handoff-budget.mjs';
 import { normalizeCapabilities } from './registry.mjs';
 import {
+  filterTurnInputItems,
   assembleTurnInputItems,
   mapMessagesToTurnItems,
   renderDefaultTurnPrompt,
@@ -37,48 +38,10 @@ export {
   renderDefaultTurnPrompt,
 } from './turn-input.mjs';
 
-/** Durable ignorable plugin record type for external CLI session bindings. */
-export const CLI_BINDING_RECORD_TYPE = 'plugin:dsh-external-agents/cli-binding';
-
-/**
- * Read the latest CLI session binding recorded on a DSH Session.
- * @param {any} session
- * @returns {{ engine: string; provider: string; model: string; reasoning: string; permission: string; planMode?: boolean; externalSessionId: string; dshSessionId?: string; syncedUpToSeq?: number; syncedUpToTurn?: number; recordSeq: number; inheritedFromFork: boolean } | undefined}
- */
-export function readCliBinding(session) {
-  const events = session.snapshotEvents();
-  let endSeedSeq = -1;
-  for (let idx = events.length - 1; idx >= 0; idx -= 1) {
-    const event = events[idx];
-    if (event?.type === 'session/end-seed' && event.data?.inherited === true) {
-      endSeedSeq = typeof event.seq === 'number' ? event.seq : idx;
-      break;
-    }
-  }
-  for (let idx = events.length - 1; idx >= 0; idx -= 1) {
-    const event = events[idx];
-    const record = pluginRecordOf(event);
-    if (!record || record.type !== CLI_BINDING_RECORD_TYPE) continue;
-    const data = record.data;
-    if (
-      data &&
-      typeof data === 'object' &&
-      typeof data.externalSessionId === 'string' &&
-      typeof data.engine === 'string'
-    ) {
-      const recordSeq = typeof event.seq === 'number' ? event.seq : idx;
-      const mismatchedSessionId =
-        typeof data.dshSessionId === 'string' && data.dshSessionId !== session.id;
-      const beforeForkBoundary = endSeedSeq >= 0 && recordSeq < endSeedSeq;
-      return {
-        ...data,
-        recordSeq,
-        inheritedFromFork: mismatchedSessionId || beforeForkBoundary,
-      };
-    }
-  }
-  return undefined;
-}
+import { CLI_BINDING_RECORD_TYPE, readCliBinding, saveBackgroundTaskRecord } from './binding-store.mjs';
+import { readLatestTaskRecord } from './background-events.mjs';
+import { validateBackgroundTaskEvent } from './driver-v1.mjs';
+export { CLI_BINDING_RECORD_TYPE, readCliBinding };
 
 /**
  * Resolve effective CLI permission tier (`readOnly` | `default` | `full`) from
@@ -418,6 +381,7 @@ export async function executeExternalCliTurn(params) {
     );
   }
   const engine = driver.id;
+  const registered = externalAgents.captureDriverRegistration(driver);
 
   const { text: userPrompt, imageAttachments, items: messageItems } = extractPromptPayload(claimedMessages, ctx);
   const { permission, cwd } = resolveCliExecutionPolicy(ctx, session);
@@ -492,6 +456,11 @@ export async function executeExternalCliTurn(params) {
     historyToolAvailable,
     historyToolName: HISTORY_TOOL_NAME,
   };
+  const filterOptions = {
+    skipSkillCatalog: Boolean(capabilities.skills && contributions.skills?.length) ||
+      combinedSystemPromptAppend.includes('Available DSH skills') ||
+      contributions.promptPrefixes.some(prefix => prefix.includes('Available DSH skills')),
+  };
   const buildEffectivePrompt = (mode) => {
     const priorHandoff =
       mode === 'fresh'
@@ -515,14 +484,14 @@ export async function executeExternalCliTurn(params) {
             })
           : '';
     const handoffMode = mode === 'fresh' ? 'fresh' : mode === 'fork' ? 'fork' : 'incremental';
-    const items = assembleTurnInputItems({
+    const items = filterTurnInputItems(assembleTurnInputItems({
       combinedSystemPromptAppend,
       supportsSystemPromptAppend: Boolean(capabilities.systemPromptAppend),
       promptPrefixes: contributions.promptPrefixes,
       handoffMode,
       priorHandoff,
       messageItems,
-    });
+    }), filterOptions);
     const { prompt, attachments } = renderDefaultTurnPrompt(items);
     return { prompt, attachments, items };
   };
@@ -550,8 +519,67 @@ export async function executeExternalCliTurn(params) {
   let sessionBoundReceived = false;
   let hasAssistantOutput = false;
   let deferBindingPersist = canForkBinding;
+  const startedTasks = new Map();
+  const recordBackgroundTask = (eventType, task, externalId) => {
+    if (!registered()) return;
+    const taskId = typeof task?.taskId === 'string' ? task.taskId.trim() : '';
+    if (!taskId) return;
+    const prev = readLatestTaskRecord(session, engine, taskId, externalId);
+    if (prev && prev.status !== 'running') return;
+    const status =
+      eventType === 'task_notification'
+        ? (typeof task.status === 'string' ? task.status : 'completed')
+        : (typeof task.status === 'string' ? task.status : (prev?.status ?? 'running'));
+    const awaited =
+      typeof task.awaited === 'boolean' ? task.awaited : (prev?.awaited ?? false);
+    const kind =
+      typeof task.kind === 'string' && task.kind ? task.kind : (prev?.kind ?? 'other');
+    const description =
+      typeof task.description === 'string' ? task.description : (prev?.description ?? '');
+    const detail =
+      typeof task.detail === 'string' ? task.detail.slice(0, 400) : prev?.detail;
+    const summary =
+      typeof task.summary === 'string' ? task.summary.slice(0, 400) : prev?.summary;
+    const record = {
+      engine,
+      turn,
+      taskId,
+      kind,
+      description,
+      status,
+      awaited,
+      ...(detail ? { detail } : {}),
+      ...(summary ? { summary } : {}),
+    };
+    if (externalId) record.externalSessionId = externalId;
+    const key = JSON.stringify([externalId, taskId]);
+    if (eventType === 'task_started' && !prev) startedTasks.set(key, record);
+    if (eventType === 'task_notification') startedTasks.delete(key);
+    saveBackgroundTaskRecord(session, record);
+    if (!registered()) return;
+    externalAgents.mirrorBackgroundTask({
+      sessionId: session.id,
+      engine,
+      eventType,
+      task: record,
+      suppressHostDelivery: true,
+      onCancel: externalId && driver?.cancelBackgroundTask
+        ? reason => driver.cancelBackgroundTask(externalId, taskId, reason) : undefined,
+    });
+  };
+  const pendingTasks = [];
+  const flushTasks = () => {
+    for (const event of pendingTasks.splice(0)) recordBackgroundTask(event.type, event.task ?? event, boundSessionId);
+  };
+  const loseTasks = () => {
+    flushTasks();
+    for (const task of startedTasks.values()) {
+      recordBackgroundTask('task_notification', { ...task, status: 'lost',
+        summary: 'Foreground turn ended without confirming task termination' }, task.externalSessionId);
+    }
+  };
   const persistCliBinding = (externalSessionId) => {
-    if (!externalSessionId) return;
+    if (!externalSessionId || !registered()) return;
     bindingPersistedThisTurn = true;
     try {
       appendPluginRecord(session, CLI_BINDING_RECORD_TYPE, {
@@ -974,7 +1002,18 @@ function sanitizeMeta(value) {
       emit(event) {
         if (turnClosed || !event || typeof event !== 'object') return;
         switch (event.type) {
+          case 'task_started':
+          case 'task_updated':
+          case 'task_notification': {
+            if (!registered()) return;
+            try { validateBackgroundTaskEvent(event); }
+            catch (error) { ctx.logger?.warn?.('Ignoring invalid background event', error); return; }
+            pendingTasks.push(event);
+            if (sessionBoundReceived) flushTasks();
+            return;
+          }
           case 'session_bound': {
+            if (!registered()) return;
             const externalSessionId =
               typeof event.sessionId === 'string' && event.sessionId
                 ? event.sessionId
@@ -991,6 +1030,10 @@ function sanitizeMeta(value) {
             if (!deferBindingPersist && (changed || (matchesImportedBinding && !bindingPersistedThisTurn))) {
               persistCliBinding(externalSessionId);
             }
+            if (capabilities.backgroundEvents) {
+              externalAgents.subscribeBackgroundEvents(session.id, driver, externalSessionId);
+            }
+            flushTasks();
             return;
           }
           case 'turn_bound': {
@@ -1173,18 +1216,17 @@ function sanitizeMeta(value) {
         sink,
       );
 
-      if (turnHandle && typeof turnHandle.steer === 'function') {
-        onSteerReady?.(async (steerText, steerImagePaths, steerItems) => {
-          const accepted = await turnHandle.steer(steerText, steerImagePaths, steerItems);
-          if (accepted === false) {
-            throw new Error('Driver declined live steer');
-          }
-        });
-      } else {
+      const steering = turnHandle?.steer && onSteerReady?.(turnHandle, {
+        safeNoticeSteer: capabilities.safeNoticeSteer, filterOptions,
+      });
+      let completed = false;
+      try {
+        await (turnHandle?.done ?? turnHandle);
+        completed = true;
+      } finally {
+        await steering?.finish(completed);
         onSteerReady?.(null);
       }
-
-      await (turnHandle?.done ?? turnHandle);
     };
 
     try {
@@ -1206,6 +1248,7 @@ function sanitizeMeta(value) {
       if (!canFallbackFromFork) {
         throw forkError;
       }
+      loseTasks();
       deferBindingPersist = false;
       boundSessionId = undefined;
       boundTurnId = undefined;
@@ -1221,6 +1264,8 @@ function sanitizeMeta(value) {
         forkTurnId: undefined,
       });
     }
+    if (signal.aborted) loseTasks();
+    else flushTasks();
     turnClosed = true;
 
     for (const [activityId, entry] of activeTools.entries()) {
@@ -1253,6 +1298,7 @@ function sanitizeMeta(value) {
     };
   } catch (error) {
     turnClosed = true;
+    loseTasks();
     if (activeStream || latestUsage) {
       try {
         commitAssistantStep({ interrupted: signal.aborted, includeUsage: true });
