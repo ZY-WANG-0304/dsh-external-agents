@@ -11,12 +11,12 @@
 
 ### Install into a DSH Profile
 
-Install `dsh-external-agents@rc` from the Plugins view, or pin the release candidate in your profile’s `package.json`. For a local checkout, follow the [development setup](development.md).
+Install `dsh-external-agents@0.4.0-rc.2` from the Plugins view, or pin the release candidate in your profile’s `package.json`. For a local checkout, follow the [development setup](development.md).
 
 ```json
 {
   "dependencies": {
-    "dsh-external-agents": "0.4.0-rc.1"
+    "dsh-external-agents": "0.4.0-rc.2"
   },
   "dsh": {
     "profile": {
@@ -31,7 +31,7 @@ Install `dsh-external-agents@rc` from the Plugins view, or pin the release candi
 
 If installing from **Plugins**, select **Enable now**. The current session keeps its native loop. Restart the DSH profile once to activate External Agents. The engine switcher appears in the composer toolbar and automatically discovers your installed CLIs and available models.
 
-Use the `next` tag or pin the version above. The `latest` tag targets DSH 0.2.x.
+For older DSH releases, see the [version matrix](../README.md#version-matrix--installation).
 
 ## Work in one conversation
 

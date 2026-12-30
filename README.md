@@ -84,7 +84,7 @@ This branch targets DSH `0.4.x`. See [Version Matrix & Installation](#version-ma
 This branch supports native session forks. When you switch engines or a native fork is unavailable, the plugin transfers context within a token budget (default cap: 16,000 tokens, adjustable in External Agents settings). With the history tool enabled, agents can retrieve earlier messages on demand.
 
 1. Install a matching [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness#run-from-npm) version (see [Version Matrix & Installation](#version-matrix--installation)) and sign in to a local CLI (`codex`, `claude`, or `agy`).
-2. Install and enable `dsh-external-agents@0.4.0-rc.1` in **Plugins**, then restart your profile.
+2. Install and enable `dsh-external-agents@0.4.0-rc.2` in **Plugins**, then restart your profile.
 3. Open a workspace and choose an engine beside the model picker.
 
 [Manual setup](./docs/usage.md#install-the-bundle) · [Permissions](./docs/usage.md#permission--mode-mapping) · [Development and testing](./docs/development.md)
@@ -95,48 +95,18 @@ Choose the plugin for the DSH version in your profile. The table shows the suppo
 
 | DeepSeek Harness | Package series | npm dist-tag | Branch | Install spec |
 | --- | --- | --- | --- | --- |
-| `0.4.x` (`>=0.4.0-rc.1 <0.5.0-0`, tested on `0.4.0-rc.1`) | `0.4.0-rc.1` | `rc` | [`release/0.4.x`](https://github.com/ZY-WANG-0304/dsh-external-agents/tree/release/0.4.x) | `dsh-external-agents@rc` or `dsh-external-agents@0.4.0-rc.1` |
-| `0.3.x` (`>=0.3.0-rc.1 <0.4.0-0`, tested on `0.3.0-rc.5`) | `0.3.x` (current: `0.3.0-rc.1`) | `next` | `main` / [`release/0.3.x`](https://github.com/ZY-WANG-0304/dsh-external-agents/tree/release/0.3.x) | `dsh-external-agents@next` or `dsh-external-agents@0.3.0-rc.1` |
-| `0.2.x` (`>=0.2.2-rc.3 <0.3.0-0`) | `0.2.x` (current: `0.2.2`) | `latest` | [`release/0.2.x`](https://github.com/ZY-WANG-0304/dsh-external-agents/tree/release/0.2.x) | `dsh-external-agents@latest` or `dsh-external-agents@0.2.2` |
+| `0.4.x` (`>=0.4.0-rc.1 <0.5.0-0`, tested on `0.4.0-rc.1`) | `0.4.0-rc.2` | `next` | [`main`](https://github.com/ZY-WANG-0304/dsh-external-agents/tree/main) | `dsh-external-agents@0.4.0-rc.2` |
+| `0.3.x` (`>=0.3.0-rc.1 <0.4.0-0`, tested on `0.3.0-rc.5`) | `0.3.0` | `latest` | [`release/0.3.x`](https://github.com/ZY-WANG-0304/dsh-external-agents/tree/release/0.3.x) | `dsh-external-agents@0.3.0` |
+| `0.2.x` (`>=0.2.2-rc.3 <0.3.0-0`) | `0.2.3` | `legacy` | [`release/0.2.x`](https://github.com/ZY-WANG-0304/dsh-external-agents/tree/release/0.2.x) | `dsh-external-agents@0.2.3` |
 
-### DSH 0.4.x release candidate
+`main` tracks 0.4.x. Work on DSH 0.4.1 starts on `alpha/0.4.1-x`. npm tags can move between releases, so use the exact versions above.
 
-Use Node.js `^24.22.3 || >=26.13.1`. Install and enable `dsh-external-agents@rc` in **Plugins** and restart your profile. Alternatively, run one of these commands in the DSH 0.4.x profile directory.
-
-The 0.4.0-rc.2 candidate marks host-provided peers as optional. Its packed Web test uses default npm peer resolution. The workaround below applies to plugin 0.4.0-rc.1.
-
-For profiles where DSH supplies the runtime dependencies, `--legacy-peer-deps` keeps npm from installing a second copy of the host packages. In the DSH 0.4.0-rc.1 Web test, omitting this flag caused session creation to fail with `Agent preset binding requires a scoped context`.
+In **Plugins**, install the matching spec above, enable it and restart your profile. For manual installation, run the matching command in the profile directory. DSH 0.4.x requires Node.js `^24.22.3 || >=26.13.1`.
 
 ```bash
-npm install --ignore-scripts --legacy-peer-deps dsh-external-agents@rc
-# Or pin the release candidate
-npm install --ignore-scripts --legacy-peer-deps --save-exact dsh-external-agents@0.4.0-rc.1
-```
-
-After a manual install, add `"dsh-external-agents"` to `dsh.profile.bundles` in the profile’s `package.json` and restart DSH.
-
-### DSH 0.2.x and 0.3.x in the Plugins UI
-
-Open **Plugins** in DSH and install using the spec for your DSH line (`dsh-external-agents@next` / `0.3.0-rc.1` for DSH `0.3.x`, or `dsh-external-agents@latest` / `0.2.2` for DSH `0.2.x`), then enable it and restart your DSH profile.
-
-### Install via CLI (in your DSH profile directory)
-
-**DSH 0.3.x:**
-
-```bash
-# Inside your DSH 0.3.x profile directory
-npm install dsh-external-agents@next
-# Or pin the exact release candidate:
-npm install dsh-external-agents@0.3.0-rc.1
-```
-
-**DSH 0.2.x:**
-
-```bash
-# Inside your DSH 0.2.x profile directory
-npm install dsh-external-agents@latest
-# Or pin the exact 0.2.x release:
-npm install dsh-external-agents@0.2.2
+npm install --save-exact dsh-external-agents@0.4.0-rc.2  # DSH 0.4.x
+npm install --save-exact dsh-external-agents@0.3.0  # DSH 0.3.x
+npm install --save-exact dsh-external-agents@0.2.3  # DSH 0.2.x
 ```
 
 Then add `"dsh-external-agents"` to `dsh.profile.bundles` in the profile's `package.json` and restart DSH (see [Manual setup](./docs/usage.md#install-the-bundle)).

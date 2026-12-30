@@ -6,9 +6,9 @@ Entry bundle for DeepSeek Harness (DSH) enabling locally installed **Codex (`cod
 
 | DSH | Plugin version | npm tag |
 | --- | --- | --- |
-| 0.4.x from 0.4.0-rc.1 | `0.4.0-rc.2` (this build) | `rc` |
-| 0.3.x from 0.3.0-rc.1 | `0.3.0-rc.1` | `next` |
-| 0.2.x from 0.2.2-rc.3 | `0.2.2` | `latest` |
+| 0.4.x from 0.4.0-rc.1 | `0.4.0-rc.2` | `next` |
+| 0.3.x from 0.3.0-rc.1 | `0.3.0` | `latest` |
+| 0.2.x from 0.2.2-rc.3 | `0.2.3` | `legacy` |
 
 ## Included Plugins
 
