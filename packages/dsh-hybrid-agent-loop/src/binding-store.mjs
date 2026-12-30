@@ -1,4 +1,7 @@
 import { appendPluginRecord, pluginRecordOf } from '@deepseek-ai/dsh-session-store';
+import { BG_TASK_RECORD_TYPE, CURRENT_PROCESS_BOOT_ID, collectActiveBackgroundTasks } from './history.mjs';
+
+export { BG_TASK_RECORD_TYPE, CURRENT_PROCESS_BOOT_ID, collectActiveBackgroundTasks };
 
 /** Durable ignorable plugin record type for external CLI session bindings. */
 export const CLI_BINDING_RECORD_TYPE = 'plugin:dsh-external-agents/cli-binding';
@@ -117,5 +120,13 @@ export function saveCliBinding(session, turn, data) {
   return appendPluginRecord(session, CLI_BINDING_RECORD_TYPE, {
     ...data, dshSessionId: session.id,
     ...(!data.unconfirmed ? { syncedUpToTurn: turn, syncedUpToSeq: latestSessionSeq(session) } : {}),
+  });
+}
+
+export function saveBackgroundTaskRecord(session, data) {
+  return appendPluginRecord(session, BG_TASK_RECORD_TYPE, {
+    ...data,
+    bootId: typeof data?.bootId === 'string' && data.bootId ? data.bootId : CURRENT_PROCESS_BOOT_ID,
+    updatedAt: Date.now(),
   });
 }

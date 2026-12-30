@@ -138,6 +138,8 @@ interface ExternalAgentDriver {
     fork?: boolean; // Supports native session/thread fork from a parent externalSessionId (default: false)
     forkAtTurn?: boolean; // Supports truncating native fork at a specific externalTurnId (default: false)
     steer?: boolean; // Supports mid-turn steering via returned `steer(text)` handle
+    safeNoticeSteer?: boolean; // Opt in to live-steering async notices/relays without interrupting active tool calls (default: false)
+    backgroundEvents?: boolean; // Persistent driver can subscribe to out-of-turn background task callbacks (default: false)
     mcpServers?: boolean; // Per-turn MCP servers, including dsh_host
     skills?: boolean; // Opt in to native skill definitions independently of MCP
     reasoningEffort?: boolean; // Supports reasoning effort selection
@@ -160,6 +162,17 @@ interface ExternalAgentDriver {
     onUpdate: (models: DriverModelEntry[]) => void;
     onDone: () => void;
   }) => (() => void) | void;
+
+  // Optional (required when capabilities.backgroundEvents === true):
+  // Subscribe to out-of-turn background task events for a persistent external session.
+  // Drivers MUST NEVER run model inference on their own upon background completion;
+  // only emit standard task_started / task_updated / task_notification events to `onEvent`.
+  subscribeBackgroundEvents?: (
+    externalSessionId: string,
+    onEvent: (event: BackgroundTaskEvent) => void,
+  ) => (() => void) | void;
+  // Request a targeted stop. Emit task_notification once the CLI confirms termination.
+  cancelBackgroundTask?: (externalSessionId: string, taskId: string, reason?: string) => boolean | Promise<boolean>;
 
   // Required: execute one turn
   startTurn: (input: TurnInput, sink: TurnSink) => {
@@ -222,7 +235,7 @@ interface DriverModelEntry {
 ### `input`
 
 - `prompt: string` — Backward-compatible default-rendered prompt derived from `input.items` (for legacy v1 drivers that do not read `input.items`).
-- `items: readonly TurnInputItem[]` — Ordered, immutable structured input items (`prefix`, `handoff`, `context`, `user`, `retry`). Drivers that consume `input.items` decide how to route or deduplicate host context items (for example skipping baseline `agent-instructions` files the CLI already loads natively, or sending multi-block prompts).
+- `items: readonly TurnInputItem[]` — Ordered, immutable structured input items (`prefix`, `handoff`, `context`, `user`, `retry`). The protocol layer already applies dynamic context filtering before delivery (skipping `plan-mode`, root `baseline: true` `agent-instructions`, host-only internal sources, and `skill-catalog` only when host bridge or native skills already delivered the catalog), while keeping durable session logs intact. Drivers should faithfully render every delivered item rather than hardcoding secondary skip lists; `notice`/`relay` items are wrapped in `<dsh-notice>`/`<dsh-relay>` with `summary` when rendered to text.
 - `cwd: string` — Workspace directory.
 - `model?: string` — Selected model ID, or `undefined` for the CLI default.
 - `reasoningEffort?: string` — Selected reasoning effort, if any.
@@ -277,8 +290,12 @@ original message can be rejected. Valid originals remain queued without spinning
 Declare `capabilities.steer` and return `steer` only for live delivery. A resolved
 `true` or `undefined` acknowledges acceptance. A rejected promise or `false` leaves
 the input in the native Inbox. Only an eligible queue head can be sent, with
-one request in flight. `done` ends the driver turn and stops new offers. Only
-the result returned by `steer()` determines acceptance.
+one request in flight. By default only explicit human steers (`source.kind === 'user'`)
+are offered live; async notices, relays, and scheduled triggers stay queued in strict
+FIFO order until the current turn finishes (holding any trailing human steer behind a
+queued notice head) unless the driver declares `capabilities.safeNoticeSteer: true`.
+`done` ends the driver turn and stops new offers. Only the result returned by `steer()`
+determines acceptance.
 
 Live delivery is an optimization. The host runs scoped `agent/pre-step` hooks
 with the active selection, not a pending engine switch. Only an unchanged
@@ -359,6 +376,19 @@ Emit structured events as the CLI streams output:
 | `activity` | `{ type: 'activity', id: string, kind: 'tool' \| 'command' \| 'file' \| 'search' \| 'mcp' \| 'other', toolName?: string, activityStatus: 'running' \| 'completed' \| 'failed' \| 'declined' \| 'interrupted', detail?: string, arguments?: unknown, isError?: boolean }` | Render native DSH tool/activity cards. |
 | `usage` | `{ type: 'usage', inputTokens?: number, outputTokens?: number, cacheReadTokens?: number, cacheWriteTokens?: number, contextWindow?: number }` | Report cumulative counters for this invocation, not deltas. Input excludes both cache buckets. Omit unknown counters. The latest value per counter is settled once. A positive window size alone updates request context without reporting token consumption. |
 | `notice` | `{ type: 'notice', text: string, phase?: 'preparation' }` | Show a progress notice. |
+| `task_started` | `{ type: 'task_started', taskId: string, kind?: 'shell' \| 'agent' \| 'monitor' \| 'other', description: string, awaited?: boolean }` | Record an external background task started during the turn. `awaited` distinguishes awaited work (`true`) from detached background processes (`false`, default) and is preserved across turn end. |
+| `task_updated` | `{ type: 'task_updated', taskId: string, description?: string, status?: 'running', awaited?: boolean, detail?: string }` | Update progress metadata for a running background task without polluting reasoning text. |
+| `task_notification` | `{ type: 'task_notification', taskId: string, kind?: 'shell' \| 'agent' \| 'monitor' \| 'other', description?: string, status: 'completed' \| 'failed' \| 'killed' \| 'interrupted' \| 'lost', awaited?: boolean, summary?: string }` | Settle a background task to a terminal state so it is removed from `<active-background-tasks>` handoff lists. |
+
+Emit `session_bound` before starting cross-turn work. Early events are buffered until binding or turn completion. Only `task_notification` can carry terminal status. Foreground cancellation and driver removal retire unresolved tasks as `lost`.
+
+Task identity includes the host session, driver, external session and task ID. Archived sessions still accept terminal events for tracked jobs without scheduling a reply. A replacement binding retires the previous subscription. Use `lost` when the connection or binding disappears without proof of termination. The host marks the mirror failed and the external process may still be running.
+
+Return `false` synchronously to decline a stop before LocalJobs enters `stopping`. A later asynchronous refusal updates progress while waiting for terminal confirmation. During owner or service teardown only, the mirror fails unresolved jobs after at most three seconds. Claude stop requests wait up to five seconds for a matching control reply or task termination. Codex limits each background lookup and interrupt RPC to five seconds and reports lost ownership after five consecutive unavailable detached polls.
+
+The default text renderer keeps passive context in the preamble and preserves FIFO across user messages, notices and relays.
+
+Claude Code registers a `UserPromptSubmit` callback on the launched stream-json connection only. It accepts the initial prompt and blocks subsequent autonomous prompts while still consuming task events. No user or project settings are written for this hook. Shutdown allows three seconds for SIGTERM cleanup before forced termination. A hard crash can leave child processes alive.
 
 Session, turn and activity IDs must be nonblank strings. Invalid IDs are ignored.
 Activity IDs must be unique within an invocation. The first terminal event
@@ -404,3 +434,18 @@ In the workspace, `npm test` covers the bundled drivers; `YI_DRIVER_DIR=/path/to
 1. Install `dsh-external-agents` and your package in a DSH profile (or symlink it into `<profile>/node_modules/<pkg>` and add `<pkg>` to `package.json` `dsh.profile.bundles`).
 2. Open **Settings → External Agents** in DSH to verify your provider appears with its icon, resolved binary path, capabilities, discovered models, and live toggle.
 3. Switch to your engine in the composer toolbar and verify streaming output, session resume, permission mapping, and Plan Mode.
+
+
+### Background task ownership
+
+Use a distinct task ID per driver and session for each task lifetime. Terminal
+records are final. Late progress or duplicate completion cannot reopen a task.
+A stop request leaves the job stopping until the driver reports a terminal
+event or its transport closes. Drivers should release listeners on unsubscribe.
+
+Codex tracks child threads from completed `collabAgentToolCall` spawn operations
+and interrupts only an owned child's active turn. A foreground command with a
+`processId` is not sufficient evidence of background execution. Claude Code
+uses stream-json task events and the `stop_task` control request. Both drivers
+retain a connection past turn completion only for outstanding subscribed work.
+The connection is process-local and cannot survive a Harness restart.
