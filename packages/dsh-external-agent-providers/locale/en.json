@@ -2,5 +2,15 @@
   "meta": {
     "title": "External Agent Engine Switcher UI",
     "description": "Shared composer engine indicator and quick-switch menu that dynamically lists all active external coding agent drivers alongside DeepSeek Harness."
+  },
+  "compaction": {
+    "running": "Compacting context…",
+    "completed": "Context compacted",
+    "no_change": "No compaction needed",
+    "unconfirmed": "Compaction unconfirmed",
+    "failed": "Compaction failed",
+    "cancelled": "Compaction cancelled",
+    "beforeTokens": "Before",
+    "afterTokens": "After"
   }
 }

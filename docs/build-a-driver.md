@@ -449,3 +449,21 @@ and interrupts only an owned child's active turn. A foreground command with a
 uses stream-json task events and the `stop_task` control request. Both drivers
 retain a connection past turn completion only for outstanding subscribed work.
 The connection is process-local and cannot survive a Harness restart.
+
+### Optional native compaction (v1)
+
+Implement `async compact(input, sink)` to support manual compaction. Omit it if
+your engine cannot compact an existing session. No capability flag is needed.
+The host supplies an operation ID, the existing external session ID, working
+directory, permission policy and abort signal. Resume only that session. Never
+create a replacement thread or inject a normal user turn.
+
+Return `{ outcome: 'completed' }` on confirmed success, `no_change` when the
+engine explicitly reports no work, or `unconfirmed` when a sent operation may
+have taken effect. Reject on definite failure or cancellation. Release owned
+resources before settling. Optional `beforeTokens`, `afterTokens` and
+`durationMs` must come from the engine.
+
+Automatic compression can be reported independently through the existing
+`compaction` activity kind. Keep the same activity ID from start to completion.
+Only end the turn when the engine finishes the task.
