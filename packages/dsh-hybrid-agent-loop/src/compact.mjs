@@ -1,5 +1,5 @@
-import { pluginRecordOf } from '@deepseek-ai/dsh-session-store';
-import { CLI_BINDING_RECORD_TYPE, readCliBinding } from './binding-store.mjs';
+import { appendPluginRecord } from '@deepseek-ai/dsh-session-store';
+import { readCliBinding } from './binding-store.mjs';
 import { resolveCliExecutionPolicy } from './external-driver.mjs';
 import { normalizeCapabilities } from './registry.mjs';
 
@@ -60,11 +60,10 @@ async function execute(ctx, invocation) {
   const driver = registry.getDriverByProvider(provider);
   // A disabled or unloaded driver must never send its history to a native model.
   if (!driver && !registry.listDrivers().some(row => row.providerId === provider)) {
-    const wasExternal = agent.session.snapshotEvents().some(event => {
-      const record = pluginRecordOf(event);
-      return record?.type === CLI_BINDING_RECORD_TYPE && record.data?.provider === provider;
-    });
-    if (!wasExternal) return nativeCompact(ctx, invocation);
+    if (!ctx.llm.listProviders().some(item => item.id === provider)) {
+      return failure('Selected provider unavailable. Switch models or re-enable the driver.');
+    }
+    return nativeCompact(ctx, invocation);
   }
   if (!driver || !registry.isExternalProvider(provider)) return failure('External driver unavailable.');
   if (!driver.compact) return failure('Compaction is not supported by this driver.');
@@ -78,7 +77,9 @@ async function execute(ctx, invocation) {
       return failure('No owned external session.');
     }
     const { permission, cwd } = resolveCliExecutionPolicy(ctx, session);
-    if (!normalizeCapabilities(driver.capabilities).permissions.includes(permission)) {
+    const capabilities = normalizeCapabilities(driver.capabilities);
+    if (!capabilities.resume) return failure('This driver cannot resume the compacted session.');
+    if (!capabilities.permissions.includes(permission)) {
       return failure('Unsupported permission mode.');
     }
     registry.checkHostWork(session.id, cwd);
@@ -89,6 +90,18 @@ async function execute(ctx, invocation) {
     }
     // Only the driver's terminal result settles a human command. Activities are
     // neither conversation messages nor evidence of a successful compaction.
+    // DSH settles command/done itself on request cancellation, discarding our return value.
+    const warnOnCancel = () => {
+      try {
+        appendPluginRecord(session, 'plugin:dsh-external-agents/compaction', {
+          id: commandId, trigger: 'manual', status: 'cancelled',
+        });
+      } catch {
+        ctx.logger.warn('Could not record the compact cancellation warning.');
+      }
+    };
+    signal.throwIfAborted();
+    invocation.signal.addEventListener('abort', warnOnCancel, { once: true });
     try {
       const result = await driver.compact({
         operationId: commandId, externalSessionId: binding.externalSessionId,
@@ -102,6 +115,8 @@ async function execute(ctx, invocation) {
       if (!aborted) throw error;
       if (signal.reason?.name === 'TimeoutError') return unconfirmed();
       return failure('Compaction cancelled. Changes may already have taken effect.');
+    } finally {
+      invocation.signal.removeEventListener('abort', warnOnCancel);
     }
   });
 }

@@ -126,6 +126,9 @@ test('chat hides successful automatic compaction immediately and on replay', asy
     }
     return definition.buildViewNode(context);
   };
+  const cancelled = build(match(21, 'cancelled', { trigger: 'manual', turn: undefined }));
+  assert.match(render(cancelled, 'zh'), /可能已生效/);
+  assert.match(render(cancelled, 'en'), /before retrying/);
   const row = build(start);
   assert.equal(row.anchorSeq, 10);
   assert.equal(row.groupTree, 'turn');

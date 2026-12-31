@@ -10,6 +10,7 @@
     "unconfirmed": "Compaction unconfirmed",
     "failed": "Compaction failed",
     "cancelled": "Compaction cancelled",
+    "cancelWarning": "Compaction cancelled. Changes may already have taken effect. Check the session before retrying.",
     "beforeTokens": "Before",
     "afterTokens": "After"
   }

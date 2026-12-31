@@ -282,6 +282,7 @@ window.__ModuleLoader__.load({
         'compaction.unconfirmed': '压缩结果未确认',
         'compaction.failed': '上下文压缩失败',
         'compaction.cancelled': '已取消压缩',
+        'compaction.cancelWarning': '已取消压缩请求，压缩可能已生效。请先检查会话再重试。',
         'compaction.beforeTokens': '压缩前',
         'compaction.afterTokens': '压缩后',
         'models.syncing': '同步模型中…',
@@ -414,6 +415,7 @@ window.__ModuleLoader__.load({
         'compaction.unconfirmed': 'Compaction unconfirmed',
         'compaction.failed': 'Compaction failed',
         'compaction.cancelled': 'Compaction cancelled',
+        'compaction.cancelWarning': 'Compaction cancelled. Changes may already have taken effect. Check the session before retrying.',
         'compaction.beforeTokens': 'Before',
         'compaction.afterTokens': 'After',
         'models.syncing': 'Syncing models…',
@@ -2319,6 +2321,9 @@ window.__ModuleLoader__.load({
       match(event) {
         if (event.type !== 'plugin:dsh-external-agents/compaction') return null;
         const { turn, id, status } = event.data ?? {};
+        if (event.data?.trigger === 'manual' && status === 'cancelled' && typeof id === 'string' && id) {
+          return { id: 'manual:' + id, role: 'start' };
+        }
         if (!Number.isSafeInteger(turn) || typeof id !== 'string' || !id ||
             !['running', 'completed', 'failed', 'cancelled', 'unconfirmed', 'no_change'].includes(status)) return null;
         return { id: turn + ':' + id, role: status === 'running' ? 'start' : 'update' };
@@ -2358,7 +2363,7 @@ window.__ModuleLoader__.load({
         strokeWidth: 1.4, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true,
         style: { flex: 'none', marginRight: 6 },
       }, h('path', { d: 'M2 2l4 4M2 6h4V2M14 14l-4-4m4 0h-4v4M2 14l4-4m-4 0h4v4M14 2l-4 4m4 0h-4V2' })),
-      h('span', { style: { flex: 'none' } }, t('compaction.' + current.status)),
+      h('span', { style: { flex: 'none' } }, t(current.trigger === 'manual' && current.status === 'cancelled' ? 'compaction.cancelWarning' : 'compaction.' + current.status)),
       parts.length > 0 && h('span', { 'aria-hidden': true, style: { flex: 'none', width: 2, height: 2, margin: '0 8px',
         borderRadius: 1, background: 'var(--dsw-alias-label-caption)' } }),
       h('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, parts.join(' · ')));

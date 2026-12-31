@@ -36,6 +36,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
     if (scenario==='errorPipe') update({sessionUpdate:'error',error:{message:'native failure'}});
     return send({method:'test/drop'});
   }
+  if (scenario==='truncated') return process.stdout.end('{');
   if (scenario==='disconnect') return process.exit();
   if (scenario==='rpc') return send({id,error:{code:-1,message:'rejected'}});
   if (scenario==='error') update({sessionUpdate:'error',error:{message:'native failure'}});
@@ -79,7 +80,7 @@ test('AGY requires the loaded session to advertise compact', async t => {
   assert.deepEqual(f.requests().map(r => r.method), ['initialize','session/load']);
 });
 
-for (const scenario of ['empty','quote','disconnect']) {
+for (const scenario of ['empty','quote','disconnect','truncated']) {
   test('AGY sends an isolated command and leaves outcome unconfirmed on ' + scenario, async t => {
     const f = fixture(t, scenario);
     assert.deepEqual(await f.run(), { outcome:'unconfirmed' });

@@ -10,6 +10,7 @@
     "unconfirmed": "压缩结果未确认",
     "failed": "上下文压缩失败",
     "cancelled": "已取消压缩",
+    "cancelWarning": "已取消压缩请求，压缩可能已生效。请先检查会话再重试。",
     "beforeTokens": "压缩前",
     "afterTokens": "压缩后"
   }

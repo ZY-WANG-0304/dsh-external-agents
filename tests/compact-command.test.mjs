@@ -7,7 +7,7 @@ import { Context } from '@deepseek-ai/cordis';
 import AgentRegistry from '@deepseek-ai/dsh-agent';
 import Commands from '@deepseek-ai/dsh-commands';
 import * as OfficialCompact from '@deepseek-ai/dsh-command-compact';
-import LlmRuntime, { createUserMessage } from '@deepseek-ai/dsh-llm';
+import LlmRuntime, { LlmAdapter, createUserMessage } from '@deepseek-ai/dsh-llm';
 import SessionStore from '@deepseek-ai/dsh-session-store';
 import * as Jsonl from '@deepseek-ai/dsh-session-persistence-jsonl';
 import SessionProjections from '@deepseek-ai/dsh-session-projection';
@@ -37,6 +37,7 @@ async function harness(t, { officialFirst = false, native } = {}) {
   await ctx.plugin(Jsonl, { root: join(root, 'sessions') }).await();
   for (const plugin of [LlmRuntime, SystemPrompt, Tools,
     SessionData, AgentRegistry, Commands]) await ctx.plugin(plugin).await();
+  ctx.llm.registerAdapter(['native'], new LlmAdapter());
   if (native) {
     ctx.provide('compaction');
     ctx.set('compaction', { compactNow: native });
@@ -141,6 +142,10 @@ test('compact: cancellation holds maintenance through cleanup and drains pending
     controller.abort();
     await assert.rejects(pending, /abort/i);
     assert.ok(received.aborted);
+    const warnings = agent.session.snapshotEvents().filter(e =>
+      e.type === 'plugin:dsh-external-agents/compaction' && e.data.trigger === 'manual');
+    assert.equal(warnings.length, 1);
+    assert.equal(warnings[0].data.status, 'cancelled');
     assert.equal(turns.length, 1);
     assert.match((await run()).text, /busy|active work/i);
   } finally {
@@ -294,4 +299,24 @@ test('compact: manual command records one summary with only confirmed statistics
     assert.equal(done.data.text, expected);
   }
   assert.equal(ctx.commands.find(agent, 'compact').description, 'Compact older conversation history');
+});
+
+test('compact: unloaded selection without binding cannot delegate until a native route is selected', async t => {
+  let calls = 0;
+  const { agent, run, unregister } = await harness(t, { native: async () => { calls++; return null; } });
+  await unregister();
+  assert.equal((await run()).kind, 'error');
+  assert.equal(calls, 0);
+  agent.model.select(route('native'));
+  assert.equal((await run()).kind, 'success');
+  assert.equal(calls, 1);
+});
+
+test('compact: drivers without resume cannot compact a stranded thread', async t => {
+  const { fixture, agent, run, calls } = await harness(t);
+  fixture.capabilities = { resume: false };
+  await ask(agent, 'seed');
+  assert.ok(readCliBinding(agent.session, fixture.id));
+  assert.match((await run()).text, /resume/i);
+  assert.equal(calls.length, 0);
 });

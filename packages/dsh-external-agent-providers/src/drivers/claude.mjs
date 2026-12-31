@@ -379,7 +379,7 @@ async function compactClaude(binary, input, sink) {
     await proc.done;
   } catch (error) {
     const timedOut = error.name === 'AbortError' && signal?.reason?.name === 'TimeoutError';
-    const disconnected = ['EXTERNAL_MISSING_TERMINAL', 'EXTERNAL_DRAIN_TIMEOUT', 'EPIPE', 'ECONNRESET']
+    const disconnected = ['EXTERNAL_MISSING_TERMINAL', 'EXTERNAL_DRAIN_TIMEOUT', 'EXTERNAL_INVALID_JSON', 'EPIPE', 'ECONNRESET']
       .includes(error.code);
     if (sent && (timedOut || disconnected)) {
       return { outcome: 'unconfirmed' };

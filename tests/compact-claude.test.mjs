@@ -38,6 +38,7 @@ lines.on('line', line => {
   } else if (msg.response.request_id === 'submit') output();
 });
 function output() {
+  if (${events === 'truncated'}) return process.stdout.end('{');
   ${JSON.stringify(events)}.forEach(send);
   if (${close}) process.stdin.destroy();
 }
@@ -72,6 +73,7 @@ for (const [name, events, history] of [
   ['replayed boundary', [start, boundary, empty], [boundary]],
   ['replayed result', [start, boundary, empty], [empty]],
   ['foreign session', [start, { ...boundary, session_id: 'other' }, empty]],
+  ['truncated response', 'truncated'],
   ['disconnect', [start, boundary]],
 ]) {
   test('Claude manual compact remains unconfirmed on ' + name, async t => {

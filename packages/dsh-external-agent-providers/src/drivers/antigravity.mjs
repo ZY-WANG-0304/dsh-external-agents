@@ -342,7 +342,7 @@ async function compactAcp(binary, input, sink) {
     if (error.name === 'AbortError' && !timedOut) throw error;
     if (response === BUDGET_WARNING) failure ??= new Error(BUDGET_WARNING.trim());
     const uncertain = ['EXTERNAL_TRANSPORT_CLOSED', 'EXTERNAL_MISSING_TERMINAL',
-      'EXTERNAL_DRAIN_TIMEOUT', 'EPIPE', 'ECONNRESET'];
+      'EXTERNAL_DRAIN_TIMEOUT', 'EXTERNAL_INVALID_JSON', 'EPIPE', 'ECONNRESET'];
     if (sent && !failure && (uncertain.includes(error.code) || (timedOut && error.name === 'AbortError'))) {
       return { outcome: 'unconfirmed' };
     }
