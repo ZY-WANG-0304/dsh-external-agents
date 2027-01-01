@@ -22,6 +22,7 @@ async function server() {
       reply({ thread: { id: mode === 'wrong' ? 'other' : 'target', turns: [{ id: 'old' }] } });
     }
     if (method !== 'thread/compact/start' && method !== 'turn/start') continue;
+    if (mode === 'broken') return process.stdout.end(JSON.stringify({ id, error: { code: -1, message: 'denied' } }) + '\n{\n');
     if (mode === 'reject') {
       send({ id, error: { code: -32601, message: 'unsupported' } });
       continue;
@@ -129,4 +130,8 @@ test('Codex auto compaction deduplicates terminals and retains the business turn
 test('Codex compaction without an owning operation has unknown trigger', () => {
   const activity = codexActivity('item/started', { item: { type: 'contextCompaction', id: 'one' } });
   assert.equal(activity.trigger, 'unknown');
+});
+
+test('Codex preserves RPC errors before malformed lines', async t => {
+  await assert.rejects(fixture(t, 'broken').compact(), /denied/);
 });

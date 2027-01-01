@@ -295,13 +295,18 @@ export function spawnJsonLineProcess(options) {
   child.stdout.once('end', drain);
   child.once('close', drain);
 
+  let invalidLine = false;
   lines.on('line', (line) => {
-    if (settled || !line.trim()) return;
+    if (settled || invalidLine || !line.trim()) return;
     let msg;
     try {
       msg = JSON.parse(line);
     } catch {
-      fail(Object.assign(new Error('External CLI emitted invalid JSON'), { code: 'EXTERNAL_INVALID_JSON' }));
+      // Preserve earlier notifications and let RPC consumers settle before reporting corruption.
+      invalidLine = true;
+      boundDrain();
+      const error = Object.assign(new Error('External CLI emitted invalid JSON'), { code: 'EXTERNAL_INVALID_JSON' });
+      messageChain = messageChain.then(() => new Promise(resolve => setImmediate(resolve))).then(() => fail(error));
       return;
     }
     if (!msg?.method && msg?.id !== undefined && pending.has(msg.id)) {

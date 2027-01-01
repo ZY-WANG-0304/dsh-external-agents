@@ -2321,7 +2321,7 @@ window.__ModuleLoader__.load({
       match(event) {
         if (event.type !== 'plugin:dsh-external-agents/compaction') return null;
         const { turn, id, status } = event.data ?? {};
-        if (event.data?.trigger === 'manual' && status === 'cancelled' && typeof id === 'string' && id) {
+        if (turn === undefined && event.data?.trigger === 'manual' && status === 'cancelled' && typeof id === 'string' && id) {
           return { id: 'manual:' + id, role: 'start' };
         }
         if (!Number.isSafeInteger(turn) || typeof id !== 'string' || !id ||
@@ -2334,11 +2334,11 @@ window.__ModuleLoader__.load({
         const anchor = matches[0];
         if (!anchor) return null;
         const data = { ...(state ?? anchor.event.data) };
-        if (data.status === 'completed' || data.status === 'no_change') return null;
+        const hidden = data.status === 'completed' || data.status === 'no_change';
         if (data.status === 'running' && anchor.location.turn?.status === 'closed') data.status = 'unconfirmed';
         return {
           key, id, kind: compactionDefinition.kind, target: 'chat',
-          anchorSeq: anchor.event.seq, location: anchor.location, groupTree: 'turn', visibility: 'visible', data,
+          anchorSeq: anchor.event.seq, location: anchor.location, groupTree: 'turn', visibility: hidden ? 'hidden' : 'visible', data,
         };
       },
     };
@@ -2363,7 +2363,7 @@ window.__ModuleLoader__.load({
         strokeWidth: 1.4, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true,
         style: { flex: 'none', marginRight: 6 },
       }, h('path', { d: 'M2 2l4 4M2 6h4V2M14 14l-4-4m4 0h-4v4M2 14l4-4m-4 0h4v4M14 2l-4 4m4 0h-4V2' })),
-      h('span', { style: { flex: 'none' } }, t(current.trigger === 'manual' && current.status === 'cancelled' ? 'compaction.cancelWarning' : 'compaction.' + current.status)),
+      h('span', { style: { flex: 'none' } }, t(current.turn === undefined && current.trigger === 'manual' && current.status === 'cancelled' ? 'compaction.cancelWarning' : 'compaction.' + current.status)),
       parts.length > 0 && h('span', { 'aria-hidden': true, style: { flex: 'none', width: 2, height: 2, margin: '0 8px',
         borderRadius: 1, background: 'var(--dsw-alias-label-caption)' } }),
       h('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, parts.join(' · ')));

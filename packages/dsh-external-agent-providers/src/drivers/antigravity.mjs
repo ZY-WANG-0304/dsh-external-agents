@@ -329,13 +329,13 @@ async function compactAcp(binary, input, sink) {
     emit('running');
     sent = true;
     const result = await proc.rpc('session/prompt', { sessionId, prompt: [{ type: 'text', text: '/compact' }] });
+    if (failure) throw failure;
+    if (response === BUDGET_WARNING) throw new Error(BUDGET_WARNING.trim());
     if (result?.error) throw new Error(result.error.message || 'Antigravity compact failed');
     if (result?.stopReason === 'cancelled') throw new DOMException('Antigravity cancelled compact', 'AbortError');
     if (result?.stopReason && result.stopReason !== 'end_turn') {
       throw new Error(`Antigravity compact stopped early: ${result.stopReason}`);
     }
-    if (failure) throw failure;
-    if (response === BUDGET_WARNING) throw new Error(BUDGET_WARNING.trim());
     return { outcome: 'unconfirmed' };
   } catch (error) {
     const timedOut = signal?.aborted && signal.reason?.name === 'TimeoutError';

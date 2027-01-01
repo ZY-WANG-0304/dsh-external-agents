@@ -366,8 +366,8 @@ async function compactClaude(binary, input, sink) {
         boundaryStats ??= compactStats(msg.compact_metadata);
       } else if (msg.type === 'result' && msg.subtype === 'success') {
         const empty = msg.num_turns === 0 && !msg.result;
-        if (empty && !boundaryStats) return;
-        if (empty) result = { outcome: 'completed', ...boundaryStats };
+        if (!empty || !boundaryStats) return;
+        result = { outcome: 'completed', ...boundaryStats };
         helpers.complete();
       }
     },

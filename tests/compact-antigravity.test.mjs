@@ -36,6 +36,11 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
     if (scenario==='errorPipe') update({sessionUpdate:'error',error:{message:'native failure'}});
     return send({method:'test/drop'});
   }
+  if (scenario==='broken') return process.stdout.end(JSON.stringify({method:'session/update',params:{sessionId:'target',update:{sessionUpdate:'error',error:{message:'denied'}}}})+'\\n{\\n');
+  if (scenario==='errorCancel') {
+    update({sessionUpdate:'error',error:{message:'denied'}});
+    return send({id,result:{stopReason:'cancelled'}});
+  }
   if (scenario==='truncated') return process.stdout.end('{');
   if (scenario==='disconnect') return process.exit();
   if (scenario==='rpc') return send({id,error:{code:-1,message:'rejected'}});
@@ -148,3 +153,9 @@ test('AGY preserves explicit failure before EPIPE', { timeout: 5000 }, async t =
   breakTransport(t, 'EPIPE');
   await assert.rejects(fixture(t, 'errorPipe').run(), /native failure/);
 });
+
+for (const scenario of ['broken', 'errorCancel']) {
+  test('AGY preserves the first explicit error on ' + scenario, async t => {
+    await assert.rejects(fixture(t, scenario).run(), /denied/);
+  });
+}

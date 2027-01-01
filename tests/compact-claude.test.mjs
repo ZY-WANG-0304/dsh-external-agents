@@ -38,6 +38,7 @@ lines.on('line', line => {
   } else if (msg.response.request_id === 'submit') output();
 });
 function output() {
+  if (${events === 'broken'}) return process.stdout.end(JSON.stringify({session_id:'target',type:'result',is_error:true,result:'denied'})+'\\n{\\n');
   if (${events === 'truncated'}) return process.stdout.end('{');
   ${JSON.stringify(events)}.forEach(send);
   if (${close}) process.stdin.destroy();
@@ -136,4 +137,14 @@ test('Claude ignores errors during recovery and their duplicate UUID after send'
   const old = { type: 'result', is_error: true, result: 'past failure', uuid: 'old-error' };
   const { compact } = replay(t, [start, old, boundary, empty], { history: [old] });
   assert.deepEqual(await compact(), { outcome: 'completed', ...stats });
+});
+
+test('Claude ignores historical nonempty results before success or failure', async t => {
+  const old = { ...empty, uuid: 'old', num_turns: 1, result: 'previous answer' };
+  assert.equal((await replay(t, [old, start, boundary, empty]).compact()).outcome, 'completed');
+  await assert.rejects(replay(t, [start, old, { type: 'result', is_error: true, result: 'denied' }]).compact(), /denied/);
+});
+
+test('Claude preserves errors before malformed lines', async t => {
+  await assert.rejects(replay(t, 'broken').compact(), /denied/);
 });

@@ -212,11 +212,15 @@ export async function runInvocation(prepare, reprepared = false) {
             const activity = event.activity ?? event;
             if (typeof activity.id !== 'string' || !activity.id.trim()) return;
             if (activity.kind === 'compaction') {
-              const { id, activityStatus: status } = activity;
-              if (!['running', 'completed', 'failed'].includes(status)) return;
+              const { id, activityStatus } = activity;
+              let status = activityStatus;
+              if (status === 'interrupted') status = 'cancelled';
+              else if (status === 'declined' || (status === 'completed' && activity.isError)) status = 'failed';
+              else if (!['running', 'completed', 'failed'].includes(status)) return;
               const prior = compactions.get(id);
               if (prior && (prior.status !== 'running' || status === 'running')) return;
-              const trigger = ['auto', 'manual'].includes(activity.trigger) ? activity.trigger : 'unknown';
+              const source = ['auto', 'manual'].includes(activity.trigger) ? activity.trigger : 'unknown';
+              const trigger = prior && prior.trigger !== 'unknown' ? prior.trigger : source;
               compactions.set(id, { status, trigger });
               const update = { id, status, trigger };
               for (const key of ['beforeTokens', 'afterTokens', 'durationMs']) {

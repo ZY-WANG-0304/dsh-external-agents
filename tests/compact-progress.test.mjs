@@ -41,7 +41,7 @@ test('automatic compaction is status only and permits later tools and final text
   }, update => updates.push(update));
   assert.deepEqual(calls, ['read', 'ok', 'finish']);
   assert.deepEqual(updates, ['a', 'b'].flatMap(id => [
-    { id, status: 'running', trigger: 'auto', beforeTokens: 500 }, { id, status: 'completed', trigger: 'unknown', afterTokens: 0 },
+    { id, status: 'running', trigger: 'auto', beforeTokens: 500 }, { id, status: 'completed', trigger: 'auto', afterTokens: 0 },
   ]));
 });
 
@@ -135,12 +135,29 @@ test('chat hides successful automatic compaction immediately and on replay', asy
   assert.equal(row.location, start.location);
   assert.match(render(row, 'zh'), /正在压缩.*345/);
   assert.doesNotMatch(render(row, 'en'), /ms/);
-  assert.equal(build(start, end), null);
-  assert.equal(build(end), null);
-  assert.equal(build(start, match(14, 'no_change')), null);
+  assert.equal(build(start, end)?.visibility, 'hidden');
+  assert.equal(row.visibility, 'visible');
+  assert.equal(build(end).visibility, 'hidden');
+  assert.equal(build(start, end).key, row.key);
+  const manual = match(22, 'cancelled', { trigger: 'manual' });
+  assert.equal(id(manual), id(start));
+  assert.equal(build(start, manual).data.status, 'cancelled');
+  assert.equal(build(start, match(14, 'no_change')).visibility, 'hidden');
   start.location.turn.status = 'closed';
-  assert.equal(build(start, end), null);
+  assert.equal(build(start, end)?.visibility, 'hidden');
   assert.match(render(build(start), 'zh'), /未确认/);
   assert.match(render(build(match(18, 'failed')), 'zh'), /失败/);
   assert.match(render(build(match(20, 'cancelled')), 'zh'), /取消/);
+});
+
+test('compaction normalizes terminal errors and preserves the first known trigger', async () => {
+  for (const [status, expected] of [['declined', 'failed'], ['interrupted', 'cancelled'], ['completed', 'failed']]) {
+    const updates = [];
+    await invoke(progress => {
+      progress('a', 'running', { trigger: 'manual' });
+      progress('a', status, { isError: status === 'completed', trigger: 'auto' });
+      progress('a', 'completed');
+    }, update => updates.push(update));
+    assert.deepEqual(updates.map(u => [u.status, u.trigger]), [['running', 'manual'], [expected, 'manual']]);
+  }
 });
