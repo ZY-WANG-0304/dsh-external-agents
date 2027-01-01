@@ -276,6 +276,15 @@ window.__ModuleLoader__.load({
         'tooltip.currentSingle': '当前执行引擎：{engine}',
         'menu.title': '执行引擎',
         'aria.trigger': '执行引擎，当前 {engine}',
+        'compaction.running': '正在压缩上下文…',
+        'compaction.completed': '上下文已压缩',
+        'compaction.no_change': '无需压缩上下文',
+        'compaction.unconfirmed': '压缩结果未确认',
+        'compaction.failed': '上下文压缩失败',
+        'compaction.cancelled': '已取消压缩',
+        'compaction.cancelWarning': '已取消压缩请求，压缩可能已生效。请先检查会话再重试。',
+        'compaction.beforeTokens': '压缩前',
+        'compaction.afterTokens': '压缩后',
         'models.syncing': '同步模型中…',
         'settings.nav': '外部智能体',
         'settings.title': '外部智能体',
@@ -400,6 +409,15 @@ window.__ModuleLoader__.load({
         'tooltip.currentSingle': 'Active runtime engine: {engine}',
         'menu.title': 'Runtime Engine',
         'aria.trigger': 'Runtime engine, current {engine}',
+        'compaction.running': 'Compacting context…',
+        'compaction.completed': 'Context compacted',
+        'compaction.no_change': 'No compaction needed',
+        'compaction.unconfirmed': 'Compaction unconfirmed',
+        'compaction.failed': 'Compaction failed',
+        'compaction.cancelled': 'Compaction cancelled',
+        'compaction.cancelWarning': 'Compaction cancelled. Changes may already have taken effect. Check the session before retrying.',
+        'compaction.beforeTokens': 'Before',
+        'compaction.afterTokens': 'After',
         'models.syncing': 'Syncing models…',
         'settings.nav': 'External Agents',
         'settings.title': 'External Agents',
@@ -2295,6 +2313,62 @@ window.__ModuleLoader__.load({
       return { identity, agentName, label };
     }
 
+    // Use the conversation engine's session-local grouping and original event
+    // position. A paged snapshot may include only the terminal status.
+    const compactionDefinition = {
+      kind: 'dsh-external-agents/compaction',
+      target: 'chat',
+      match(event) {
+        if (event.type !== 'plugin:dsh-external-agents/compaction') return null;
+        const { turn, id, status } = event.data ?? {};
+        if (turn === undefined && event.data?.trigger === 'manual' && status === 'cancelled' && typeof id === 'string' && id) {
+          return { id: 'manual:' + id, role: 'start' };
+        }
+        if (!Number.isSafeInteger(turn) || typeof id !== 'string' || !id ||
+            !['running', 'completed', 'failed', 'cancelled', 'unconfirmed', 'no_change'].includes(status)) return null;
+        return { id: turn + ':' + id, role: status === 'running' ? 'start' : 'update' };
+      },
+      start: (_, match) => match.event.data,
+      update: ({ state }, match) => ({ ...state, ...match.event.data }),
+      buildViewNode({ key, id, matches, state }) {
+        const anchor = matches[0];
+        if (!anchor) return null;
+        const data = { ...(state ?? anchor.event.data) };
+        const hidden = data.status === 'completed' || data.status === 'no_change';
+        if (data.status === 'running' && anchor.location.turn?.status === 'closed') data.status = 'unconfirmed';
+        return {
+          key, id, kind: compactionDefinition.kind, target: 'chat',
+          anchorSeq: anchor.event.seq, location: anchor.location, groupTree: 'turn', visibility: hidden ? 'hidden' : 'visible', data,
+        };
+      },
+    };
+
+    function CompactionRow({ node, t }) {
+      const current = node.data;
+      const parts = [];
+      for (const key of ['beforeTokens', 'afterTokens', 'durationMs']) {
+        const value = current[key];
+        if (!Number.isSafeInteger(value) || value < 0) continue;
+        parts.push(key === 'durationMs' ? value + ' ms' : t('compaction.' + key) + ' ' + value + ' tokens');
+      }
+      return h('div', {
+        role: 'status',
+        style: {
+          display: 'flex', alignItems: 'center', minWidth: 0, padding: '2px 0',
+          color: 'var(--dsw-alias-label-tertiary)', fontSize: 'var(--dsh-content-font-size-secondary, 13px)',
+          lineHeight: 'calc(24px + var(--dsh-content-font-delta, 0px))',
+        },
+      },
+      h('svg', { viewBox: '0 0 16 16', width: 16, height: 16, fill: 'none', stroke: 'currentColor',
+        strokeWidth: 1.4, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true,
+        style: { flex: 'none', marginRight: 6 },
+      }, h('path', { d: 'M2 2l4 4M2 6h4V2M14 14l-4-4m4 0h-4v4M2 14l4-4m-4 0h4v4M14 2l-4 4m4 0h-4V2' })),
+      h('span', { style: { flex: 'none' } }, t(current.turn === undefined && current.trigger === 'manual' && current.status === 'cancelled' ? 'compaction.cancelWarning' : 'compaction.' + current.status)),
+      parts.length > 0 && h('span', { 'aria-hidden': true, style: { flex: 'none', width: 2, height: 2, margin: '0 8px',
+        borderRadius: 1, background: 'var(--dsw-alias-label-caption)' } }),
+      h('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, parts.join(' · ')));
+    }
+
     function TurnAgentBadge({ turn, seq, eventSource, readRoute, driversStore, directory, t, expectedPlacement = 'turn-tail' }) {
       const turnNumber = typeof turn === 'number' ? turn : turn?.turn;
       const route = React.useSyncExternalStore(
@@ -3867,7 +3941,7 @@ window.__ModuleLoader__.load({
 
     return {
       EngineGlyph,
-      inject: ['slots', 'locale', 'sessions', 'modelDirectories'],
+      inject: ['slots', 'locale', 'sessions', 'modelDirectories', 'uiConversation'],
       apply(ctx) {
         const driversStore = createDriversStore();
         const bridgeCatalogStore = createBridgeCatalogStore();
@@ -3882,6 +3956,12 @@ window.__ModuleLoader__.load({
           }
           return { eventSource, readRoute, driversStore, directory: ctx.modelDirectories.directoryFor(sessionId).store };
         };
+        ctx.uiConversation?.events.register(compactionDefinition);
+        ctx.slots.inject('conversation.chat.node', () => ctx.slots.register({
+          name: 'conversation.chat.node',
+          key: compactionDefinition.kind,
+          locale: LOCALE_NS,
+        }, CompactionRow));
         ctx.slots.inject('conversation.chat.turnTail', () => ctx.slots.register({
           name: 'conversation.chat.turnTail',
           id: 'dsh-external-agent-providers/turn-agent-top',

@@ -1,4 +1,6 @@
-import { AssistantStreamAttempt } from './loop.mjs';
+import { Service } from '@deepseek-ai/cordis';
+import AgentLoop, { AssistantStreamAttempt } from './loop.mjs';
+import { installCompact } from './compact.mjs';
 import { executionHost } from './compatibility.mjs';
 import { executeExternalCliTurn as execute } from './external-driver.mjs';
 
@@ -7,8 +9,6 @@ export function executeExternalCliTurn(params) {
 }
 
 export {
-  AgentLoop as HybridAgentLoop,
-  default,
   DEFAULT_MAX_PARALLEL_TOOL_CALLS,
   HybridLoopAgent,
   HybridLoopInbox,
@@ -50,3 +50,11 @@ export {
 } from './handoff-budget.mjs';
 export { createBackgroundEventHub } from './background-events.mjs';
 export { createHostJobsMirror } from './host-jobs-mirror.mjs';
+
+export class HybridAgentLoop extends AgentLoop {
+  async [Service.init]() {
+    await super[Service.init]();
+    installCompact(this.runtime.ctx);
+  }
+}
+export default HybridAgentLoop;
