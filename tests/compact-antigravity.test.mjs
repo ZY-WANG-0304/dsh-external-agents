@@ -72,7 +72,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
     }
   } };
   return {
-    events, cwd,
+    events, cwd, abort: () => controller.abort(),
     run: () => driver.compact(input, sink),
     turn: () => driver.startTurn(input, sink).done,
     requests: () => readFileSync(join(cwd, 'requests'), 'utf8').trim().split('\n').map(line => JSON.parse(line)),
@@ -125,7 +125,7 @@ test('AGY user cancellation still rejects', async t => {
 
 // Inject a deterministic stream fault after the child has received session/prompt.
 // Wait for queued ACP updates to drain before reporting the broken pipe.
-function breakTransport(t, code) {
+function breakTransport(t, code, abort) {
   const spawn = ChildProcess.prototype.spawn;
   t.mock.method(ChildProcess.prototype, 'spawn', function (...args) {
     const result = spawn.apply(this, args);
@@ -133,7 +133,7 @@ function breakTransport(t, code) {
     this.stdout.on('data', chunk => {
       output += chunk;
       if (output.includes('test/drop')) {
-        setImmediate(() => this.stdin.emit('error', Object.assign(new Error(code), { code })));
+        setImmediate(abort ?? (() => this.stdin.emit('error', Object.assign(new Error(code), { code }))));
       }
     });
     return result;
@@ -159,3 +159,10 @@ for (const scenario of ['broken', 'errorCancel']) {
     await assert.rejects(fixture(t, scenario).run(), /denied/);
   });
 }
+
+test('AGY preserves explicit failure before local cancellation', { timeout: 5000 }, async t => {
+  const f = fixture(t, 'errorPipe');
+  breakTransport(t, undefined, f.abort);
+  await assert.rejects(f.run(), /native failure/);
+  assert.deepEqual(f.events.map(e => e.activity.activityStatus), ['running', 'failed']);
+});

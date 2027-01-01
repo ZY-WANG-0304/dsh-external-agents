@@ -373,7 +373,7 @@ Emit structured events as the CLI streams output:
 | `turn_bound` | `{ type: 'turn_bound', turnId: string }` | Record the external turn ID for a subsequent native fork through `forkAtTurnId`. |
 | `text_delta` | `{ type: 'text_delta', text: string }` | Stream assistant text. |
 | `reasoning_delta` | `{ type: 'reasoning_delta', text: string }` | Stream reasoning / thought text. |
-| `activity` | `{ type: 'activity', id: string, kind: 'tool' \| 'command' \| 'file' \| 'search' \| 'mcp' \| 'other', toolName?: string, activityStatus: 'running' \| 'completed' \| 'failed' \| 'declined' \| 'interrupted', detail?: string, arguments?: unknown, isError?: boolean }` | Render native DSH tool/activity cards. |
+| `activity` | `{ type: 'activity', id: string, kind: 'tool' \| 'command' \| 'file' \| 'search' \| 'mcp' \| 'other' \| 'compaction', trigger?: 'auto' \| 'manual' \| 'unknown', beforeTokens?: number, afterTokens?: number, durationMs?: number, toolName?: string, activityStatus: 'running' \| 'completed' \| 'failed' \| 'declined' \| 'interrupted', detail?: string, arguments?: unknown, isError?: boolean }` | Render native DSH tool/activity cards. |
 | `usage` | `{ type: 'usage', inputTokens?: number, outputTokens?: number, cacheReadTokens?: number, cacheWriteTokens?: number, contextWindow?: number }` | Report cumulative counters for this invocation, not deltas. Input excludes both cache buckets. Omit unknown counters. The latest value per counter is settled once. A positive window size alone updates request context without reporting token consumption. |
 | `notice` | `{ type: 'notice', text: string, phase?: 'preparation' }` | Show a progress notice. |
 | `task_started` | `{ type: 'task_started', taskId: string, kind?: 'shell' \| 'agent' \| 'monitor' \| 'other', description: string, awaited?: boolean }` | Record an external background task started during the turn. `awaited` distinguishes awaited work (`true`) from detached background processes (`false`, default) and is preserved across turn end. |
@@ -466,4 +466,12 @@ resources before settling. Optional `beforeTokens`, `afterTokens` and
 
 Automatic compression can be reported independently through the existing
 `compaction` activity kind. Keep the same activity ID from start to completion.
-Only end the turn when the engine finishes the task.
+Use `running` for progress. Repeated updates may supply a missing `trigger`
+(`auto`, `manual`, or `unknown`) or revise engine-reported `beforeTokens`,
+`afterTokens` and `durationMs` (non-negative safe integers). The first known
+trigger wins. Missing or invalid statistics leave prior values intact.
+
+Report `completed` for success, `failed` or `declined` for failure, and
+`interrupted` for cancellation. A `completed` event with `isError: true`
+counts as failure. The first terminal event wins. Only end the turn when
+the engine finishes the task.

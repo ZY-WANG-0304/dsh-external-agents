@@ -161,3 +161,20 @@ test('compaction normalizes terminal errors and preserves the first known trigge
     assert.deepEqual(updates.map(u => [u.status, u.trigger]), [['running', 'manual'], [expected, 'manual']]);
   }
 });
+
+test('running updates enrich one activity and ignore unchanged or invalid fields', async () => {
+  const rows = [];
+  await invoke(progress => {
+    progress('x', 'running', { beforeTokens: 0 });
+    progress('x', 'running', { trigger: 'manual', beforeTokens: 230, durationMs: 77 });
+    progress('x', 'running', { trigger: 'auto', beforeTokens: -1, durationMs: 77 });
+    progress('x', 'failed', { trigger: 'auto', afterTokens: 5 });
+    progress('x', 'running', { durationMs: 88 });
+  }, update => rows.push(update));
+  assert.deepEqual(rows.map(r => [r.status, r.trigger]), [
+    ['running', 'unknown'], ['running', 'manual'], ['failed', 'manual'],
+  ]);
+  assert.deepEqual(Object.assign({}, ...rows), {
+    id: 'x', trigger: 'manual', status: 'failed', beforeTokens: 230, durationMs: 77, afterTokens: 5,
+  });
+});
