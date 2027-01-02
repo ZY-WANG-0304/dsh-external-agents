@@ -6827,7 +6827,7 @@ test('legacy prompt preserves interleaved notices and user input', async () => {
 });
 
 for (const input of [{ externalSessionId: 'S' }, { forkFromSessionId: 'P' }]) {
-  test('Claude ignores empty historical result before prompt admission ' + Object.keys(input)[0], async t => {
+  test('Claude ignores empty historical result before prompt admission ' + Object.keys(input)[0], { timeout: 5000 }, async t => {
     const { done, events } = mappingProbe(t, createClaudeDriver, (msg, send) => {
       if (msg.request?.subtype === 'initialize') {
         // Claude Code 2.1.351 replayed a completed background task before initialization.
@@ -6863,7 +6863,7 @@ test('Claude disambiguates active host tasks from historical stop hints', async 
   assert.match(text, /task X.*does not confirm termination.*continue/s);
 });
 
-test('Claude resume preserves errors before prompt admission', async t => {
+test('Claude resume preserves errors before prompt admission', { timeout: 5000 }, async t => {
   const { done } = mappingProbe(t, createClaudeDriver, (msg, send) => {
     if (msg.type === 'user') send({ type: 'result', session_id: 'S',
       subtype: 'error_during_execution', is_error: true, result: 'resume denied' });
@@ -6871,12 +6871,24 @@ test('Claude resume preserves errors before prompt admission', async t => {
   await assert.rejects(done, /resume denied/);
 });
 
+test('Claude resume preserves zero-turn errors after initialize without a prompt hook', { timeout: 5000 }, async t => {
+  const { done } = mappingProbe(t, createClaudeDriver, (msg, send) => {
+    if (msg.request?.subtype === 'initialize') {
+      send({ type: 'control_response', response: { request_id: msg.request_id, subtype: 'success' } });
+    }
+    if (msg.type === 'user') send({ type: 'result', session_id: 'S', num_turns: 0,
+      subtype: 'error_during_execution', is_error: true, result: '', errors: ['resume denied'] });
+  }, { externalSessionId: 'S' });
+  await assert.rejects(done, /resume denied/);
+});
+
 // Claude Code 2.1.351 can finish a built-in command without UserPromptSubmit.
 for (const [prompt, route] of [
   ['/cost', { externalSessionId: 'S' }],
+  ['/cost', { forkFromSessionId: 'P' }],
   ['/context', { forkFromSessionId: 'P' }],
 ]) {
-  test('Claude accepts a nonempty zero-turn result without a prompt hook for ' + prompt, { timeout: 5000 }, async t => {
+  test('Claude accepts a nonempty zero-turn result without a prompt hook for ' + prompt + ' ' + Object.keys(route)[0], { timeout: 5000 }, async t => {
     const { done, events } = mappingProbe(t, createClaudeDriver, (msg, send) => {
       if (msg.request?.subtype === 'initialize') {
         send({ type: 'control_response', response: { request_id: msg.request_id, subtype: 'success' } });
