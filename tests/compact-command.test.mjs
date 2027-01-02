@@ -320,3 +320,11 @@ test('compact: drivers without resume cannot compact a stranded thread', async t
   assert.match((await run()).text, /resume/i);
   assert.equal(calls.length, 0);
 });
+
+test('compact registration preserves later agent creation guards', async t => {
+  const { ctx } = await harness(t);
+  ctx.on('agent/created', () => { throw new Error('guard rejected'); });
+  await assert.rejects(() => ctx.agents.create({
+    sessionId: 'guarded', agentOptions: route('example'),
+  }), /guard rejected/);
+});

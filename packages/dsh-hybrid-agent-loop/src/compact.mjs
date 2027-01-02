@@ -157,7 +157,7 @@ export function installCompact(ctx) {
     scopes.set(agent, scope);
     return scope.await();
   };
-  ctx.on('agent/created', ({ agent }) => attach(agent));
+  ctx.on('agent/created', async ({ agent }) => { await attach(agent); });
   ctx.on('agent/disposed', ({ agent }) => { scopes.delete(agent); });
   ctx.effect(() => () => Promise.all([...scopes.values()].map(scope => scope.dispose())));
   for (const agent of ctx.agents.list()) void attach(agent);
