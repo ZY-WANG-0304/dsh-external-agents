@@ -74,6 +74,11 @@ export async function runInvocation(prepare, reprepared = false) {
     policyMatches, checkOwner, buildEffectivePrompt, markFailed, inject, requestApproval, holdHostWork,
     live, liveEligible, livePayload, onSteerReady, warn, cwd, modelArg, reasoningArg, permission, planMode, imageAttachments,
   } = prepare();
+  const compactions = new Map();
+  const publishCompaction = update => {
+    try { output.compaction?.(update); }
+    catch { warn('Could not display external compaction status'); }
+  };
   const activeTools = new Map();
   const settledTools = new Set();
   const startTool = activity => {
@@ -206,6 +211,25 @@ export async function runInvocation(prepare, reprepared = false) {
           case 'activity': {
             const activity = event.activity ?? event;
             if (typeof activity.id !== 'string' || !activity.id.trim()) return;
+            if (activity.kind === 'compaction') {
+              const { id, activityStatus } = activity;
+              let status = activityStatus;
+              if (status === 'interrupted') status = 'cancelled';
+              else if (status === 'declined' || (status === 'completed' && activity.isError)) status = 'failed';
+              else if (!['running', 'completed', 'failed'].includes(status)) return;
+              const prior = compactions.get(id);
+              if (prior && prior.status !== 'running') return;
+              const source = ['auto', 'manual'].includes(activity.trigger) ? activity.trigger : 'unknown';
+              const trigger = prior && prior.trigger !== 'unknown' ? prior.trigger : source;
+              const update = { id, status, trigger };
+              for (const key of ['beforeTokens', 'afterTokens', 'durationMs']) {
+                if (Number.isSafeInteger(activity[key]) && activity[key] >= 0) update[key] = activity[key];
+              }
+              if (prior && Object.keys(update).every(key => prior[key] === update[key])) return;
+              compactions.set(id, { ...prior, ...update });
+              publishCompaction(update);
+              return;
+            }
             // Sync structured plan / TodoWrite updates to native DSH `todo/write`
             // instead of polluting reasoning text.
             const planEntries =
@@ -216,10 +240,6 @@ export async function runInvocation(prepare, reprepared = false) {
             if (Array.isArray(planEntries) && typeof output.todos === 'function') {
               output.todos(planEntries);
               if (activity.activityStatus === 'reported' && (planEntries.length > 0 || activity.kind === 'plan')) return;
-            }
-            // Do not fabricate a fake tool call for provider-internal context compaction.
-            if (activity.kind === 'compaction') {
-              return;
             }
             if (activity.activityStatus === 'reported') {
               // Intermediate progress update for an already running tool: do not dump into reasoning.
@@ -492,6 +512,9 @@ export async function runInvocation(prepare, reprepared = false) {
     output.fail(takeUsage(), signal.aborted);
     throw error;
   } finally {
+    for (const [id, { status, trigger }] of compactions) {
+      if (status === 'running') publishCompaction({ id, trigger, status: signal.aborted ? 'cancelled' : 'unconfirmed' });
+    }
     await attempt?.close();
     onSteerReady?.(null);
     await attempt?.cleanup();

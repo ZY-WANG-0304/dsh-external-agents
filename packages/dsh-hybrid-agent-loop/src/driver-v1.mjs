@@ -30,6 +30,9 @@ export function assertValidDriver(driver) {
   if (typeof driver.startTurn !== 'function') {
     throw new TypeError('externalAgents.registerDriver: driver.startTurn must be a function');
   }
+  if (driver.compact !== undefined && typeof driver.compact !== 'function') {
+    throw new TypeError('externalAgents.registerDriver: driver.compact must be a function');
+  }
   const { capabilities } = driver;
   if (capabilities === undefined) return;
   if (!capabilities || typeof capabilities !== 'object' || Array.isArray(capabilities)) {

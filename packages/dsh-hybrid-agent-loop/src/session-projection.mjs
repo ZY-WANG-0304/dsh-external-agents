@@ -5,7 +5,7 @@ import {
   createToolResultMessage,
 } from '@deepseek-ai/dsh-llm';
 import { ToolCallRecovery } from '@deepseek-ai/dsh-session';
-import { canonicalHeader, headerEquals } from '@deepseek-ai/dsh-session-store';
+import { appendPluginRecord, canonicalHeader, headerEquals } from '@deepseek-ai/dsh-session-store';
 import { readLatestTaskRecord } from './background-events.mjs';
 import { readCliBinding, saveBackgroundTaskRecord } from './binding-store.mjs';
 
@@ -512,6 +512,9 @@ export function sessionProjection(params, host, resolvedModel) {
 
   return {
     admit() { openStep(claimedMessages); },
+    compaction(update) {
+      appendPluginRecord(session, 'plugin:dsh-external-agents/compaction', { turn, ...update });
+    },
     text: pushStreamText,
     describeTool,
     startTool: recordToolStart,

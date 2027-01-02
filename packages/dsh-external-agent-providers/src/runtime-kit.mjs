@@ -128,6 +128,7 @@ export function spawnJsonLineProcess(options) {
   let sequence = 0;
   let settled = false;
   let transportClosed = false;
+  let inputError;
   let drainTimer, exitTimer;
   const pending = new Map();
   let resolveDone;
@@ -204,7 +205,7 @@ export function spawnJsonLineProcess(options) {
   };
 
   const writeLine = (value) => {
-    if (!transportClosed && child.stdin.writable) {
+    if (!inputError && !transportClosed && child.stdin.writable) {
       try {
         child.stdin.write(JSON.stringify(value) + '\n');
         return true;
@@ -217,6 +218,7 @@ export function spawnJsonLineProcess(options) {
 
   const rpc = (method, params, onReceived, timeoutMs) =>
     new Promise((resolve, reject) => {
+      if (inputError) return reject(inputError);
       if (transportClosed) {
         reject(new Error('External CLI process is already closed'));
         return;
@@ -296,12 +298,16 @@ export function spawnJsonLineProcess(options) {
   child.once('close', drain);
 
   lines.on('line', (line) => {
-    if (settled || !line.trim()) return;
+    if (settled || inputError || !line.trim()) return;
     let msg;
     try {
       msg = JSON.parse(line);
     } catch {
-      fail(Object.assign(new Error('External CLI emitted invalid JSON'), { code: 'EXTERNAL_INVALID_JSON' }));
+      // Preserve earlier notifications and let RPC consumers settle before reporting corruption.
+      // Block outbound requests immediately, even while earlier replies drain.
+      inputError = Object.assign(new Error('External CLI emitted invalid JSON'), { code: 'EXTERNAL_INVALID_JSON' });
+      boundDrain();
+      messageChain = messageChain.then(() => new Promise(resolve => setImmediate(resolve))).then(() => fail(inputError));
       return;
     }
     if (!msg?.method && msg?.id !== undefined && pending.has(msg.id)) {
