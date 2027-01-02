@@ -237,6 +237,126 @@ function probeAntigravityModels(resolveBinary, onUpdate, onDone) {
   };
 }
 
+function initializeAcp(proc) {
+  return proc.rpc('initialize', {
+    protocolVersion: 1,
+    clientCapabilities: {},
+    clientInfo: { name: 'dsh-external-agents', version: '0.1.0' },
+  });
+}
+
+async function configureAcpModel(proc, sessionId, metadata, input) {
+  if (input.model || input.reasoningEffort) {
+    const availableIds = Array.isArray(metadata?.models?.availableModels)
+      ? metadata.models.availableModels.map((entry) => entry.modelId)
+      : [];
+    const current = input.model || metadata?.models?.currentModelId || '';
+    const base = current.replace(/:(low|medium|high|xhigh|max)$/, '');
+    if (base) {
+      const targetModelId = input.reasoningEffort
+        ? `${base}:${input.reasoningEffort}`
+        : availableIds.find((id) => id === current || id.startsWith(`${current}:`)) || current;
+      if (availableIds.length > 0 && !availableIds.includes(targetModelId)) {
+        throw new Error(
+          `Antigravity does not support model/effort combination "${targetModelId}"`,
+        );
+      }
+      await proc.rpc('session/set_model', { sessionId, modelId: targetModelId });
+    }
+  }
+}
+
+// Antigravity 1.6.7 can report this exact executor diagnostic as split text and still
+// return end_turn. Match only the entire command response, never an inline quote.
+const BUDGET_WARNING = '\n⚠ agent executor error: generating and executing: serializing trajectory: no messages fit within the context token budget\n';
+
+async function compactAcp(binary, input, sink) {
+  const { externalSessionId: sessionId, operationId, cwd, env, signal } = input;
+  if (!sessionId?.trim()) throw new Error('Antigravity compact requires a bound session');
+  if (!binary) throw new Error('CLI binary "agy" is not installed or not executable in PATH.');
+  let resolveCatalog;
+  const catalog = new Promise(resolve => { resolveCatalog = resolve; });
+  let advertised = false;
+  let loading = false;
+  let sent = false;
+  let failure;
+  let response = '';
+  const emit = activityStatus => sink.emit({
+    type: 'activity',
+    activity: { kind: 'compaction', trigger: 'manual', id: operationId, toolName: 'compaction', activityStatus },
+  });
+  const proc = spawnJsonLineProcess({
+    binary, args: ['acp'], cwd, env, signal,
+    orderedResponses: ['session/load', 'session/set_model', 'session/prompt'],
+    control: {
+      driver: 'Antigravity', timeoutMs: 30_000,
+      phases: { initialize: 'initialize', 'session/load': 'session', 'session/set_model': 'configuration' },
+    },
+    captureMessageContext: () => ({ loading, sent }),
+    onMessage(msg, helpers, phase) {
+      if (msg.method && msg.id !== undefined) {
+        helpers.writeLine({ jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: 'Unsupported request' } });
+        return;
+      }
+      if (msg.params?.sessionId !== sessionId) return;
+      const update = msg.params.update;
+      if (phase.loading && msg.method === 'session/update' && update?.sessionUpdate === 'available_commands_update') {
+        advertised = Array.isArray(update.availableCommands) && update.availableCommands.some(c => c?.name === 'compact');
+        resolveCatalog();
+      }
+      if (!phase.sent) return;
+      if (msg.method === 'session/error' || update?.sessionUpdate === 'error' || update?.error) {
+        const error = update?.error ?? msg.params.error ?? update ?? msg.params;
+        failure ??= new Error(error?.message || 'Antigravity compact failed');
+      }
+      if (update?.sessionUpdate === 'agent_message_chunk' && update.content?.type === 'text') {
+        response = (response + update.content.text).slice(0, BUDGET_WARNING.length + 1);
+      }
+    },
+  });
+  proc.done.catch(() => {}); // RPC rejection and process termination can race.
+  let timer;
+  try {
+    const info = await initializeAcp(proc);
+    if (!info?.agentCapabilities?.loadSession) throw new Error('Antigravity does not support session/load');
+    loading = true;
+    const metadata = await proc.rpc('session/load', { sessionId, cwd, mcpServers: [] });
+    if (metadata?.sessionId && metadata.sessionId !== sessionId) throw new Error('Antigravity loaded another session');
+    await configureAcpModel(proc, sessionId, metadata, input);
+    // The catalog notification may arrive after the load response.
+    await Promise.race([catalog, proc.done, new Promise(resolve => { timer = setTimeout(resolve, 5000); })]);
+    clearTimeout(timer);
+    loading = false;
+    if (!advertised) throw new Error('Antigravity did not advertise compact for this session');
+    signal?.throwIfAborted();
+    emit('running');
+    sent = true;
+    const result = await proc.rpc('session/prompt', { sessionId, prompt: [{ type: 'text', text: '/compact' }] });
+    if (failure) throw failure;
+    if (response === BUDGET_WARNING) throw new Error(BUDGET_WARNING.trim());
+    if (result?.error) throw new Error(result.error.message || 'Antigravity compact failed');
+    if (result?.stopReason === 'cancelled') throw new DOMException('Antigravity cancelled compact', 'AbortError');
+    if (result?.stopReason && result.stopReason !== 'end_turn') {
+      throw new Error(`Antigravity compact stopped early: ${result.stopReason}`);
+    }
+    return { outcome: 'unconfirmed' };
+  } catch (error) {
+    const timedOut = signal?.aborted && signal.reason?.name === 'TimeoutError';
+    if (response === BUDGET_WARNING) failure ??= new Error(BUDGET_WARNING.trim());
+    if (!failure && error.name === 'AbortError' && !timedOut) throw error;
+    const uncertain = ['EXTERNAL_TRANSPORT_CLOSED', 'EXTERNAL_MISSING_TERMINAL',
+      'EXTERNAL_DRAIN_TIMEOUT', 'EXTERNAL_INVALID_JSON', 'EPIPE', 'ECONNRESET'];
+    if (sent && !failure && (uncertain.includes(error.code) || (timedOut && error.name === 'AbortError'))) {
+      return { outcome: 'unconfirmed' };
+    }
+    if (sent) emit('failed');
+    throw failure ?? error;
+  } finally {
+    clearTimeout(timer);
+    proc.complete();
+  }
+}
+
 /**
  * Create an Antigravity CLI (`agy acp`) `ExternalAgentDriver` v1 instance.
  * @param {{ binaryPath?: string }} [options]
@@ -281,6 +401,9 @@ export function createAntigravityDriver(options = {}) {
     discoverModels({ onUpdate, onDone }) {
       return probeAntigravityModels(resolveBinary, onUpdate, onDone);
     },
+    compact(input, sink) {
+      return compactAcp(resolveBinary(), input, sink);
+    },
     startTurn(input, sink) {
       const binary = resolveBinary();
       if (!binary) {
@@ -301,6 +424,7 @@ export function createAntigravityDriver(options = {}) {
       const proc = spawnJsonLineProcess({
         binary,
         args: skillHome ? ['acp', '--gemini-dir', skillHome] : ['acp'],
+        orderedResponses: ['session/load', 'session/fork', 'session/prompt'],
         cwd: input.cwd,
         env: input.env,
         signal: input.signal,
@@ -365,11 +489,7 @@ export function createAntigravityDriver(options = {}) {
       });
 
       const bootTurn = (async () => {
-        const info = await proc.rpc('initialize', {
-          protocolVersion: 1,
-          clientCapabilities: {},
-          clientInfo: { name: 'dsh-external-agents', version: '0.1.0' },
-        });
+        const info = await initializeAcp(proc);
         const mcpServers = [];
         if (input.mcpServers && typeof input.mcpServers === 'object') {
           for (const [name, server] of Object.entries(input.mcpServers)) {
@@ -476,24 +596,7 @@ export function createAntigravityDriver(options = {}) {
             } catch {}
           }
         }
-        if (input.model || input.reasoningEffort) {
-          const availableIds = Array.isArray(metadata?.models?.availableModels)
-            ? metadata.models.availableModels.map((entry) => entry.modelId)
-            : [];
-          const current = input.model || metadata?.models?.currentModelId || '';
-          const base = current.replace(/:(low|medium|high|xhigh|max)$/, '');
-          if (base) {
-            const targetModelId = input.reasoningEffort
-              ? `${base}:${input.reasoningEffort}`
-              : availableIds.find((id) => id === current || id.startsWith(`${current}:`)) || current;
-            if (availableIds.length > 0 && !availableIds.includes(targetModelId)) {
-              throw new Error(
-                `Antigravity does not support model/effort combination "${targetModelId}"`,
-              );
-            }
-            await proc.rpc('session/set_model', { sessionId, modelId: targetModelId });
-          }
-        }
+        await configureAcpModel(proc, sessionId, metadata, input);
         const promptPrefixes = [];
         if (
           systemPromptAppend &&

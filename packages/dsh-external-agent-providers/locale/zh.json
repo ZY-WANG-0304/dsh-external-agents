@@ -2,5 +2,16 @@
   "meta": {
     "title": "外部编码引擎切换 UI",
     "description": "公共输入框引擎图标与快捷切换菜单，自动展示当前已启用的所有外部编码代理驱动与 DeepSeek Harness。"
+  },
+  "compaction": {
+    "running": "正在压缩上下文…",
+    "completed": "上下文已压缩",
+    "no_change": "无需压缩上下文",
+    "unconfirmed": "压缩结果未确认",
+    "failed": "上下文压缩失败",
+    "cancelled": "已取消压缩",
+    "cancelWarning": "已取消压缩请求，压缩可能已生效。请先检查会话再重试。",
+    "beforeTokens": "压缩前",
+    "afterTokens": "压缩后"
   }
 }

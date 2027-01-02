@@ -189,6 +189,9 @@ interface ExternalAgentDriver {
   // Request a targeted stop. Emit task_notification once the CLI confirms termination.
   cancelBackgroundTask?: (externalSessionId: string, taskId: string, reason?: string) => boolean | Promise<boolean>;
 
+  // Optional: compact an existing thread without starting a turn.
+  compact?: (input: CompactInput, sink: Pick<TurnSink, 'emit'>) => Promise<CompactResult>;
+
   // Required: execute one turn
   startTurn: (input: TurnInput, sink: TurnSink) => {
     done: Promise<void>;
@@ -200,6 +203,21 @@ interface ExternalAgentDriver {
     abort?: () => void;
   };
 }
+
+interface CompactInput {
+  operationId: string;
+  externalSessionId: string;
+  cwd: string;
+  permission: 'readOnly' | 'default' | 'full';
+  signal: AbortSignal;
+  model?: string | undefined; // undefined for the default route
+  env: Record<string, string>;
+}
+
+type CompactResult =
+  | { outcome: 'completed'; beforeTokens?: number; afterTokens?: number; durationMs?: number }
+  | { outcome: 'no_change' }
+  | { outcome: 'unconfirmed' };
 
 interface TurnImageAttachment {
   path: string;
@@ -285,15 +303,16 @@ Emit structured events as the CLI streams output:
 
 | Event `type` | Payload | Purpose |
 | --- | --- | --- |
+| `session_bound` | `{ type: 'session_bound', sessionId: string, turnId?: string }` | Persist the CLI's native thread ID (and optional turn ID) for subsequent resume/fork turns (`externalSessionId` alias also accepted). |
+| `turn_bound` | `{ type: 'turn_bound', turnId: string }` | Record the external turn ID for a subsequent native fork through `forkAtTurnId`. |
+| `text_delta` | `{ type: 'text_delta', text: string }` | Stream assistant text. |
+| `reasoning_delta` | `{ type: 'reasoning_delta', text: string }` | Stream reasoning / thought text. |
+| `activity` | `{ type: 'activity', id: string, kind: 'tool' \| 'command' \| 'file' \| 'search' \| 'mcp' \| 'other' \| 'agent' \| 'plan' \| 'approval' \| 'compaction', toolName?: string, activityStatus: 'running' \| 'completed' \| 'failed' \| 'declined' \| 'interrupted', detail?: string, arguments?: unknown, isError?: boolean }` | Render an activity card. [Compaction](#optional-native-compaction-v1) uses a dedicated status row and accepts optional trigger and token statistics. |
+| `usage` | `{ type: 'usage', inputTokens?: number, outputTokens?: number, cacheReadTokens?: number, cacheWriteTokens?: number, contextWindow?: number }` | Report the latest token counters and optional context window. |
+| `notice` | `{ type: 'notice', text: string, phase?: 'preparation' }` | Show a progress notice. |
 | `task_started` | `{ type: 'task_started', taskId: string, kind?: 'shell' \| 'agent' \| 'monitor' \| 'other', description: string, awaited?: boolean }` | Record an external background task started during the turn. `awaited` distinguishes awaited work (`true`) from detached background processes (`false`, default) and is preserved across turn end. |
 | `task_updated` | `{ type: 'task_updated', taskId: string, description?: string, status?: 'running', awaited?: boolean, detail?: string }` | Update progress metadata for a running background task without polluting reasoning text. |
 | `task_notification` | `{ type: 'task_notification', taskId: string, kind?: 'shell' \| 'agent' \| 'monitor' \| 'other', description?: string, status: 'completed' \| 'failed' \| 'killed' \| 'interrupted' \| 'lost', awaited?: boolean, summary?: string }` | Settle a background task to a terminal state so it is removed from `<active-background-tasks>` handoff lists. |
-| `session_bound` | `{ type: 'session_bound', sessionId: string, turnId?: string }` | Persist the CLI's native thread ID (and optional turn ID) for subsequent resume/fork turns (`externalSessionId` alias also accepted). |
-| `turn_bound` | `{ type: 'turn_bound', turnId: string }` | Record the external turn ID produced for this turn so mid-session rewind/fork can truncate at `forkAtTurnId`. |
-| `text_delta` | `{ type: 'text_delta', text: string }` | Stream assistant text. |
-| `thinking_delta` | `{ type: 'thinking_delta', text: string }` | Stream reasoning / thought text. |
-| `activity` | `{ type: 'activity', id: string, kind: 'tool' \| 'command' \| 'file' \| 'search' \| 'mcp' \| 'other', title: string, status: 'running' \| 'completed' \| 'failed', detail?: string, input?: unknown, output?: string }` | Render native DSH tool/activity cards. |
-| `usage` | `{ type: 'usage', inputTokens?: number, outputTokens?: number, cacheReadTokens?: number, cacheWriteTokens?: number }` | Report token usage for the turn. |
 | `error` | `{ type: 'error', message: string }` | Report a turn error. |
 
 ---
@@ -325,3 +344,74 @@ and interrupts only an owned child's active turn. A foreground command with a
 uses stream-json task events and the `stop_task` control request. Both drivers
 retain a connection past turn completion only for outstanding subscribed work.
 The connection is process-local and cannot survive a Harness restart.
+
+## Optional native compaction (v1)
+
+Manual commands and in-turn progress are independent. A driver can support
+either or both without adding a capability flag.
+
+### Manual `/compact`
+
+Implement `async compact(input, sink)` using the types in [section 3](#3-externalagentdriver-v1-contract). Omit it if
+your engine cannot compact an existing session. The host rejects manual
+compaction when `capabilities.resume` is `false` (default `true`), even if the
+method exists. First emit `session_bound` during a normal turn. A fork needs
+its own binding before it can compact. The active permission must be supported.
+
+The host supplies an operation ID, the existing external session ID, working
+directory, permission policy and abort signal. Resume only that session. Never
+create a replacement thread or inject a normal user turn.
+
+Return `{ outcome: 'completed' }` on confirmed success, `no_change` when the
+engine explicitly reports no work, or `unconfirmed` when a sent operation may
+have taken effect. Reject on definite failure or cancellation. Release owned
+resources before settling. Optional `beforeTokens`, `afterTokens` and
+`durationMs` must come from the engine.
+
+The host settles the command from the returned promise. Manual sink events
+are ignored. An acknowledgement alone does not confirm completion. Correlate
+replies with the current operation and session, ignore replayed results, and
+preserve explicit errors. Never retry an uncertain request automatically.
+Observe `input.signal` during startup and execution. The host requests
+cancellation after five minutes and holds the maintenance lock until the
+promise settles. Stop the CLI operation and release resources promptly.
+
+### Progress during `startTurn`
+
+Automatic compression can be reported independently through the existing
+`compaction` activity kind. Keep the same activity ID from start to completion.
+Use `running` for progress. Repeated updates may supply a missing `trigger`
+(`auto`, `manual`, or `unknown`) or revise engine-reported `beforeTokens`,
+`afterTokens` and `durationMs` (non-negative safe integers). The first known
+trigger wins. Missing or invalid statistics leave prior values intact.
+
+Report `completed` for success, `failed` or `declined` for failure, and
+`interrupted` for cancellation. A `completed` event with `isError: true`
+counts as failure. The first terminal event wins. Only end the turn when
+the engine finishes the task.
+
+For example, emit these events from the corresponding CLI callbacks. Allocate
+a new ID for each compaction in the same turn.
+
+```js
+const activity = { type: 'activity', kind: 'compaction', id: 'compact-1' };
+sink.emit({ ...activity, activityStatus: 'running', trigger: 'unknown' });
+sink.emit({ ...activity, activityStatus: 'running', trigger: 'auto', beforeTokens: 48215 });
+sink.emit({ ...activity, activityStatus: 'completed', afterTokens: 2048, durationMs: 820 });
+```
+
+The same row updates in place and hides on success. Failures and cancellations
+stay visible. A running activity without a terminal event becomes unconfirmed
+when the turn ends, or cancelled on abort. Do not infer compaction from a token
+drop or a pause. If the CLI exposes no reliable signal, omit these events.
+
+### Verify the integration
+
+1. Follow the [command setup](usage.md#compact-the-active-conversation). In an
+   idle session, run `/compact` after a bound turn. Verify one native request,
+   no extra `startTurn`, and the same thread ID on the next normal message.
+2. Simulate a disconnect after dispatch. Expect `unconfirmed` and no retry.
+   Confirm that a definite engine error still reaches the user.
+3. Replay the progress example followed by tool output and a final answer.
+   Verify one status row, hidden on completion and replay, with no progress
+   text in model history.

@@ -1,3 +1,4 @@
+import { compactionProgress } from './compaction-progress.mjs';
 /**
  * ExternalCliDriver — drives one turn of any registered `ExternalAgentDriver`
  * (`local-codex`, `local-claude`, `local-antigravity`, or third-party drivers)
@@ -638,6 +639,10 @@ function sanitizeMeta(value) {
 }
 
   /** @type {Map<string, { callId: string; toolName: string; argsJson: string; started: boolean; completed: boolean }>} */
+  const progress = compactionProgress(update => {
+    try { appendPluginRecord(session, 'plugin:dsh-external-agents/compaction', { turn, ...update }); }
+    catch { ctx.logger.warn('Could not display external compaction status'); }
+  });
   const activeTools = new Map();
   /** @type {Set<string>} */
   const settledTools = new Set();
@@ -1083,6 +1088,7 @@ function sanitizeMeta(value) {
           case 'activity': {
             const activity = event.activity ?? event;
             if (!activity || !activity.id) return;
+            if (activity.kind === 'compaction') return progress.update(activity);
             const planEntries =
               Array.isArray(activity.todos) ? activity.todos
                 : activity.kind === 'plan'
@@ -1315,6 +1321,7 @@ function sanitizeMeta(value) {
     throw error;
   } finally {
     turnClosed = true;
+    progress.close(signal);
     onSteerReady?.(null);
     await contributions.cleanup();
   }
