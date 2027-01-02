@@ -38,6 +38,8 @@ async function server() {
     item('started', 'target', 'old');
     item('completed', 'target', 'old');
     item('started');
+    if (mode === 'turnStop') { finish('interrupted'); continue; }
+    if (mode === 'itemStop') { item('completed', 'target', 'current', 'one', { status: 'interrupted' }); continue; }
     if (mode === 'auto') {
       item('completed', null, 'current', 'orphan');
       item('completed', 'target', null, 'no-turn');
@@ -134,4 +136,20 @@ test('Codex compaction without an owning operation has unknown trigger', () => {
 
 test('Codex preserves RPC errors before malformed lines', async t => {
   await assert.rejects(fixture(t, 'broken').compact(), /denied/);
+});
+
+for (const mode of ['turnStop', 'itemStop']) {
+  test('Codex manual interruption ' + mode, { timeout: 5000 }, async t => {
+    const { compact, events } = fixture(t, mode);
+    await assert.rejects(compact(), { name: 'AbortError' });
+    assert.deepEqual(events.map(e => e.activity.activityStatus), ['running', 'interrupted']);
+  });
+}
+
+test('Codex automatic interruption preserves explicit errors', () => {
+  const status = error => codexActivity('item/completed', {
+    item: { type: 'contextCompaction', id: 'x', status: 'interrupted', error },
+  }).activityStatus;
+  assert.equal(status(), 'interrupted');
+  assert.equal(status({ message: 'quota' }), 'failed');
 });
