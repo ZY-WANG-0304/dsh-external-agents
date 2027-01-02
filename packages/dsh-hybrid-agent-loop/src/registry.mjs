@@ -473,7 +473,10 @@ function normalizeDriverModels(rawModels, driver) {
  * Validate an `ExternalAgentDriver` v1 object at registration time.
  * @param {any} driver
  */
-function assertValidDriver(driver) {
+export function assertValidDriver(driver) {
+  if (driver?.compact !== undefined && typeof driver.compact !== 'function') {
+    throw new TypeError('externalAgents.registerDriver: driver.compact must be a function');
+  }
   if (!driver || typeof driver !== 'object') {
     throw new TypeError('externalAgents.registerDriver: driver must be an object');
   }

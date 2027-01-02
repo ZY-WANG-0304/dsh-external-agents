@@ -9,8 +9,8 @@
     "url": "git+https://github.com/ZY-WANG-0304/dsh-external-agents.git"
   },
   "scripts": {
-    "test": "node --test tests/activity-and-bridge.test.mjs",
-    "test:dsh": "ELECTRON_RUN_AS_NODE=1 \"/Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness\" --import ./tests/register-dsh-loader.mjs --test --test-timeout=20000 tests/dsh-integration.test.mjs tests/bundle-boot.test.mjs"
+    "test": "node --test tests/activity-and-bridge.test.mjs tests/compact-antigravity.test.mjs tests/compact-claude.test.mjs tests/compact-codex.test.mjs tests/compact-progress.test.mjs",
+    "test:dsh": "ELECTRON_RUN_AS_NODE=1 \"/Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness\" --import ./tests/register-dsh-loader.mjs --test --test-timeout=20000 tests/dsh-integration.test.mjs tests/bundle-boot.test.mjs tests/compact-command.test.mjs tests/compact-contract.test.mjs"
   },
   "engines": {
     "node": ">=22"

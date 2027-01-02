@@ -274,14 +274,19 @@ export function codexActivity(method, params) {
         text: item.agentPath || 'Subagent',
         detail: typeof item.kind === 'string' ? item.kind : undefined,
       };
-    case 'contextCompaction':
+    case 'contextCompaction': {
+      const failed = Boolean((isError && activityStatus !== 'interrupted') || item.error || params.error);
       return {
         ...base,
         kind: 'compaction',
+        trigger: 'unknown',
+        activityStatus: failed ? 'failed' : method === 'item/started' ? 'running' : activityStatus,
+        isError: failed,
         toolName: 'compaction',
         arguments: {},
         text: 'Context compaction',
       };
+    }
     case 'plan':
       return {
         ...base,

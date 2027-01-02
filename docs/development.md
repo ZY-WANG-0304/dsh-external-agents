@@ -1,6 +1,6 @@
 # Developing External Agents
 
-[Overview](../README.md) · [Driver contract](build-a-driver.md) · [Session importers](#add-a-session-importer)
+[Overview](../README.md) · [Driver contract](build-a-driver.md) · [Session importers](#add-a-session-importer) · [Compact spec (中文)](superpowers/specs/2026-12-31-external-agent-compact-design.md)
 
 ## Packages
 

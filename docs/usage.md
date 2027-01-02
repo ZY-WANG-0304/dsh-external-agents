@@ -103,3 +103,27 @@ In the [sample preview](../README.md#import-external-sessions), Atlas contains t
 If a provider still has the conversation after a worktree is deleted, turn on **Unavailable** in Projects. Choose an existing workspace from the directory menu to import history only. Restore the original directory or explicitly choose another working directory before continuing.
 
 A provider that stores its only copy inside the deleted directory may have no history to return. For example, Yi Agent stores threads under `.yi-agent/threads/` in the workspace.
+
+## Compact the active conversation
+
+In an idle session, run `/compact` without arguments. The hybrid loop provides
+this command when no existing command owns the name. If the official
+`dsh-command-compact` is active, it takes precedence. Disable that command to
+use hybrid routing. Keep a native compaction backend enabled if you also want
+to compact DSH-native conversations.
+
+Send a normal message to the selected external engine first so it has its own
+thread. Compaction targets only that thread. It leaves DSH history and other
+engines' threads intact. Messages submitted during maintenance wait for it to
+finish. If the result is unconfirmed (including an Antigravity response without
+a checkpoint acknowledgement), check the thread before retrying. Cancelling
+after dispatch may not undo changes already made by the CLI.
+
+During a task the CLI controls automatic compaction. When the CLI reports
+progress, the chat shows a separate entry for each compaction. The entry
+disappears on success or when no work is needed. Errors remain visible. Token
+counts appear only when reported. Manual requests keep the standard command
+row. The command handler receives no UI locale. A successful
+manual request shows the reported token change when available. Text-only
+results use English. External summaries have no preview. No follow-up
+message is required to continue.

@@ -1,3 +1,4 @@
+import { installCompact } from './compact.mjs';
 /**
  * Cordis service plugin `dsh-hybrid-agent-loop`:
  * Drop-in replacement for `@deepseek-ai/dsh-agent-loop` providing `ctx.agentLoop`
@@ -250,6 +251,7 @@ export class HybridAgentLoop extends Service {
       const registryFiber = ctx.plugin(ExternalAgentsService);
       await registryFiber.await();
     }
+    installCompact(ctx);
     this.modelProjectionHandle = await ctx.sessionProjections.register(
       modelSelectionProjectionDefinition,
     );

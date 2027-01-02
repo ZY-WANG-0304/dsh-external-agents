@@ -272,6 +272,125 @@ function probeClaudeModels(resolveBinary, onUpdate, onDone) {
   return stop;
 }
 
+function claudeStreamArgs(input, isPlanMode = false) {
+  return [
+    '-p',
+    '--verbose',
+    '--include-partial-messages',
+    '--input-format',
+    'stream-json',
+    '--output-format',
+    'stream-json',
+    '--permission-mode',
+    isPlanMode
+      ? 'plan'
+      : input.permission === 'full'
+        ? 'bypassPermissions'
+        : input.permission === 'readOnly'
+          ? 'manual'
+          : 'acceptEdits',
+  ];
+}
+
+function compactStats(metadata) {
+  const stats = {};
+  for (const [key, value] of Object.entries({
+    beforeTokens: metadata.pre_tokens, afterTokens: metadata.post_tokens, durationMs: metadata.duration_ms,
+  })) {
+    if (Number.isSafeInteger(value) && value >= 0) stats[key] = value;
+  }
+  return stats;
+}
+
+function emitCompact(sink, id, activityStatus, trigger, stats) {
+  sink.emit({ type: 'activity', activity: {
+    id, kind: 'compaction', toolName: 'compaction', activityStatus, trigger, ...stats,
+  } });
+}
+
+function isCompactStart(msg) {
+  return msg.type === 'system' && msg.subtype === 'status' && msg.status === 'compacting';
+}
+
+function isCompactBoundary(msg) {
+  return msg.type === 'system' && msg.subtype === 'compact_boundary';
+}
+
+function isReplay(seen, msg) {
+  if (!msg.uuid) return false;
+  if (seen.has(msg.uuid)) return true;
+  seen.add(msg.uuid);
+  return false;
+}
+
+async function compactClaude(binary, input, sink) {
+  const { operationId, externalSessionId, cwd, env, signal } = input;
+  if (!externalSessionId?.trim()) throw new Error('Claude compact requires an existing session');
+  if (!binary) throw new Error('CLI binary "claude" is not installed or not executable in PATH.');
+  const initId = randomUUID();
+  const seen = new Set();
+  let sent = false;
+  let started = false;
+  let boundaryStats;
+  let result = { outcome: 'unconfirmed' };
+  const proc = spawnJsonLineProcess({
+    binary, cwd, env, signal, gracefulStopMs: 3000,
+    args: [...claudeStreamArgs(input), '--permission-prompt-tool', 'stdio',
+      ...(input.model ? ['--model', input.model] : []), '--resume', externalSessionId],
+    // A batch buffered before the initialize response was handled is still replay.
+    captureMessageContext: () => sent,
+    onMessage(msg, helpers, afterSend) {
+      if (msg.type === 'control_response' && msg.response?.request_id === initId && !sent) {
+        if (msg.response.subtype !== 'success') throw new Error(msg.response.error || 'Claude initialization failed');
+        sent = helpers.writeLine({ type: 'user', message: { role: 'user', content: '/compact' },
+          parent_tool_use_id: null, session_id: '' });
+        if (!sent) throw new Error('Failed to write Claude compact command');
+        return;
+      }
+      if (msg.type === 'control_request') {
+        helpers.writeLine({ type: 'control_response', response: { request_id: msg.request_id,
+          subtype: 'success', response: { behavior: 'deny', message: 'No tools during compaction' } } });
+        return;
+      }
+      if (msg.session_id && msg.session_id !== externalSessionId) return;
+      // Record recovery UUIDs before checking whether this command was sent.
+      if (isReplay(seen, msg) || !afterSend) return;
+      if (msg.type === 'result' && (msg.is_error || msg.subtype?.startsWith('error'))) {
+        throw new Error(msg.result || msg.errors?.join('\n') || 'Claude compaction failed');
+      }
+      if (msg.session_id !== externalSessionId) return;
+      if (isCompactStart(msg) && !started) {
+        started = true;
+        emitCompact(sink, operationId, 'running', 'manual');
+      } else if (started && isCompactBoundary(msg) && msg.compact_metadata?.trigger === 'manual') {
+        boundaryStats ??= compactStats(msg.compact_metadata);
+      } else if (msg.type === 'result' && msg.subtype === 'success') {
+        const empty = msg.num_turns === 0 && !msg.result;
+        if (!empty || !boundaryStats) return;
+        result = { outcome: 'completed', ...boundaryStats };
+        helpers.complete();
+      }
+    },
+  });
+  if (!proc.writeLine({ type: 'control_request', request_id: initId, request: { subtype: 'initialize' } })) {
+    proc.fail(new Error('Failed to initialize Claude compact'));
+  }
+  try {
+    await proc.done;
+  } catch (error) {
+    const timedOut = error.name === 'AbortError' && signal?.reason?.name === 'TimeoutError';
+    const disconnected = ['EXTERNAL_MISSING_TERMINAL', 'EXTERNAL_DRAIN_TIMEOUT', 'EXTERNAL_INVALID_JSON', 'EPIPE', 'ECONNRESET']
+      .includes(error.code);
+    if (sent && (timedOut || disconnected)) {
+      return { outcome: 'unconfirmed' };
+    }
+    if (started) emitCompact(sink, operationId, 'failed', 'manual');
+    throw error;
+  }
+  if (result.outcome === 'completed') emitCompact(sink, operationId, 'completed', 'manual', boundaryStats);
+  return result;
+}
+
 /**
  * Create a Claude Code `ExternalAgentDriver` v1 instance.
  * @param {{ binaryPath?: string }} [options]
@@ -318,6 +437,9 @@ export function createClaudeDriver(options = {}) {
       available ? 'Local CLI (claude)' : 'Local CLI (claude — not installed)',
     discoverModels({ onUpdate, onDone }) {
       return probeClaudeModels(resolveBinary, onUpdate, onDone);
+    },
+    compact(input, sink) {
+      return compactClaude(resolveBinary(), input, sink);
     },
     startTurn(input, sink) {
       const binary = resolveBinary();
@@ -389,21 +511,7 @@ export function createClaudeDriver(options = {}) {
       };
 
       const args = [
-        '-p',
-        '--verbose',
-        '--include-partial-messages',
-        '--input-format',
-        'stream-json',
-        '--output-format',
-        'stream-json',
-        '--permission-mode',
-        isPlanMode
-          ? 'plan'
-          : input.permission === 'full'
-            ? 'bypassPermissions'
-            : input.permission === 'readOnly'
-              ? 'manual'
-              : 'acceptEdits',
+        ...claudeStreamArgs(input, isPlanMode),
         ...(isPlanMode
           ? mcpConfigFile
             ? ['--strict-mcp-config', '--mcp-config', mcpConfigFile]
@@ -474,6 +582,8 @@ export function createClaudeDriver(options = {}) {
       const initId = randomUUID();
       let initialized = false;
       let promptSeen = false;
+      const seenCompactions = new Set();
+      let compactId;
       const stops = new Map();
       const tasks = background.turn(sink, taskId => {
         const requestId = randomUUID();
@@ -526,6 +636,20 @@ export function createClaudeDriver(options = {}) {
                 subtype: 'success', request_id: msg.request_id,
                 response: allow ? {} : { decision: 'block', reason: 'Host owns follow-up scheduling' },
               } });
+              return;
+            }
+            if (isCompactStart(msg) || isCompactBoundary(msg)) {
+              const resumedId = input.forkFromSessionId ? undefined : input.externalSessionId;
+              const expected = tasks.id || resumedId;
+              if (tasks.detached || !msg.session_id || (expected && msg.session_id !== expected)) return;
+              if (isReplay(seenCompactions, msg) || (!promptSeen && (resumedId || input.forkFromSessionId))) return;
+              if (isCompactStart(msg) && !compactId) {
+                compactId = randomUUID();
+                emitCompact(sink, compactId, 'running', 'unknown');
+              } else if (isCompactBoundary(msg) && msg.compact_metadata?.trigger === 'auto') {
+                emitCompact(sink, compactId ?? randomUUID(), 'completed', 'auto', compactStats(msg.compact_metadata));
+                compactId = undefined;
+              }
               return;
             }
             // Resume can replay old task notifications and results before initialization.
