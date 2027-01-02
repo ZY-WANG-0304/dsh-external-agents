@@ -233,6 +233,117 @@ function probeCodexModels(resolveBinary, onUpdate, onDone) {
   return stop;
 }
 
+async function initializeCodex(proc) {
+  await proc.rpc('initialize', {
+    clientInfo: { name: 'dsh-external-agents', version: '0.1.0' },
+    capabilities: { experimentalApi: true },
+  });
+  proc.writeLine({ method: 'initialized' });
+}
+
+function codexPermissions(input, isPlanMode = false) {
+  const isReadOnly = input.permission === 'readOnly';
+  return {
+    sandbox:
+      isReadOnly || isPlanMode
+        ? 'read-only'
+        : input.permission === 'full'
+          ? 'danger-full-access'
+          : 'workspace-write',
+    approvalPolicy:
+      isReadOnly || isPlanMode
+        ? 'on-request'
+        : input.permission === 'default' || !input.permission
+          ? 'on-request'
+          : 'never',
+  };
+}
+
+async function compactThread(binary, input, sink) {
+  const { externalSessionId: threadId, operationId: id } = input;
+  if (!threadId) throw new Error('Codex compaction requires a bound thread');
+  if (!binary) throw new Error('Codex CLI is unavailable');
+  const emit = activityStatus => sink.emit({
+    type: 'activity', activity: { kind: 'compaction', toolName: 'compaction', trigger: 'manual', id, activityStatus },
+  });
+  const history = new Set();
+  let sent = false;
+  let acknowledged = false;
+  let turnId, itemId, outcome;
+  const proc = spawnJsonLineProcess({
+    binary, args: ['app-server'], cwd: input.cwd, env: input.env, signal: input.signal,
+    control: { driver: 'Codex', timeoutMs: 30_000, phases: {
+      initialize: 'initialize', 'thread/resume': 'session', 'thread/compact/start': 'admission',
+    } },
+    captureMessageContext: () => sent,
+    onMessage({ method, params = {}, id: requestId }, helpers, duringCompact) {
+      if (requestId !== undefined) {
+        helpers.writeLine({ jsonrpc: '2.0', id: requestId, error: { code: -32601, message: 'Unsupported request' } });
+        return;
+      }
+      if (outcome || params.threadId !== threadId) return;
+      const current = params.turnId ?? params.turn?.id;
+      if (!current || (params.turn?.id && current !== params.turn.id)) return;
+      if (!duringCompact) {
+        history.add(current);
+        return;
+      }
+      if (history.has(current) || (turnId && turnId !== current)) return;
+      if (method === 'turn/started') turnId = current;
+      if (method === 'error' && !params.willRetry) {
+        throw new Error(params.error?.message || 'Codex compaction failed');
+      }
+      if (method === 'turn/completed') {
+        if (params.turn.error || params.turn.status !== 'completed') {
+          throw new Error(params.turn.error?.message || 'Codex compaction failed');
+        }
+        outcome = 'unconfirmed';
+      }
+      const item = params.item;
+      if (item?.type === 'contextCompaction' && item.id && method === 'item/started' && !itemId) {
+        turnId = current;
+        itemId = item.id;
+        emit('running');
+      }
+      if (method === 'item/completed' && itemId && item?.type === 'contextCompaction' && item.id === itemId) {
+        const activity = codexActivity(method, params);
+        if (activity.isError) {
+          throw new Error(item.error?.message || params.error?.message || 'Codex compaction failed');
+        }
+        if (activity.activityStatus === 'completed') outcome = 'completed';
+      }
+      // App Server can deliver both item notifications before the RPC reply.
+      if (outcome && acknowledged) helpers.complete();
+    },
+  });
+  const start = (async () => {
+    await initializeCodex(proc);
+    const { thread } = await proc.rpc('thread/resume', {
+      threadId, cwd: input.cwd, model: input.model, ...codexPermissions(input),
+    });
+    if (thread?.id !== threadId) throw new Error('Codex resumed a different thread');
+    for (const turn of thread.turns ?? []) history.add(turn.id);
+    sent = true;
+    await proc.rpc('thread/compact/start', { threadId });
+    acknowledged = true;
+    if (outcome) proc.complete();
+  })();
+  start.catch(proc.fail);
+  try {
+    await proc.done;
+  } catch (error) {
+    const timedOut = error.name === 'AbortError' && input.signal?.reason?.name === 'TimeoutError';
+    if (sent && (timedOut || ['EXTERNAL_CONTROL_TIMEOUT', 'EXTERNAL_MISSING_TERMINAL', 'EXTERNAL_TRANSPORT_CLOSED',
+      'EXTERNAL_DRAIN_TIMEOUT', 'EXTERNAL_INVALID_JSON', 'EPIPE', 'ECONNRESET'].includes(error.code))) {
+      return { outcome: 'unconfirmed' };
+    }
+    if (itemId && error.name !== 'AbortError') emit('failed');
+    throw error;
+  }
+  if (outcome === 'completed') emit('completed');
+  return { outcome: outcome ?? 'unconfirmed' };
+}
+
 /**
  * Create a Codex CLI `ExternalAgentDriver` v1 instance.
  * @param {{ binaryPath?: string }} [options]
@@ -282,6 +393,9 @@ export function createCodexDriver(options = {}) {
       if (cached.length > 0) onUpdate(cached);
       return probeCodexModels(resolveBinary, onUpdate, onDone);
     },
+    compact(input, sink) {
+      return compactThread(resolveBinary(), input, sink);
+    },
     startTurn(input, sink) {
       const binary = resolveBinary();
       if (!binary) {
@@ -294,7 +408,6 @@ export function createCodexDriver(options = {}) {
 
       const phases = new Map();
       const isPlanMode = Boolean(input.planMode);
-      const isReadOnly = input.permission === 'readOnly';
       let activeThreadId = null;
       let activeTurnId = null;
       const counters = { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, reasoningOutputTokens: 0 };
@@ -357,6 +470,7 @@ export function createCodexDriver(options = {}) {
         await proc.rpc('turn/interrupt', { threadId, turnId: turn.id }, undefined, 5000);
         return true;
       });
+      const finishedCompactions = new Set();
       const deliver = ({ method, params = {} }) => {
         if (!attempt || input.signal?.aborted || !matches(params)) return;
         const bgTaskEvent = codexBackgroundTaskEvent(method, params);
@@ -367,6 +481,11 @@ export function createCodexDriver(options = {}) {
           }
         }
         const activity = codexActivity(method, params);
+        if (activity?.kind === 'compaction') {
+          if (params.threadId !== activeThreadId || !params.turnId || finishedCompactions.has(activity.id)) return;
+          if (params.turnId === activeTurnId) activity.trigger = 'auto';
+          if (activity.activityStatus !== 'running') finishedCompactions.add(activity.id);
+        }
         if (activity) sink.emit({ type: 'activity', activity });
         if (method === 'thread/tokenUsage/updated') return reportUsage(params);
         if (method === 'item/reasoning/summaryTextDelta' && typeof params.delta === 'string') {
@@ -522,11 +641,7 @@ export function createCodexDriver(options = {}) {
       }, skillRoot);
 
       const bootTurn = (async () => {
-        await proc.rpc('initialize', {
-          clientInfo: { name: 'dsh-external-agents', version: '0.1.0' },
-          capabilities: { experimentalApi: true },
-        });
-        proc.writeLine({ method: 'initialized' });
+        await initializeCodex(proc);
 
         if (skillRoot) {
           try {
@@ -559,18 +674,7 @@ export function createCodexDriver(options = {}) {
           ...(input.model ? { model: input.model } : {}),
           ...(developerInstructions ? { developerInstructions } : {}),
           ...(Object.keys(mcpConfig).length > 0 ? { config: mcpConfig } : {}),
-          sandbox:
-            isReadOnly || isPlanMode
-              ? 'read-only'
-              : input.permission === 'full'
-                ? 'danger-full-access'
-                : 'workspace-write',
-          approvalPolicy:
-            isReadOnly || isPlanMode
-              ? 'on-request'
-              : input.permission === 'default' || !input.permission
-                ? 'on-request'
-                : 'never',
+          ...codexPermissions(input, isPlanMode),
         };
         const thread = input.forkFromSessionId
           ? await proc.rpc('thread/fork', {
@@ -802,14 +906,19 @@ export function codexActivity(method, params) {
         text: item.agentPath || 'Subagent',
         detail: typeof item.kind === 'string' ? item.kind : undefined,
       };
-    case 'contextCompaction':
+    case 'contextCompaction': {
+      const failed = Boolean(isError || item.error || params.error);
       return {
         ...base,
         kind: 'compaction',
+        trigger: 'unknown',
+        activityStatus: failed ? 'failed' : method === 'item/started' ? 'running' : activityStatus,
+        isError: failed,
         toolName: 'compaction',
         arguments: {},
         text: 'Context compaction',
       };
+    }
     case 'plan':
       return {
         ...base,
