@@ -275,7 +275,7 @@ export function codexActivity(method, params) {
         detail: typeof item.kind === 'string' ? item.kind : undefined,
       };
     case 'contextCompaction': {
-      const failed = Boolean(isError || item.error || params.error);
+      const failed = Boolean((isError && activityStatus !== 'interrupted') || item.error || params.error);
       return {
         ...base,
         kind: 'compaction',

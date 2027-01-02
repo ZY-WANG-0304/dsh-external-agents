@@ -345,3 +345,11 @@ test('auto compaction records ignorable progress and continues the same turn', a
   assert.match(rest, /continued/);
   assert.equal((await run()).kind, 'success');
 });
+
+test('compact registration preserves later agent creation guards', async t => {
+  const { ctx } = await harness(t);
+  ctx.on('agent/created', () => { throw new Error('guard rejected'); });
+  await assert.rejects(() => ctx.agents.create({
+    sessionId: 'guarded', agentOptions: route('example'),
+  }), /guard rejected/);
+});

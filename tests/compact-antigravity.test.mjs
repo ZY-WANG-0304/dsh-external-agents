@@ -21,7 +21,15 @@ const chunk = (text, sessionId) => update({sessionUpdate:'agent_message_chunk',m
 require('node:readline').createInterface({input:process.stdin}).on('line', line => {
   require('node:fs').appendFileSync('requests',line+'\\n');
   const {method,id} = JSON.parse(line);
-  if (method==='initialize') return send({id,result:{agentCapabilities:{loadSession:true}}});
+  if (method==='initialize') return send({id,result:{agentCapabilities:{loadSession:true,sessionCapabilities:{fork:{}}}}});
+  if (scenario==='batch') {
+    if (method==='session/prompt') {
+      chunk('new1'); chunk('new2');
+      return send({id,result:{stopReason:'end_turn'}});
+    }
+    chunk('old1'); chunk('old2');
+    return send({id,result:{sessionId:'target'}});
+  }
   if (method==='session/load') {
     chunk(warning);
     send({id,result:{sessionId:'target'}});
@@ -74,7 +82,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
   return {
     events, cwd, abort: () => controller.abort(),
     run: () => driver.compact(input, sink),
-    turn: () => driver.startTurn(input, sink).done,
+    turn: (overrides = {}) => driver.startTurn({ ...input, ...overrides }, sink).done,
     requests: () => readFileSync(join(cwd, 'requests'), 'utf8').trim().split('\n').map(line => JSON.parse(line)),
   };
 }
@@ -166,3 +174,12 @@ test('AGY preserves explicit failure before local cancellation', { timeout: 5000
   await assert.rejects(f.run(), /native failure/);
   assert.deepEqual(f.events.map(e => e.activity.activityStatus), ['running', 'failed']);
 });
+
+for (const method of ['session/load', 'session/fork']) {
+  test('ACP drains batched notifications before ' + method + ' and prompt replies', async t => {
+    const f = fixture(t, 'batch');
+    await f.turn(method === 'session/fork' ? { forkFromSessionId: 'parent' } : {});
+    assert.deepEqual(f.requests().map(r => r.method), ['initialize', method, 'session/prompt']);
+    assert.equal(f.events.filter(e => e.type === 'text_delta').map(e => e.text).join(''), 'new1new2');
+  });
+}
