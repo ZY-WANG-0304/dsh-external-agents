@@ -294,8 +294,11 @@ async function compactThread(binary, input, sink) {
         throw new Error(params.error?.message || 'Codex compaction failed');
       }
       if (method === 'turn/completed') {
-        if (params.turn.error || params.turn.status !== 'completed') {
-          throw new Error(params.turn.error?.message || 'Codex compaction failed');
+        if (params.turn.status === 'interrupted' && !params.turn.error && !params.error) {
+          throw new DOMException('Codex compaction interrupted', 'AbortError');
+        }
+        if (params.turn.error || params.error || params.turn.status !== 'completed') {
+          throw new Error(params.turn.error?.message || params.error?.message || 'Codex compaction failed');
         }
         outcome = 'unconfirmed';
       }
@@ -307,6 +310,9 @@ async function compactThread(binary, input, sink) {
       }
       if (method === 'item/completed' && itemId && item?.type === 'contextCompaction' && item.id === itemId) {
         const activity = codexActivity(method, params);
+        if (activity.activityStatus === 'interrupted') {
+          throw new DOMException('Codex compaction interrupted', 'AbortError');
+        }
         if (activity.isError) {
           throw new Error(item.error?.message || params.error?.message || 'Codex compaction failed');
         }
@@ -337,7 +343,7 @@ async function compactThread(binary, input, sink) {
       'EXTERNAL_DRAIN_TIMEOUT', 'EXTERNAL_INVALID_JSON', 'EPIPE', 'ECONNRESET'].includes(error.code))) {
       return { outcome: 'unconfirmed' };
     }
-    if (itemId && error.name !== 'AbortError') emit('failed');
+    if (itemId) emit(error.name === 'AbortError' ? 'interrupted' : 'failed');
     throw error;
   }
   if (outcome === 'completed') emit('completed');
@@ -907,7 +913,7 @@ export function codexActivity(method, params) {
         detail: typeof item.kind === 'string' ? item.kind : undefined,
       };
     case 'contextCompaction': {
-      const failed = Boolean(isError || item.error || params.error);
+      const failed = Boolean((isError && activityStatus !== 'interrupted') || item.error || params.error);
       return {
         ...base,
         kind: 'compaction',
